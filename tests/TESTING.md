@@ -29,6 +29,23 @@ pytest tests/admin_api
 
 `test_crawl_results.py` checks that a crawler result becomes the right `documents` rows and statuses. `test_rerun_delete.py` checks that rerun and delete remove one source's chunks, processed rows and S3 objects and nothing else.
 
+## Page scraper tests
+
+Run from the repo root (`pytest.ini` points at `tests/scraper`); no credentials needed:
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+pytest
+```
+
+With [AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/) running, the S3 store and the Lambda handlers are tested against it as well (otherwise those tests are skipped):
+
+```bash
+( . ~/.aws/emulator/9297.env && pytest )
+```
+
+See [src/scraper/README.md](../src/scraper/README.md).
+
 ## Live end-to-end testing
 
 To prevent regressions across the whole system, we provide e2e test using `i2ccc/tests/e2e/fixtures/calendar_rows.html` as a sample confluence page and check it against OpenSearch to ensure that the data is consistent across refactors. This calls AWS and Drive. `pytest` skips this by default.
