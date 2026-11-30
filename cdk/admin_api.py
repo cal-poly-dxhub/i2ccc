@@ -54,20 +54,31 @@ class AdminApi(Construct):
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
-        # One row per source (sk = "SOURCE") and one per crawled file (sk = S3 key)
+        # Root URL is the URL of the page the crawl is started from
         documents_table = dynamodb.Table(
             self,
             "DocumentsTable",
-            partition_key=dynamodb.Attribute(name="source_id", type=dynamodb.AttributeType.STRING),
-            sort_key=dynamodb.Attribute(name="sk", type=dynamodb.AttributeType.STRING),
+            partition_key=dynamodb.Attribute(name="item_url", type=dynamodb.AttributeType.STRING),
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-            # The only record of which S3 objects and chunks came from the admin UI
             removal_policy=RemovalPolicy.RETAIN,
         )
+        # Used to query all root items
+        # root is defined as the url which a crawl was started from
+        # set list_key to "ROOT" if it is a root and leave it unset otherwise
         documents_table.add_global_secondary_index(
-            index_name="by_normalized_url",
-            partition_key=dynamodb.Attribute(name="normalized_url", type=dynamodb.AttributeType.STRING),
-            projection_type=dynamodb.ProjectionType.KEYS_ONLY,
+            index_name="query_all_roots",
+            partition_key=dynamodb.Attribute(name="root_url", type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name="crawl_ts", type=dynamodb.AttributeType.STRING),
+            projection_type=dynamodb.ProjectionType.INCLUDE,
+            non_key_attributes=["title", "item_status", "item_type", "level"],
+        )
+        # Used to query all children items within a root
+        documents_table.add_global_secondary_index(
+            index_name="sort_children_within_root",
+            partition_key=dynamodb.Attribute(name="root_url", type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name="crawl_ts", type=dynamodb.AttributeType.STRING),
+            projection_type=dynamodb.ProjectionType.INCLUDE,
+            non_key_attributes=["title", "item_status", "item_type", "level"],
         )
 
         # Copy the shared urls file into the deployment package
