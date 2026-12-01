@@ -205,19 +205,11 @@ class AdminApi(Construct):
         authorizer = apigw.CognitoUserPoolsAuthorizer(
             self, "AdminAuthorizer", cognito_user_pools=[user_pool]
         )
-        api_resource = api.root.add_resource("api")
 
         integration = apigw.LambdaIntegration(function, proxy=True)
         auth = {"authorizer": authorizer, "authorization_type": apigw.AuthorizationType.COGNITO}
 
-        sources = api_resource.add_resource("sources")
-        sources.add_method("GET", integration, **auth)
-        sources.add_method("POST", integration, **auth)
-        source = sources.add_resource("{id}")
-        source.add_method("DELETE", integration, **auth)
-        source.add_resource("rerun").add_method("POST", integration, **auth)
-        source.add_resource("documents").add_method("GET", integration, **auth)
-        api_resource.add_resource("ingest").add_method("POST", integration, **auth)
+        api.root.add_resource("ingest").add_method("POST", integration, **auth)
 
         self.api = api
         self.api_url = api.url

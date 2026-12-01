@@ -35,7 +35,7 @@ app = APIGatewayRestResolver(
     cors=cors_config, serializer=lambda body: json.dumps(body, default=str)
 )
 
-@app.post("/api/ingest")
+@app.post("/ingest")
 def start_ingest():
     """Starts ingestion of all pending documents."""
     try:
