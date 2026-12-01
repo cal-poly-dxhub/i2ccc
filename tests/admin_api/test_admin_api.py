@@ -28,8 +28,6 @@ def post_ingest():
     }
     return handler.lambda_handler(event, None)
 
-#### TODO: IMPLEMENT DEPENDENCY INJECTION AND ALSO OPEN PR FOR review and note that i used dep injction and any other patterns for clean code.
-
 def test_202_on_success():
     with patch.object(handler, "sfn") as sfn, patch.object(handler, "lock_table") as lock_table:
         lock_table.get_item.return_value = {}
