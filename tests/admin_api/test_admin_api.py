@@ -2,19 +2,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from botocore.exceptions import ClientError, ConnectTimeoutError
-import sys
-from pathlib import Path
-import os
 import json
 
-os.environ.setdefault("STATE_MACHINE_ARN", "arn:aws:states:us-east-1:123456789012:stateMachine:test")
-os.environ.setdefault("DOCUMENTS_TABLE", "test-documents")
-os.environ.setdefault("LOCK_TABLE", "test-lock")
-os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
-
-# Make src/admin_api importable so `import handler` works
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "admin_api"))
-import handler
+import handler  # env vars and sys.path are set in conftest.py
 
 
 def post_ingest():
@@ -29,8 +19,8 @@ def post_ingest():
     return handler.lambda_handler(event, None)
 
 def test_202_on_success():
-    with patch.object(handler, "sfn") as sfn, patch.object(handler, "lock_table") as lock_table:
-        lock_table.get_item.return_value = {}
+    with patch.object(handler, "sfn") as sfn, patch.object(handler, "ddb") as ddb:
+        ddb.get_item.return_value = {}
         sfn.start_execution.return_value = {"executionArn": "arn:aws:states:us-east-1:123456789012:execution:test:abc"}
 
         resp = post_ingest()
@@ -41,8 +31,8 @@ def test_202_on_success():
 
 
 def test_409_when_ingest_running():
-    with patch.object(handler, "sfn") as sfn, patch.object(handler, "lock_table") as lock_table:
-        lock_table.get_item.return_value = {"Item": {"PK": handler.LOCK_KEY}}
+    with patch.object(handler, "sfn") as sfn, patch.object(handler, "ddb") as ddb:
+        ddb.get_item.return_value = {"Item": {"PK": {"S": handler.LOCK_KEY}}}
 
         resp = post_ingest()
 
