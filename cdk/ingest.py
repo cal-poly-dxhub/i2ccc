@@ -42,7 +42,11 @@ from aws_cdk import (
 from aws_cdk import (
     aws_stepfunctions_tasks as tasks,
 )
+from aws_cdk import aws_events as events
+from aws_cdk import aws_events_targets as targets
 from constructs import Construct
+
+LOCK_KEY = "ingest-lock"
 
 
 class RagIngest(Construct):
@@ -410,7 +414,9 @@ class RagIngest(Construct):
         )
         input_assets_bucket.grant_read_write(pdf_lambda)
         pdf_lambda.add_to_role_policy(
-            iam.PolicyStatement(actions=["aoss:APIAccessAll"], resources=[collection_arn])
+            iam.PolicyStatement(
+                actions=["aoss:APIAccessAll"], resources=[collection_arn]
+            )
         )
 
         input_assets_bucket.grant_read(text_lambda)
@@ -421,7 +427,9 @@ class RagIngest(Construct):
             )
         )
         text_lambda.add_to_role_policy(
-            iam.PolicyStatement(actions=["aoss:APIAccessAll"], resources=[collection_arn])
+            iam.PolicyStatement(
+                actions=["aoss:APIAccessAll"], resources=[collection_arn]
+            )
         )
 
         # Create file size checker Lambda
@@ -438,11 +446,11 @@ class RagIngest(Construct):
         check_file_size_lambda.add_to_role_policy(
             iam.PolicyStatement(
                 actions=[
-                    "s3:GetObject",           # Read object and metadata
-                    "s3:GetBucketLocation",   # Required for S3 operations
+                    "s3:GetObject",  # Read object and metadata
+                    "s3:GetBucketLocation",  # Required for S3 operations
                 ],
                 resources=[
-                    input_assets_bucket.bucket_arn,       # Bucket itself
+                    input_assets_bucket.bucket_arn,  # Bucket itself
                     f"{input_assets_bucket.bucket_arn}/*",  # Objects in bucket
                 ],
             )
@@ -459,7 +467,9 @@ class RagIngest(Construct):
             ),
             memory_size=10240,  # 10GB memory for large video processing
             timeout=Duration.minutes(15),
-            ephemeral_storage_size=Size.mebibytes(10240),  # 10GB ephemeral storage for /tmp
+            ephemeral_storage_size=Size.mebibytes(
+                10240
+            ),  # 10GB ephemeral storage for /tmp
             allow_public_subnet=True,
             log_retention=logs.RetentionDays.ONE_WEEK,
         )
@@ -467,13 +477,13 @@ class RagIngest(Construct):
         chunk_video_lambda.add_to_role_policy(
             iam.PolicyStatement(
                 actions=[
-                    "s3:GetObject",           # Download original video
-                    "s3:PutObject",           # Upload chunks
-                    "s3:DeleteObject",        # Delete original after chunking
-                    "s3:GetBucketLocation",   # Required for S3 operations
+                    "s3:GetObject",  # Download original video
+                    "s3:PutObject",  # Upload chunks
+                    "s3:DeleteObject",  # Delete original after chunking
+                    "s3:GetBucketLocation",  # Required for S3 operations
                 ],
                 resources=[
-                    input_assets_bucket.bucket_arn,       # Bucket itself
+                    input_assets_bucket.bucket_arn,  # Bucket itself
                     f"{input_assets_bucket.bucket_arn}/*",  # Objects in bucket
                 ],
             )
@@ -496,13 +506,13 @@ class RagIngest(Construct):
         quarantine_lambda.add_to_role_policy(
             iam.PolicyStatement(
                 actions=[
-                    "s3:GetObject",           # Read original file metadata
-                    "s3:PutObject",           # Copy to quarantine location
-                    "s3:DeleteObject",        # Delete original after copy
-                    "s3:GetBucketLocation",   # Required for S3 operations
+                    "s3:GetObject",  # Read original file metadata
+                    "s3:PutObject",  # Copy to quarantine location
+                    "s3:DeleteObject",  # Delete original after copy
+                    "s3:GetBucketLocation",  # Required for S3 operations
                 ],
                 resources=[
-                    input_assets_bucket.bucket_arn,       # Bucket itself
+                    input_assets_bucket.bucket_arn,  # Bucket itself
                     f"{input_assets_bucket.bucket_arn}/*",  # Objects in bucket
                 ],
             )
@@ -569,6 +579,45 @@ class RagIngest(Construct):
                 "PROCESSED_FILES_TABLE": processed_files_table.table_name,
             },
         )
+
+        #################################################################################
+        # STEP FUNCTION LOCK DEFINITION
+        #################################################################################
+
+        lock_table = dynamodb.Table(
+            self,
+            "IngestLockTable",
+            partition_key=dynamodb.Attribute(
+                name="PK", type=dynamodb.AttributeType.STRING
+            ),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+
+        acquire_lock = tasks.DynamoPutItem(
+            self,
+            "acquire-lock",
+            table=lock_table,
+            item={
+                "PK": tasks.DynamoAttributeValue.from_string(LOCK_KEY),
+                "execution_arn": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.string_at("$$.Execution.Id")
+                ),
+            },
+            condition_expression="attribute_not_exists(PK)",
+            result_path=sfn.JsonPath.DISCARD,
+        )
+
+        # Deletes the lock after a step function invocation
+        ingest_unlock_fn = lambda_.Function(
+            self,
+            "IngestUnlockFn",
+            runtime=lambda_.Runtime.PYTHON_3_13,
+            handler="handler.handler",
+            code=lambda_.Code.from_asset("src/cleanup"),
+            environment={"TABLE_NAME": lock_table.table_name, "LOCK_KEY": LOCK_KEY},
+        )
+        lock_table.grant_write_data(ingest_unlock_fn)
 
         #################################################################################
         # STEP FUNCTION DEFINITION
@@ -926,12 +975,16 @@ class RagIngest(Construct):
             self,
             "QuarantineFailedAudio",
             lambda_function=quarantine_lambda,
-            payload=sfn.TaskInput.from_object({
-                "s3_uri": sfn.JsonPath.string_at("$.TranscriptionJob.Media.MediaFileUri"),
-                "error": sfn.JsonPath.string_at("$.TranscriptionJob.FailureReason"),
-                "cause": "Audio transcription job failed",
-                "original_data": sfn.JsonPath.entire_payload,
-            }),
+            payload=sfn.TaskInput.from_object(
+                {
+                    "s3_uri": sfn.JsonPath.string_at(
+                        "$.TranscriptionJob.Media.MediaFileUri"
+                    ),
+                    "error": sfn.JsonPath.string_at("$.TranscriptionJob.FailureReason"),
+                    "cause": "Audio transcription job failed",
+                    "original_data": sfn.JsonPath.entire_payload,
+                }
+            ),
             result_path="$.quarantine_result",
             retry_on_service_exceptions=True,
         )
@@ -940,7 +993,7 @@ class RagIngest(Construct):
         audio_quarantine_success = sfn.Succeed(
             self,
             "AudioQuarantineSuccess",
-            comment="Failed audio moved to quarantine folder"
+            comment="Failed audio moved to quarantine folder",
         )
 
         quarantine_failed_audio.next(audio_quarantine_success)
@@ -984,12 +1037,16 @@ class RagIngest(Construct):
             self,
             "QuarantineFailedChunk",
             lambda_function=quarantine_lambda,
-            payload=sfn.TaskInput.from_object({
-                "s3_uri": sfn.JsonPath.string_at("$.TranscriptionJob.Media.MediaFileUri"),
-                "error": sfn.JsonPath.string_at("$.TranscriptionJob.FailureReason"),
-                "cause": "Chunk transcription job failed",
-                "original_data": sfn.JsonPath.entire_payload,
-            }),
+            payload=sfn.TaskInput.from_object(
+                {
+                    "s3_uri": sfn.JsonPath.string_at(
+                        "$.TranscriptionJob.Media.MediaFileUri"
+                    ),
+                    "error": sfn.JsonPath.string_at("$.TranscriptionJob.FailureReason"),
+                    "cause": "Chunk transcription job failed",
+                    "original_data": sfn.JsonPath.entire_payload,
+                }
+            ),
             result_path="$.quarantine_result",
             retry_on_service_exceptions=True,
         )
@@ -998,7 +1055,7 @@ class RagIngest(Construct):
         chunk_quarantine_success = sfn.Succeed(
             self,
             "ChunkQuarantineSuccess",
-            comment="Failed chunk moved to quarantine folder"
+            comment="Failed chunk moved to quarantine folder",
         )
 
         quarantine_failed_chunk.next(chunk_quarantine_success)
@@ -1034,12 +1091,16 @@ class RagIngest(Construct):
             self,
             "QuarantineFailedVideo",
             lambda_function=quarantine_lambda,
-            payload=sfn.TaskInput.from_object({
-                "s3_uri": sfn.JsonPath.string_at("$.TranscriptionJob.Media.MediaFileUri"),
-                "error": sfn.JsonPath.string_at("$.TranscriptionJob.FailureReason"),
-                "cause": "Video transcription job failed",
-                "original_data": sfn.JsonPath.entire_payload,
-            }),
+            payload=sfn.TaskInput.from_object(
+                {
+                    "s3_uri": sfn.JsonPath.string_at(
+                        "$.TranscriptionJob.Media.MediaFileUri"
+                    ),
+                    "error": sfn.JsonPath.string_at("$.TranscriptionJob.FailureReason"),
+                    "cause": "Video transcription job failed",
+                    "original_data": sfn.JsonPath.entire_payload,
+                }
+            ),
             result_path="$.quarantine_result",
             retry_on_service_exceptions=True,
         )
@@ -1048,7 +1109,7 @@ class RagIngest(Construct):
         video_quarantine_success = sfn.Succeed(
             self,
             "VideoQuarantineSuccess",
-            comment="Failed video moved to quarantine folder"
+            comment="Failed video moved to quarantine folder",
         )
 
         quarantine_failed_video.next(video_quarantine_success)
@@ -1093,6 +1154,24 @@ class RagIngest(Construct):
             items_path="$.routing_result.Payload",
         ).item_processor(choice)
 
+        # Rejected when another execution holds the lock. This must be attached
+        # before StateMachine(...) is created, which renders the definition.
+        already_running = sfn.Fail(
+            self,
+            "IngestAlreadyRunning",
+            error="IngestAlreadyRunning",
+            cause="Another ingest execution is already running and holds the ingest lock. "
+            "This prevents duplicate chunks via concurrent ingestion.",
+        )
+        acquire_lock.add_catch(
+            already_running,
+            errors=["DynamoDB.ConditionalCheckFailedException"],
+            result_path=sfn.JsonPath.DISCARD,
+        )
+
+        # Connect Acquire-Lock to Process-Bucket-Data
+        acquire_lock.next(process_bucket_data)
+
         # Connect Process-Bucket-Data to Map state
         process_bucket_data.next(map_state)
 
@@ -1100,7 +1179,7 @@ class RagIngest(Construct):
         state_machine = sfn.StateMachine(
             self,
             "DataIngestionStateMachine",
-            definition=process_bucket_data,
+            definition=acquire_lock,
             timeout=Duration.hours(step_function_timeout_hours),
         )
 
@@ -1116,6 +1195,28 @@ class RagIngest(Construct):
                     input_assets_bucket.bucket_arn,
                     f"{input_assets_bucket.bucket_arn}/*",
                 ],
+            )
+        )
+
+        # Event bridge rule to release lock
+        rule = events.Rule(
+            self,
+            "IngestEndedRule",
+            event_pattern=events.EventPattern(
+                source=["aws.states"],
+                detail_type=["Step Functions Execution Status Change"],
+                detail={
+                    "status": ["SUCCEEDED", "FAILED", "TIMED_OUT", "ABORTED"],
+                    "stateMachineArn": [state_machine.state_machine_arn],
+                },
+            ),
+        )
+
+        rule.add_target(
+            targets.LambdaFunction(
+                ingest_unlock_fn,
+                max_event_age=Duration.hours(2),
+                retry_attempts=2,
             )
         )
 
