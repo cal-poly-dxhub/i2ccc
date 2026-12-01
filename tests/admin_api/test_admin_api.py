@@ -31,8 +31,8 @@ def post_ingest():
 #### TODO: IMPLEMENT DEPENDENCY INJECTION AND ALSO OPEN PR FOR review and note that i used dep injction and any other patterns for clean code.
 
 def test_202_on_success():
-    with patch.object(handler, "sfn") as sfn:
-        sfn.list_executions.return_value = {"executions": []}
+    with patch.object(handler, "sfn") as sfn, patch.object(handler, "lock_table") as lock_table:
+        lock_table.get_item.return_value = {}
         sfn.start_execution.return_value = {"executionArn": "arn:aws:states:us-east-1:123456789012:execution:test:abc"}
 
         resp = post_ingest()
@@ -43,8 +43,8 @@ def test_202_on_success():
 
 
 def test_409_when_ingest_running():
-    with patch.object(handler, "sfn") as sfn:
-        sfn.list_executions.return_value = {"executions": [{"executionArn": "arn:running"}]}
+    with patch.object(handler, "sfn") as sfn, patch.object(handler, "lock_table") as lock_table:
+        lock_table.get_item.return_value = {"Item": {"PK": handler.LOCK_KEY}}
 
         resp = post_ingest()
 
