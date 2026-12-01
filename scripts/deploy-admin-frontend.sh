@@ -38,9 +38,11 @@ COGNITO_DOMAIN=$(get_output CognitoHostedUiDomain)
 COGNITO_CLIENT_ID=$(get_output CognitoAppClientId)
 # Empty on dev stacks (no SAML provider), which makes the hosted UI show the password form
 COGNITO_IDP_NAME=$(get_output CognitoSamlIdpName)
+# AdminApiRestApiEndpoint ends at the stage (".../prod/"); the admin routes hang directly off it
+PROXY_API_URL=$(get_output AdminApiRestApiEndpoint)
 
 if [ -z "$BUCKET_NAME" ] || [ -z "$DISTRIBUTION_ID" ] || [ -z "$ADMIN_URL" ] \
-    || [ -z "$COGNITO_DOMAIN" ] || [ -z "$COGNITO_CLIENT_ID" ]; then
+    || [ -z "$COGNITO_DOMAIN" ] || [ -z "$COGNITO_CLIENT_ID" ] || [ -z "$PROXY_API_URL" ]; then
     echo -e "${RED}Error: could not read admin/Cognito outputs from stack $STACK_NAME.${NC}"
     echo -e "${YELLOW}Run 'cdk deploy' with the latest code, then retry.${NC}"
     exit 1
@@ -49,8 +51,10 @@ fi
 echo -e "${GREEN}✓ Bucket: $BUCKET_NAME${NC}"
 echo -e "${GREEN}✓ Distribution: $DISTRIBUTION_ID${NC}"
 echo -e "${GREEN}✓ Admin URL (Cognito redirect): $ADMIN_URL${NC}"
+echo -e "${GREEN}✓ API endpoint: $PROXY_API_URL${NC}"
 
 # Real environment variables override .env in Vite, so these get bundled into the build
+export VITE_API_ENDPOINT="$PROXY_API_URL"
 export VITE_COGNITO_DOMAIN="$COGNITO_DOMAIN"
 export VITE_COGNITO_CLIENT_ID="$COGNITO_CLIENT_ID"
 export VITE_COGNITO_REDIRECT_URI="$ADMIN_URL"
