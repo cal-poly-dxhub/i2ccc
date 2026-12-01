@@ -32,6 +32,8 @@ from aws_cdk import (
 )
 from constructs import Construct
 
+from .paths import PROJECT_ROOT
+
 WATERMARK_PARAM = "/abe/conversation-export/last-exported-timestamp"
 
 
@@ -128,7 +130,7 @@ class ConversationExport(Construct):
             runtime=lambda_.Runtime.PYTHON_3_13,
             handler="export.handler",
             code=lambda_.Code.from_asset(
-                "src/conversation_export",
+                str(PROJECT_ROOT / "src/conversation_export"),
                 bundling=BundlingOptions(
                     image=lambda_.Runtime.PYTHON_3_13.bundling_image,
                     command=[

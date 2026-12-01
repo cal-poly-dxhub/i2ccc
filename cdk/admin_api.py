@@ -1,7 +1,6 @@
 """Admin API: its own REST API (RagChatbotAdminAPI) for sources added through the admin UI."""
 
 import hashlib
-from pathlib import Path
 import shutil
 
 from aws_cdk import BundlingOptions, CfnOutput, DockerVolume, Duration, RemovalPolicy
@@ -14,13 +13,14 @@ from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_stepfunctions as sfn
 from constructs import Construct
 
+from .paths import PROJECT_ROOT
+
 # Prefixes the admin API may list and delete. Everything else in the bucket
 # (Confluence and Drive content) is out of its reach.
 ADMIN_PREFIXES = ("web/", "quarantine/web/")
 
 CLEANUP_WORKER_TIMEOUT = Duration.minutes(15)
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
 URL_FILE_NAME = "source_urls.yaml"
 SHARED_DIRECTORY = PROJECT_ROOT / "shared"
 ADMIN_API_PATH = PROJECT_ROOT / "src" / "admin_api"
@@ -76,7 +76,7 @@ class AdminApi(Construct):
         # Copy the shared urls file into the deployment package
         shutil.copy(SHARED_DIRECTORY / URL_FILE_NAME, ADMIN_API_PATH / URL_FILE_NAME)
         code = _lambda.Code.from_asset(
-            "src/admin_api",
+            str(ADMIN_API_PATH),
             bundling=BundlingOptions(
                 image=_lambda.Runtime.PYTHON_3_13.bundling_image,
                 command=[

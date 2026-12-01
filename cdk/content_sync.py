@@ -51,6 +51,8 @@ from aws_cdk import (
 )
 from constructs import Construct
 
+from .paths import PROJECT_ROOT
+
 
 class ContentSync(Construct):
     """
@@ -158,7 +160,7 @@ class ContentSync(Construct):
         collector_container = task_definition.add_container(
             "collector",
             image=ecs.ContainerImage.from_asset(
-                directory=".",
+                directory=str(PROJECT_ROOT),
                 file="ingest_utils/confluence_processor/Dockerfile",
                 asset_name="content-sync-collector",
                 platform=ecr_assets.Platform.LINUX_AMD64,
@@ -211,7 +213,7 @@ class ContentSync(Construct):
             "NotifyLambda",
             runtime=lambda_.Runtime.PYTHON_3_13,
             handler="notify.handler",
-            code=lambda_.Code.from_asset("src/content_sync"),
+            code=lambda_.Code.from_asset(str(PROJECT_ROOT / "src/content_sync")),
             timeout=Duration.seconds(30),
             environment={
                 "SNS_TOPIC_ARN": topic.topic_arn,
@@ -335,7 +337,7 @@ class ContentSync(Construct):
             function_name="content-sync-kickoff",
             runtime=lambda_.Runtime.PYTHON_3_13,
             handler="kickoff.handler",
-            code=lambda_.Code.from_asset("src/content_sync"),
+            code=lambda_.Code.from_asset(str(PROJECT_ROOT / "src/content_sync")),
             timeout=Duration.seconds(30),
             environment={
                 "STATE_MACHINE_ARN": pipeline.state_machine_arn,

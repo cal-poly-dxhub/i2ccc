@@ -28,6 +28,8 @@ from aws_cdk import (
 )
 from constructs import Construct
 
+from .paths import PROJECT_ROOT
+
 
 class RagBackend(Construct):
     def __init__(
@@ -102,7 +104,7 @@ class RagBackend(Construct):
             "ChatbotConversationHandler",
             runtime=_lambda.Runtime.PYTHON_3_13,
             code=_lambda.Code.from_asset(
-                "src/backend",
+                str(PROJECT_ROOT / "src/backend"),
                 bundling=BundlingOptions(
                     image=_lambda.Runtime.PYTHON_3_13.bundling_image,
                     command=[
@@ -191,7 +193,7 @@ class RagBackend(Construct):
             "FeedbackHandler",
             runtime=_lambda.Runtime.PYTHON_3_13,
             code=_lambda.Code.from_asset(
-                "src/backend",
+                str(PROJECT_ROOT / "src/backend"),
                 bundling=BundlingOptions(
                     image=_lambda.Runtime.PYTHON_3_13.bundling_image,
                     command=[
@@ -359,7 +361,7 @@ class RagBackend(Construct):
             "ProxyHandler",
             runtime=_lambda.Runtime.PYTHON_3_13,
             code=_lambda.Code.from_asset(
-                "src/proxy",
+                str(PROJECT_ROOT / "src/proxy"),
                 bundling=BundlingOptions(
                     image=_lambda.Runtime.PYTHON_3_13.bundling_image,
                     command=[

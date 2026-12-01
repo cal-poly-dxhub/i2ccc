@@ -24,6 +24,8 @@ from aws_cdk import (
 )
 from constructs import Construct
 
+from .paths import PROJECT_ROOT
+
 STATUS_PARAM = "/abe/model-lifecycle/last-status"
 
 
@@ -75,7 +77,7 @@ class ModelLifecycleMonitor(Construct):
             function_name="abe-model-lifecycle-monitor",
             runtime=lambda_.Runtime.PYTHON_3_13,
             handler="monitor.handler",
-            code=lambda_.Code.from_asset("src/model_lifecycle"),
+            code=lambda_.Code.from_asset(str(PROJECT_ROOT / "src/model_lifecycle")),
             timeout=Duration.seconds(30),
             environment={
                 "CHAT_MODEL_ID": chat_model,

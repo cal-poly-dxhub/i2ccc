@@ -46,6 +46,8 @@ from aws_cdk import aws_events as events
 from aws_cdk import aws_events_targets as targets
 from constructs import Construct
 
+from .paths import PROJECT_ROOT
+
 LOCK_KEY = "ingest-lock"
 
 
@@ -343,7 +345,7 @@ class RagIngest(Construct):
             "RoutingLambda",
             runtime=lambda_.Runtime.PYTHON_3_13,
             handler="routing_lambda.lambda_handler",
-            code=lambda_.Code.from_asset("src/ingest/routing"),
+            code=lambda_.Code.from_asset(str(PROJECT_ROOT / "src/ingest/routing")),
             timeout=Duration.minutes(1),
             memory_size=1024,
             environment={
@@ -358,7 +360,7 @@ class RagIngest(Construct):
             runtime=lambda_.Runtime.PYTHON_3_13,
             handler="text_lambda.lambda_handler",
             code=lambda_.Code.from_asset(
-                "src/ingest/text",
+                str(PROJECT_ROOT / "src/ingest/text"),
                 bundling=BundlingOptions(
                     image=lambda_.Runtime.PYTHON_3_13.bundling_image,
                     command=[
@@ -385,7 +387,7 @@ class RagIngest(Construct):
             self,
             "PDFProcessingLambda",
             code=lambda_.DockerImageCode.from_image_asset(
-                directory="src/ingest/pdf",
+                directory=str(PROJECT_ROOT / "src/ingest/pdf"),
                 asset_name="pdf-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
             ),
@@ -438,7 +440,7 @@ class RagIngest(Construct):
             "CheckFileSizeLambda",
             runtime=lambda_.Runtime.PYTHON_3_13,
             handler="check_file_size.lambda_handler",
-            code=lambda_.Code.from_asset("src/ingest/video_chunker"),
+            code=lambda_.Code.from_asset(str(PROJECT_ROOT / "src/ingest/video_chunker")),
             timeout=Duration.minutes(1),
             memory_size=256,
         )
@@ -461,7 +463,7 @@ class RagIngest(Construct):
             self,
             "ChunkVideoLambda",
             code=lambda_.DockerImageCode.from_image_asset(
-                directory="src/ingest/video_chunker",
+                directory=str(PROJECT_ROOT / "src/ingest/video_chunker"),
                 asset_name="video-chunker-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
             ),
@@ -495,7 +497,7 @@ class RagIngest(Construct):
             "QuarantineFailedFileLambda",
             runtime=lambda_.Runtime.PYTHON_3_13,
             handler="quarantine_failed_file.lambda_handler",
-            code=lambda_.Code.from_asset("src/ingest/video_chunker"),
+            code=lambda_.Code.from_asset(str(PROJECT_ROOT / "src/ingest/video_chunker")),
             timeout=Duration.minutes(1),
             memory_size=256,
             environment={
@@ -532,7 +534,7 @@ class RagIngest(Construct):
         video_container = video_task_definition.add_container(
             "VideoContainer",
             image=ecs.ContainerImage.from_asset(
-                directory="src/ingest/video",
+                directory=str(PROJECT_ROOT / "src/ingest/video"),
                 asset_name="video-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
             ),
@@ -562,7 +564,7 @@ class RagIngest(Construct):
         audio_container = audio_task_definition.add_container(
             "AudioContainer",
             image=ecs.ContainerImage.from_asset(
-                directory="src/ingest/audio",
+                directory=str(PROJECT_ROOT / "src/ingest/audio"),
                 asset_name="audio-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
             ),
@@ -614,7 +616,7 @@ class RagIngest(Construct):
             "IngestUnlockFn",
             runtime=lambda_.Runtime.PYTHON_3_13,
             handler="handler.handler",
-            code=lambda_.Code.from_asset("src/cleanup"),
+            code=lambda_.Code.from_asset(str(PROJECT_ROOT / "src/cleanup")),
             environment={"TABLE_NAME": lock_table.table_name, "LOCK_KEY": LOCK_KEY},
         )
         lock_table.grant_write_data(ingest_unlock_fn)
