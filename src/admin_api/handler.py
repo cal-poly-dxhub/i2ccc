@@ -35,7 +35,9 @@ LOCK_KEY = os.environ.get("LOCK_KEY", "ingest-lock")
 cors_config = CORSConfig(allow_origin="*")
 
 app = APIGatewayRestResolver(
-    cors=cors_config, serializer=lambda body: json.dumps(body, default=str)
+    cors=cors_config,
+    serializer=lambda body: json.dumps(body, default=str),
+    enable_validation=True,
 )
 
 
@@ -60,6 +62,38 @@ def start_ingest():
         "executionArn": response["executionArn"],
         "message": "Ingestion started successfully",
     }, 202
+
+
+@app.get("/sources")
+def list_sources(
+    limit: Annotated[int, Query(ge=1, le=50)] = 10,
+    page_token: str | None = None,
+):
+    """Lists the sources that are available."""
+
+    # MaxItems: total items returned by build_full_result() per API request
+    # PageSize: number of items returned per DynamoDB query call
+    # DynamoDB pages are added together to build up to MaxItems
+    # This forms the page we return from this API
+    config = {"MaxItems": limit, "PageSize": limit}
+    if page_token:
+        config["StartingToken"] = page_token
+
+    result = (
+        paginator.paginate(
+            TableName=DOCUMENTS_TABLE,
+            IndexName=ROOT_QUERY_GSI_NAME,
+            KeyConditionExpression="list_key = :lk",
+            ExpressionAttributeValues={":lk": {"S": "ROOT"}},
+            ScanIndexForward=False,
+            PaginationConfig=config,
+        ).build_full_result()
+    )  # Iterate through all dynamo results and construct complete result
+
+    return {
+        "items": result["Items"],
+        "next_token": result.get("NextToken"),
+    }
 
 
 def lambda_handler(event: dict[str, Any], context: LambdaContext) -> dict[str, Any]:
