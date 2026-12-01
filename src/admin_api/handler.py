@@ -5,6 +5,7 @@ import logging
 from typing import Any, Annotated
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
+from datetime import datetime, UTC
 
 from aws_lambda_powertools.event_handler.openapi.params import Query
 from aws_lambda_powertools.event_handler import (
@@ -20,8 +21,12 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 sfn = boto3.client("stepfunctions")
+ddb = boto3.client("dynamodb")
 
 STATE_MACHINE_ARN = os.environ["STATE_MACHINE_ARN"]
+DOCUMENTS_TABLE = os.environ["DOCUMENTS_TABLE"]
+
+docs_table = dynamodb.Table(DOCUMENTS_TABLE)
 
 # TODO: build from the ALLOWED_ORIGINS environment variable
 cors_config = CORSConfig(allow_origin="*")
@@ -34,19 +39,10 @@ app = APIGatewayRestResolver(
 def start_ingest():
     """Starts ingestion of all pending documents."""
     try:
-        is_running = sfn.list_executions(
-            stateMachineArn=STATE_MACHINE_ARN, statusFilter="RUNNING", maxResults=1
-        )["executions"]
-
-        if is_running:
-            return {"message": "Ingestion already running"}, 409
-
         response = sfn.start_execution(stateMachineArn=STATE_MACHINE_ARN)
-    except (ClientError, BotoCoreError):
-        logger.exception(
-            "Failed to start ingestion state machine %s", STATE_MACHINE_ARN
-        )
-        return {"message": "Failed to start ingestion"}, 500
+        IngestAlreadyRunning
+    except IngestAlreadyRunning as e:
+        return {"message": "Ingestion already running, try again later"}, 409
 
     return {
         "executionArn": response["executionArn"],
