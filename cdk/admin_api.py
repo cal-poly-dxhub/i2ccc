@@ -226,10 +226,3 @@ class AdminApi(Construct):
         # Grant it with admin_api.function.grant_invoke(crawler_role_or_function).
         self.function = function
         self.cleanup_worker = worker
-
-        CfnOutput(
-            self,
-            "AdminAPIEndpoint",
-            value=api.url,
-            description="Admin API endpoint",
-        )
