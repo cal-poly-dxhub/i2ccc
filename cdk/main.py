@@ -150,9 +150,8 @@ class RagChatbotStack(Stack):
         admin_api = AdminApi(
             self,
             "AdminApi",
-            api_resource=rag_api_stack.proxy_api_resource,
-            authorizer=rag_api_stack.proxy_authorizer,
-            allowed_origins=rag_api_stack.allowed_origins,
+            user_pool=auth.user_pool,
+            allowed_origins=[f"https://{admin_stack.public_domain_name}"],
             input_assets_bucket=ingest_stack.input_assets_bucket,
             processed_files_table=ingest_stack.processed_files_table,
             ingestion_state_machine=ingest_stack.state_machine,

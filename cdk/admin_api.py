@@ -1,15 +1,12 @@
-"""Admin API: routes under the proxy API's /api for sources added through the admin UI.
-
-See BACKEND_PLAN.md. Everything here is new; the only existing resources it
-touches are the proxy API (new routes) and, in RagBackend, its CORS origins.
-"""
+"""Admin API: its own REST API (RagChatbotAdminAPI) for sources added through the admin UI."""
 
 import hashlib
 from pathlib import Path
 import shutil
 
-from aws_cdk import BundlingOptions, DockerVolume, Duration, RemovalPolicy
+from aws_cdk import BundlingOptions, CfnOutput, DockerVolume, Duration, RemovalPolicy
 from aws_cdk import aws_apigateway as apigw
+from aws_cdk import aws_cognito as cognito
 from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as _lambda
@@ -35,8 +32,7 @@ class AdminApi(Construct):
         self,
         scope: Construct,
         construct_id: str,
-        api_resource: apigw.IResource,
-        authorizer: apigw.IAuthorizer,
+        user_pool: cognito.IUserPool,
         allowed_origins: list[str],
         input_assets_bucket: s3.IBucket,
         processed_files_table: dynamodb.ITable,
@@ -190,6 +186,27 @@ class AdminApi(Construct):
             iam.PolicyStatement(actions=["aoss:APIAccessAll"], resources=[opensearch_collection_arn])
         )
 
+        api = apigw.RestApi(
+            self,
+            "RestApi",
+            rest_api_name="RagChatbotAdminAPI",
+            description="Admin API for managing sources and ingestion",
+            deploy_options=apigw.StageOptions(
+                throttling_rate_limit=10,
+                throttling_burst_limit=5,
+            ),
+            default_cors_preflight_options=apigw.CorsOptions(
+                allow_origins=allowed_origins,
+                allow_methods=apigw.Cors.ALL_METHODS,
+                allow_headers=["Content-Type", "Authorization"],
+            ),
+        )
+
+        authorizer = apigw.CognitoUserPoolsAuthorizer(
+            self, "AdminAuthorizer", cognito_user_pools=[user_pool]
+        )
+        api_resource = api.root.add_resource("api")
+
         integration = apigw.LambdaIntegration(function, proxy=True)
         auth = {"authorizer": authorizer, "authorization_type": apigw.AuthorizationType.COGNITO}
 
@@ -202,8 +219,17 @@ class AdminApi(Construct):
         source.add_resource("documents").add_method("GET", integration, **auth)
         api_resource.add_resource("ingest").add_method("POST", integration, **auth)
 
+        self.api = api
+        self.api_url = api.url
         self.documents_table = documents_table
         # The crawler reports results by invoking this function with {"crawl_result": ...}.
         # Grant it with admin_api.function.grant_invoke(crawler_role_or_function).
         self.function = function
         self.cleanup_worker = worker
+
+        CfnOutput(
+            self,
+            "AdminAPIEndpoint",
+            value=api.url,
+            description="Admin API endpoint",
+        )
