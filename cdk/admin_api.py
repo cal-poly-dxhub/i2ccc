@@ -18,8 +18,6 @@ from constructs import Construct
 # (Confluence and Drive content) is out of its reach.
 ADMIN_PREFIXES = ("web/", "quarantine/web/")
 
-# The crawler gets this long after its workers' timeout to report a failure
-CRAWL_REPORT_MARGIN_MINUTES = 10
 CLEANUP_WORKER_TIMEOUT = Duration.minutes(15)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -36,15 +34,12 @@ class AdminApi(Construct):
         allowed_origins: list[str],
         input_assets_bucket: s3.IBucket,
         processed_files_table: dynamodb.ITable,
+        lock_table: dynamodb.ITable,
         ingestion_state_machine: sfn.IStateMachine,
         opensearch_endpoint: str,
         opensearch_index_name: str,
         opensearch_collection_arn: str,
-        crawler_function: _lambda.IFunction = None,
-        # How long a crawler worker may run before the crawler stops it and reports
-        # the crawl failed. Pass the crawler's real setting once it exists.
-        crawler_worker_timeout: Duration = Duration.hours(2),
-        # Fixed name, so the crawler can be given it without a circular reference
+        # Fixed name, to avoid circular references with other constructs
         function_name: str = None,
         **kwargs,
     ) -> None:
@@ -92,10 +87,10 @@ class AdminApi(Construct):
         )
         common_env = {
             "DOCUMENTS_TABLE": documents_table.table_name,
+            "LOCK_TABLE": lock_table.table_name,
             "PROCESSED_FILES_TABLE": processed_files_table.table_name,
             "BUCKET_NAME": input_assets_bucket.bucket_name,
             "STATE_MACHINE_ARN": ingestion_state_machine.state_machine_arn,
-            "CRAWLER_FUNCTION_NAME": crawler_function.function_name if crawler_function else "",
         }
 
         # Removes a source's content for rerun and delete, which can take longer than
@@ -130,9 +125,8 @@ class AdminApi(Construct):
                 **common_env,
                 "STATE_MACHINE_ARN": ingestion_state_machine.state_machine_arn,
                 "CLEANUP_FUNCTION_NAME": worker.function_name,
-                # Past these, the crawler's workers or the cleanup worker are known to
-                # have stopped, so a source still marked busy counts as failed
-                "CRAWL_TIMEOUT_MINUTES": str(int(crawler_worker_timeout.to_minutes()) + CRAWL_REPORT_MARGIN_MINUTES),
+                # Past this, the cleanup worker is known to have stopped, so a source
+                # still marked busy counts as failed
                 "CLEANUP_TIMEOUT_MINUTES": str(int(CLEANUP_WORKER_TIMEOUT.to_minutes()) + 1),
                 "ALLOWED_ORIGINS": ",".join(allowed_origins),
             },
@@ -148,9 +142,6 @@ class AdminApi(Construct):
                     conditions={"StringLike": {"s3:prefix": [f"{p}*" for p in ADMIN_PREFIXES]}},
                 )
             )
-            if crawler_function:
-                # The API starts crawls for new sources, the worker for reruns
-                crawler_function.grant_invoke(fn)
 
         # API: read-only on ingest state, plus starting ingests and cleanups
         function.add_to_role_policy(
@@ -165,6 +156,7 @@ class AdminApi(Construct):
                 resources=[ingestion_state_machine.state_machine_arn],
             )
         )
+        lock_table.grant_read_data(function)
         worker.grant_invoke(function)
 
         # Worker: the deletes, limited to content under the admin prefixes
@@ -214,7 +206,5 @@ class AdminApi(Construct):
         self.api = api
         self.api_url = api.url
         self.documents_table = documents_table
-        # The crawler reports results by invoking this function with {"crawl_result": ...}.
-        # Grant it with admin_api.function.grant_invoke(crawler_role_or_function).
         self.function = function
         self.cleanup_worker = worker
