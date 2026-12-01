@@ -8,6 +8,8 @@ import os
 import json
 
 os.environ.setdefault("STATE_MACHINE_ARN", "arn:aws:states:us-east-1:123456789012:stateMachine:test")
+os.environ.setdefault("DOCUMENTS_TABLE", "test-documents")
+os.environ.setdefault("LOCK_TABLE", "test-lock")
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 
 # Make src/admin_api importable so `import handler` works
@@ -18,13 +20,15 @@ import handler
 def post_ingest():
     event = {
         "httpMethod": "POST",
-        "path": "/api/ingest",
+        "path": "/ingest",
         "headers": {},
         "requestContext": {"stage": "prod"},
         "body": None,
         "isBase64Encoded": False,
     }
     return handler.lambda_handler(event, None)
+
+#### TODO: IMPLEMENT DEPENDENCY INJECTION AND ALSO OPEN PR FOR review and note that i used dep injction and any other patterns for clean code.
 
 def test_202_on_success():
     with patch.object(handler, "sfn") as sfn:
@@ -36,3 +40,13 @@ def test_202_on_success():
     assert resp["statusCode"] == 202
     assert json.loads(resp["body"])["executionArn"] == "arn:aws:states:us-east-1:123456789012:execution:test:abc"
     sfn.start_execution.assert_called_once_with(stateMachineArn=handler.STATE_MACHINE_ARN)
+
+
+def test_409_when_ingest_running():
+    with patch.object(handler, "sfn") as sfn:
+        sfn.list_executions.return_value = {"executions": [{"executionArn": "arn:running"}]}
+
+        resp = post_ingest()
+
+    assert resp["statusCode"] == 409
+    sfn.start_execution.assert_not_called()

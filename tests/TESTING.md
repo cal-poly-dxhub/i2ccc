@@ -19,6 +19,16 @@ UPDATE_GOLDEN=1 pytest tests/ingest_utils
 git diff tests/ingest_utils/golden/
 ```
 
+## Admin API tests
+
+Tests for `src/admin_api` (the admin UI backend), using moto plus fakes for OpenSearch and the crawler:
+
+```bash
+pytest tests/admin_api
+```
+
+`test_crawl_results.py` checks that a crawler result becomes the right `documents` rows and statuses. `test_rerun_delete.py` checks that rerun and delete remove one source's chunks, processed rows and S3 objects and nothing else.
+
 ## Live end-to-end testing
 
 To prevent regressions across the whole system, we provide e2e test using `i2ccc/tests/e2e/fixtures/calendar_rows.html` as a sample confluence page and check it against OpenSearch to ensure that the data is consistent across refactors. This calls AWS and Drive. `pytest` skips this by default.
