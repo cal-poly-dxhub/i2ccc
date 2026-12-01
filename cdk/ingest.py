@@ -1236,6 +1236,7 @@ class RagIngest(Construct):
         self.input_assets_bucket = input_assets_bucket
         self.processed_files_table = processed_files_table
         self.state_machine = state_machine
+        self.lock_table = lock_table
 
         CfnOutput(
             self,
