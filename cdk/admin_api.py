@@ -56,8 +56,9 @@ class AdminApi(Construct):
         # Used to query all root items
         # root is defined as the url which a crawl was started from
         # set list_key to "ROOT" if it is a root and leave it unset otherwise
+        root_query_gsi_name = "query_all_roots"
         documents_table.add_global_secondary_index(
-            index_name="query_all_roots",
+            index_name=root_query_gsi_name,
             partition_key=dynamodb.Attribute(name="root_url", type=dynamodb.AttributeType.STRING),
             sort_key=dynamodb.Attribute(name="crawl_ts", type=dynamodb.AttributeType.STRING),
             projection_type=dynamodb.ProjectionType.INCLUDE,
@@ -128,6 +129,7 @@ class AdminApi(Construct):
                 # Past this, the cleanup worker is known to have stopped, so a source
                 # still marked busy counts as failed
                 "CLEANUP_TIMEOUT_MINUTES": str(int(CLEANUP_WORKER_TIMEOUT.to_minutes()) + 1),
+                "ROOT_QUERY_GSI_NAME": root_query_gsi_name,
                 "ALLOWED_ORIGINS": ",".join(allowed_origins),
             },
         )
