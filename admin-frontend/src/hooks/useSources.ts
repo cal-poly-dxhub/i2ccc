@@ -27,6 +27,7 @@ export function useSources(enabled: boolean) {
   const [data, setData] = useState<SourcesPage | null>(null);
   // null until the server has answered once, so a page load never shows a guessed state
   const [ingestRunning, setIngestRunning] = useState<boolean | null>(null);
+  const [progress, setProgress] = useState<api.IngestProgress | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const latestRequest = useRef(0);
   const latestStatusRequest = useRef(0);
@@ -52,7 +53,15 @@ export function useSources(enabled: boolean) {
       const status = await api.getIngestStatus();
       // A click since this request started makes its answer stale
       if (requestId !== latestStatusRequest.current) return;
-      applyRunning(status.running, status.lastRun?.status);
+      if (!status.running) {
+        setProgress(null);
+        applyRunning(false, status.lastRun?.status);
+        return;
+      }
+      const counts = await api.getIngestProgress().catch(() => null);
+      if (requestId !== latestStatusRequest.current) return;
+      setProgress(counts);
+      applyRunning(true);
     } catch {
       // The next poll retries; the list still loads
     }
@@ -143,6 +152,7 @@ export function useSources(enabled: boolean) {
     loaded: data !== null,
     notice,
     ingestRunning,
+    progress,
     page,
     pageSize,
     changePageSize,

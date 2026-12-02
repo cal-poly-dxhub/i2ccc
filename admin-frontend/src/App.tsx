@@ -4,11 +4,21 @@ import Navbar from './components/Navbar';
 import SourcesTable from './components/SourcesTable';
 import { useAuth } from './hooks/useAuth';
 import { useSources } from './hooks/useSources';
+import type { IngestProgress } from './services/api';
 
 const NOTICE_COLOR = {
   success: 'text-[var(--color-success)]',
   error: 'text-[var(--color-error)]',
 };
+
+/** " 3/12" or " 3/12 · 1 failed": done counts failed documents too, since they are finished.
+ * Both numbers are capped at the total, so a double-counted increment can't show more than 100%. */
+function progressLabel(progress: IngestProgress | null) {
+  if (!progress || progress.total === null) return '';
+  const failed = Math.min(progress.failed, progress.total);
+  const done = Math.min(progress.completed + progress.failed, progress.total);
+  return ` ${done}/${progress.total}${failed > 0 ? ` · ${failed} failed` : ''}`;
+}
 
 export default function App() {
   const { isAuthenticated, isLoading, authError, user, logout } = useAuth();
@@ -17,6 +27,7 @@ export default function App() {
     loaded,
     notice,
     ingestRunning,
+    progress,
     page,
     pageSize,
     changePageSize,
@@ -73,7 +84,7 @@ export default function App() {
             {ingestRunning === null
               ? 'Checking…'
               : ingestRunning
-                ? 'Documents ingesting…'
+                ? `Documents ingesting…${progressLabel(progress)}`
                 : 'Ingest new documents'}
           </button>
         </div>

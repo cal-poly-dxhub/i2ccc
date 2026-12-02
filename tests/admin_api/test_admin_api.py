@@ -54,6 +54,67 @@ def test_ingest_lock_held(lock_item, expected):
     )
 
 
+def get_progress():
+    event = {
+        "httpMethod": "GET",
+        "path": "/ingest/progress",
+        "headers": {},
+        "requestContext": {"stage": "prod"},
+        "body": None,
+        "isBase64Encoded": False,
+    }
+    resp = handler.lambda_handler(event, None)
+    return resp["statusCode"], json.loads(resp["body"])
+
+
+def fake_get_item(lock=None, row=None):
+    """get_item that answers per table, like DynamoDB would."""
+
+    def get_item(TableName, **kwargs):
+        item = lock if TableName == handler.LOCK_TABLE else row
+        return {"Item": item} if item else {}
+
+    return get_item
+
+
+ARN = "arn:aws:states:us-east-1:123456789012:execution:test:abc"
+HELD = {"PK": {"S": "ingest-lock"}, "execution_arn": {"S": ARN}}
+
+
+def test_progress_not_running():
+    with patch.object(handler, "ddb") as ddb:
+        ddb.get_item.side_effect = fake_get_item()
+        assert get_progress() == (200, {"running": False, "progress": None})
+
+
+def test_progress_before_first_counter():
+    with patch.object(handler, "ddb") as ddb:
+        ddb.get_item.side_effect = fake_get_item(lock=HELD)
+        assert get_progress() == (200, {"running": True, "progress": None})
+
+
+def test_progress_total_not_yet_known():
+    row = {"execution_arn": {"S": ARN}, "completed": {"N": "1"}}
+    with patch.object(handler, "ddb") as ddb:
+        ddb.get_item.side_effect = fake_get_item(lock=HELD, row=row)
+        _, body = get_progress()
+    assert body["progress"] == {"total": None, "completed": 1, "failed": 0}
+
+
+def test_progress_counts_and_run_row_is_read_for_the_lock_holder():
+    row = {"total": {"N": "12"}, "completed": {"N": "9"}, "failed": {"N": "2"}}
+    with patch.object(handler, "ddb") as ddb:
+        ddb.get_item.side_effect = fake_get_item(lock=HELD, row=row)
+        _, body = get_progress()
+
+    assert body == {"running": True, "progress": {"total": 12, "completed": 9, "failed": 2}}
+    ddb.get_item.assert_called_with(
+        TableName=handler.RUN_TABLE,
+        Key={"execution_arn": {"S": ARN}},
+        ConsistentRead=True,
+    )
+
+
 def get_sources(query=None):
     event = {
         "httpMethod": "GET",

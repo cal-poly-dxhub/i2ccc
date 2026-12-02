@@ -596,6 +596,73 @@ class RagIngest(Construct):
             removal_policy=RemovalPolicy.DESTROY,
         )
 
+        # One row per execution with its progress counters (total, completed, failed).
+        # The unlock function sets expires_at when the execution ends.
+        run_table = dynamodb.Table(
+            self,
+            "IngestRunTable",
+            partition_key=dynamodb.Attribute(
+                name="execution_arn", type=dynamodb.AttributeType.STRING
+            ),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            time_to_live_attribute="expires_at",
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+
+        def count_state(construct_id: str, attribute: str) -> tasks.DynamoUpdateItem:
+            """Atomically adds 1 to a counter on this execution's run row."""
+            return tasks.DynamoUpdateItem(
+                self,
+                construct_id,
+                table=run_table,
+                key={
+                    "execution_arn": tasks.DynamoAttributeValue.from_string(
+                        sfn.JsonPath.string_at("$$.Execution.Id")
+                    )
+                },
+                update_expression=f"ADD {attribute} :one",
+                expression_attribute_values={
+                    ":one": tasks.DynamoAttributeValue.number_from_string("1")
+                },
+                result_path=sfn.JsonPath.DISCARD,
+            )
+
+        # A document reached the end of its branch / was quarantined or its task failed
+        count_completed = count_state("CountCompleted", "completed")
+        count_failed = count_state("CountFailed", "failed")
+        count_failed.next(
+            sfn.Succeed(
+                self,
+                "DocumentFailed",
+                comment="Document quarantined or its task failed; counted as failed, run continues",
+            )
+        )
+
+        # Records how many documents this run found. Runs after routing-task.
+        set_total = tasks.DynamoUpdateItem(
+            self,
+            "SetTotalDocuments",
+            table=run_table,
+            key={
+                "execution_arn": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.string_at("$$.Execution.Id")
+                )
+            },
+            update_expression="SET #total = :total",
+            expression_attribute_names={"#total": "total"},
+            expression_attribute_values={
+                ":total": tasks.DynamoAttributeValue.number_from_string(
+                    sfn.JsonPath.format(
+                        "{}",
+                        sfn.JsonPath.array_length(
+                            sfn.JsonPath.string_at("$.routing_result.Payload")
+                        ),
+                    )
+                )
+            },
+            result_path=sfn.JsonPath.DISCARD,
+        )
+
         acquire_lock = tasks.DynamoPutItem(
             self,
             "acquire-lock",
@@ -617,9 +684,14 @@ class RagIngest(Construct):
             runtime=lambda_.Runtime.PYTHON_3_13,
             handler="handler.handler",
             code=lambda_.Code.from_asset(str(PROJECT_ROOT / "src/cleanup")),
-            environment={"TABLE_NAME": lock_table.table_name, "LOCK_KEY": LOCK_KEY},
+            environment={
+                "TABLE_NAME": lock_table.table_name,
+                "LOCK_KEY": LOCK_KEY,
+                "RUN_TABLE_NAME": run_table.table_name,
+            },
         )
         lock_table.grant_write_data(ingest_unlock_fn)
+        run_table.grant_write_data(ingest_unlock_fn)
 
         #################################################################################
         # STEP FUNCTION DEFINITION
@@ -721,13 +793,9 @@ class RagIngest(Construct):
         # Infra-level failure (e.g. image pull timeout) after retries are exhausted -
         # unlike the Transcribe-failure quarantine branch above, this isn't a bad
         # input file, so leave it in place for next run rather than quarantining it.
-        audio_task_failed = sfn.Succeed(
-            self,
-            "AudioTaskFailedNonFatal",
-            comment="Audio ingestion container failed after retries; file left for next run",
-        )
+        # Counted as failed.
         process_audio.add_catch(
-            audio_task_failed, errors=["States.ALL"], result_path="$.task_error"
+            count_failed, errors=["States.ALL"], result_path="$.task_error"
         )
 
         delete_transcription_job = tasks.CallAwsService(
@@ -898,13 +966,9 @@ class RagIngest(Construct):
             max_attempts=2,
             backoff_rate=2.0,
         )
-        video_task_failed = sfn.Succeed(
-            self,
-            "VideoTaskFailedNonFatal",
-            comment="Video ingestion container failed after retries; file left for next run",
-        )
+        # Video container failed after retries; file left for next run. Counted as failed.
         process_video.add_catch(
-            video_task_failed, errors=["States.ALL"], result_path="$.task_error"
+            count_failed, errors=["States.ALL"], result_path="$.task_error"
         )
 
         # Separate task for processing video chunks (same task definition, different state)
@@ -992,13 +1056,7 @@ class RagIngest(Construct):
         )
 
         # Succeed state after quarantine (don't fail the entire workflow)
-        audio_quarantine_success = sfn.Succeed(
-            self,
-            "AudioQuarantineSuccess",
-            comment="Failed audio moved to quarantine folder",
-        )
-
-        quarantine_failed_audio.next(audio_quarantine_success)
+        quarantine_failed_audio.next(count_failed)
 
         audio_job_complete.when(
             sfn.Condition.string_equals(
@@ -1015,6 +1073,11 @@ class RagIngest(Construct):
         audio_job_complete.otherwise(wait_audio_transcribe)
 
         process_audio.next(delete_transcription_job)
+        # End of the audio and non-chunked video branches
+        delete_transcription_job.next(count_completed)
+        # End of the text and PDF branches
+        process_text.next(count_completed)
+        process_pdf.next(count_completed)
 
         # Connect video branch - NEW WORKFLOW
         # Step 1: Check file size
@@ -1082,6 +1145,8 @@ class RagIngest(Construct):
         # Connect chunk map state
         process_video_chunks_map.item_processor(start_chunk_transcription)
         chunk_large_video.next(process_video_chunks_map)
+        # Once per document, after all its chunks
+        process_video_chunks_map.next(count_completed)
 
         # Connect regular (non-chunked) video workflow
         start_video_transcription.next(wait_video_transcribe)
@@ -1107,14 +1172,8 @@ class RagIngest(Construct):
             retry_on_service_exceptions=True,
         )
 
-        # Succeed state after quarantine (don't fail the entire workflow)
-        video_quarantine_success = sfn.Succeed(
-            self,
-            "VideoQuarantineSuccess",
-            comment="Failed video moved to quarantine folder",
-        )
-
-        quarantine_failed_video.next(video_quarantine_success)
+        # Counted as failed, then the run continues (don't fail the entire workflow)
+        quarantine_failed_video.next(count_failed)
 
         video_job_complete.when(
             sfn.Condition.string_equals(
@@ -1175,7 +1234,8 @@ class RagIngest(Construct):
         acquire_lock.next(process_bucket_data)
 
         # Connect Process-Bucket-Data to Map state
-        process_bucket_data.next(map_state)
+        process_bucket_data.next(set_total)
+        set_total.next(map_state)
 
         # Create the state machine
         state_machine = sfn.StateMachine(
@@ -1239,6 +1299,7 @@ class RagIngest(Construct):
         self.processed_files_table = processed_files_table
         self.state_machine = state_machine
         self.lock_table = lock_table
+        self.run_table = run_table
 
         CfnOutput(
             self,

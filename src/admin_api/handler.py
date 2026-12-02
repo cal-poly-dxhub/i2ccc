@@ -27,6 +27,7 @@ paginator = ddb.get_paginator("query")
 STATE_MACHINE_ARN = os.environ["STATE_MACHINE_ARN"]
 DOCUMENTS_TABLE = os.environ["DOCUMENTS_TABLE"]
 LOCK_TABLE = os.environ["LOCK_TABLE"]
+RUN_TABLE = os.environ["RUN_TABLE"]
 ROOT_QUERY_GSI_NAME = os.environ["ROOT_QUERY_GSI_NAME"]
 # Same key the ingestion state machine writes and the unlock lambda deletes
 LOCK_KEY = os.environ.get("LOCK_KEY", "ingest-lock")
@@ -68,6 +69,38 @@ def ingest_status():
     """Reports whether an ingestion is running via the lock."""
     running = ingest_lock_held()
     return {"running": running}
+
+@app.get("/ingest/progress")
+def ingest_progress():
+    """Progress of the running ingestion: how many documents it found, completed and failed."""
+    lock = ddb.get_item(
+        TableName=LOCK_TABLE,
+        Key={"PK": {"S": LOCK_KEY}},
+        ConsistentRead=True,
+    ).get("Item")
+    if not lock:
+        return {"running": False, "progress": None}
+
+    row = ddb.get_item(
+        TableName=RUN_TABLE,
+        Key={"execution_arn": lock["execution_arn"]},
+        ConsistentRead=True,
+    ).get("Item")
+    if not row:
+        # The run holds the lock but has not written its first counter yet
+        return {"running": True, "progress": None}
+
+    def count(name):
+        return int(row[name]["N"]) if name in row else 0
+
+    return {
+        "running": True,
+        "progress": {
+            "total": int(row["total"]["N"]) if "total" in row else None,
+            "completed": count("completed"),
+            "failed": count("failed"),
+        },
+    }
 
 @app.get("/sources")
 def list_sources(

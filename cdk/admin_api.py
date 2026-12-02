@@ -35,6 +35,7 @@ class AdminApi(Construct):
         input_assets_bucket: s3.IBucket,
         processed_files_table: dynamodb.ITable,
         lock_table: dynamodb.ITable,
+        run_table: dynamodb.ITable,
         ingestion_state_machine: sfn.IStateMachine,
         opensearch_endpoint: str,
         opensearch_index_name: str,
@@ -89,6 +90,7 @@ class AdminApi(Construct):
         common_env = {
             "DOCUMENTS_TABLE": documents_table.table_name,
             "LOCK_TABLE": lock_table.table_name,
+            "RUN_TABLE": run_table.table_name,
             "PROCESSED_FILES_TABLE": processed_files_table.table_name,
             "BUCKET_NAME": input_assets_bucket.bucket_name,
             "STATE_MACHINE_ARN": ingestion_state_machine.state_machine_arn,
@@ -159,6 +161,7 @@ class AdminApi(Construct):
             )
         )
         lock_table.grant_read_data(function)
+        run_table.grant_read_data(function)
         worker.grant_invoke(function)
 
         # Worker: the deletes, limited to content under the admin prefixes
@@ -206,6 +209,7 @@ class AdminApi(Construct):
         ingest = api.root.add_resource("ingest")
         ingest.add_method("POST", integration, **auth)
         ingest.add_resource("status").add_method("GET", integration, **auth)
+        ingest.add_resource("progress").add_method("GET", integration, **auth)
         api.root.add_resource("sources").add_method("GET", integration, **auth)
 
         self.api = api

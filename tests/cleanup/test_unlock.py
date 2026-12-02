@@ -22,12 +22,19 @@ def lock(monkeypatch):
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
     monkeypatch.setenv("TABLE_NAME", "lock")
     monkeypatch.setenv("LOCK_KEY", LOCK_KEY)
+    monkeypatch.setenv("RUN_TABLE_NAME", "runs")
     with mock_aws():
         ddb = boto3.resource("dynamodb")
         table = ddb.create_table(
             TableName="lock",
             KeySchema=[{"AttributeName": "PK", "KeyType": "HASH"}],
             AttributeDefinitions=[{"AttributeName": "PK", "AttributeType": "S"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        ddb.create_table(
+            TableName="runs",
+            KeySchema=[{"AttributeName": "execution_arn", "KeyType": "HASH"}],
+            AttributeDefinitions=[{"AttributeName": "execution_arn", "AttributeType": "S"}],
             BillingMode="PAY_PER_REQUEST",
         )
         # Load the handler fresh so it binds to the mocked table
@@ -115,3 +122,41 @@ def test_stale_end_event_does_not_release_new_owner(lock):
     acquire(table, ARN_B)
     mod.handler(end_event(ARN_A), None)
     assert held(table)["execution_arn"] == ARN_B
+
+
+THIRTY_DAYS = 30 * 24 * 60 * 60
+
+
+def run_row(arn):
+    return boto3.resource("dynamodb").Table("runs").get_item(Key={"execution_arn": arn}).get("Item")
+
+
+def test_run_row_expires_30_days_after_stop(lock):
+    table, mod = lock
+    boto3.resource("dynamodb").Table("runs").put_item(
+        Item={"execution_arn": ARN_A, "total": 3, "completed": 2, "failed": 1}
+    )
+    acquire(table, ARN_A)
+    event = end_event(ARN_A)
+    event["detail"]["stopDate"] = 1_700_000_000_000  # EventBridge sends epoch milliseconds
+    mod.handler(event, None)
+    row = run_row(ARN_A)
+    assert row["expires_at"] == 1_700_000_000 + THIRTY_DAYS
+    assert (row["total"], row["completed"], row["failed"]) == (3, 2, 1)
+
+
+def test_run_row_expiry_is_set_even_when_lock_is_held_by_another(lock):
+    table, mod = lock
+    boto3.resource("dynamodb").Table("runs").put_item(Item={"execution_arn": ARN_A})
+    acquire(table, ARN_B)
+    mod.handler(end_event(ARN_A), None)
+    assert "expires_at" in run_row(ARN_A)
+    assert held(table)["execution_arn"] == ARN_B
+
+
+def test_rejected_execution_does_not_create_a_run_row(lock):
+    """B was rejected before writing any counters, so its end event must not make a row."""
+    table, mod = lock
+    acquire(table, ARN_A)
+    mod.handler(end_event(ARN_B, "FAILED"), None)
+    assert run_row(ARN_B) is None

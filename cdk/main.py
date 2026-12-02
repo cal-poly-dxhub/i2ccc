@@ -152,6 +152,7 @@ class RagChatbotStack(Stack):
             input_assets_bucket=ingest_stack.input_assets_bucket,
             processed_files_table=ingest_stack.processed_files_table,
             lock_table=ingest_stack.lock_table,
+            run_table=ingest_stack.run_table,
             ingestion_state_machine=ingest_stack.state_machine,
             opensearch_endpoint=ingest_stack.opensearch_endpoint,
             opensearch_index_name=opensearch_index_name,

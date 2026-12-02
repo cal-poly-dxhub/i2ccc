@@ -11,6 +11,7 @@ from pathlib import Path
 os.environ.setdefault("STATE_MACHINE_ARN", "arn:aws:states:us-east-1:123456789012:stateMachine:test")
 os.environ.setdefault("DOCUMENTS_TABLE", "test-documents")
 os.environ.setdefault("LOCK_TABLE", "test-lock")
+os.environ.setdefault("RUN_TABLE", "test-runs")
 os.environ.setdefault("ROOT_QUERY_GSI_NAME", "test-root-query")
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 

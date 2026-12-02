@@ -60,8 +60,20 @@ export const startIngest = () => request<{ executionArn: string }>('POST', 'inge
 export interface IngestStatus {
   running: boolean;
   /** The latest execution. status is a Step Functions status, e.g. SUCCEEDED or FAILED. */
-  lastRun: { status: string; stoppedAt: string | null } | null;
+  lastRun?: { status: string; stoppedAt: string | null } | null;
 }
 
 /** GET /ingest/status: whether an ingestion is running right now, and how the latest one ended. */
 export const getIngestStatus = () => request<IngestStatus>('GET', 'ingest/status');
+
+export interface IngestProgress {
+  /** Documents the run found; null until it has listed them. */
+  total: number | null;
+  completed: number;
+  /** Quarantined, or their task failed. */
+  failed: number;
+}
+
+/** GET /ingest/progress: counts for the running ingestion, or null before it has written any. */
+export const getIngestProgress = async () =>
+  (await request<{ running: boolean; progress: IngestProgress | null }>('GET', 'ingest/progress')).progress;
