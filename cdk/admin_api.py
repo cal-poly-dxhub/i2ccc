@@ -203,7 +203,9 @@ class AdminApi(Construct):
         integration = apigw.LambdaIntegration(function, proxy=True)
         auth = {"authorizer": authorizer, "authorization_type": apigw.AuthorizationType.COGNITO}
 
-        api.root.add_resource("ingest").add_method("POST", integration, **auth)
+        ingest = api.root.add_resource("ingest")
+        ingest.add_method("POST", integration, **auth)
+        ingest.add_resource("status").add_method("GET", integration, **auth)
         api.root.add_resource("sources").add_method("GET", integration, **auth)
 
         self.api = api
