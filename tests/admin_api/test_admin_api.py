@@ -40,6 +40,20 @@ def test_409_when_ingest_running():
     sfn.start_execution.assert_not_called()
 
 
+@pytest.mark.parametrize("lock_item, expected", [({"Item": {"PK": {"S": "ingest-lock"}}}, True), ({}, False)])
+def test_ingest_lock_held(lock_item, expected):
+    with patch.object(handler, "ddb") as ddb:
+        ddb.get_item.return_value = lock_item
+
+        assert handler.ingest_lock_held() is expected
+
+    ddb.get_item.assert_called_once_with(
+        TableName=handler.LOCK_TABLE,
+        Key={"PK": {"S": handler.LOCK_KEY}},
+        ConsistentRead=True,
+    )
+
+
 def get_sources(query=None):
     event = {
         "httpMethod": "GET",
