@@ -1,30 +1,24 @@
-import type { DocumentsPage, Source, SourcesPage } from '../types';
+import type { Source, SourcesPage } from '../types';
 
 // In development Vite proxies /api/ to the deployed API (see vite.config.ts), which avoids CORS
 const baseUrl = import.meta.env.DEV ? '/api/' : (import.meta.env.VITE_API_ENDPOINT as string);
 
-/** An error response from the admin API. code is the API's error string, e.g. "url_already_exists". */
+/** An error response from the admin API. */
 export class ApiError extends Error {
   status: number;
-  code: string;
 
-  constructor(status: number, code: string) {
-    super(`${status} ${code}`);
+  constructor(status: number) {
+    super(`${status}`);
     this.status = status;
-    this.code = code;
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string): Promise<T> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   const idToken = sessionStorage.getItem('cognito_id_token');
   if (idToken) headers.Authorization = `Bearer ${idToken}`;
 
-  const response = await fetch(`${baseUrl.replace(/\/$/, '')}/${path}`, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  const response = await fetch(`${baseUrl.replace(/\/$/, '')}/${path}`, { method, headers });
 
   if (response.status === 401) {
     // Expired or rejected token: sign in again
@@ -32,26 +26,33 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     sessionStorage.removeItem('cognito_access_token');
     window.location.reload();
   }
-  if (!response.ok) {
-    const data = await response.json().catch(() => ({}));
-    throw new ApiError(response.status, typeof data.error === 'string' ? data.error : 'request_failed');
-  }
-  return response.status === 204 ? (undefined as T) : response.json();
+  if (!response.ok) throw new ApiError(response.status);
+  return response.json();
 }
 
-const pageQuery = (limit: number, cursor?: string) =>
-  new URLSearchParams({ limit: String(limit), ...(cursor ? { cursor } : {}) }).toString();
+// The API returns DynamoDB items as-is, so every value is wrapped by type: { S: "text" }
+type DdbItem = Record<string, { S?: string; N?: string } | undefined>;
 
-export const listSources = (limit: number, cursor?: string) =>
-  request<SourcesPage>('GET', `sources?${pageQuery(limit, cursor)}`);
+const str = (item: DdbItem, key: string) => item[key]?.S ?? '';
 
-export const listDocuments = (sourceId: string, limit: number, cursor?: string) =>
-  request<DocumentsPage>('GET', `sources/${encodeURIComponent(sourceId)}/documents?${pageQuery(limit, cursor)}`);
+function toSource(item: DdbItem): Source {
+  const url = str(item, 'item_url');
+  return {
+    id: url,
+    url,
+    title: str(item, 'title') || url,
+    type: str(item, 'item_type') as Source['type'],
+    status: str(item, 'item_status') as Source['status'],
+    addedAt: str(item, 'crawl_ts'),
+  };
+}
 
-export const addSource = (url: string) => request<Source>('POST', 'sources', { url });
+/** GET /sources: roots, newest first. limit is 1 to 50. */
+export async function listSources(limit: number, cursor?: string): Promise<SourcesPage> {
+  const query = new URLSearchParams({ limit: String(limit), ...(cursor ? { page_token: cursor } : {}) });
+  const data = await request<{ items: DdbItem[]; next_token?: string | null }>('GET', `sources?${query}`);
+  return { sources: data.items.map(toSource), nextCursor: data.next_token ?? undefined };
+}
 
-export const rerunSource = (id: string) => request<Source>('POST', `sources/${encodeURIComponent(id)}/rerun`);
-
-export const deleteSource = (id: string) => request<void>('DELETE', `sources/${encodeURIComponent(id)}`);
-
+/** POST /ingest: starts ingestion of all pending documents. Throws ApiError 409 if one is already running. */
 export const startIngest = () => request<{ executionArn: string }>('POST', 'ingest');

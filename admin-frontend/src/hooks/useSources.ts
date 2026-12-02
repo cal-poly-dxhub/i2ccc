@@ -1,34 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as api from '../services/api';
 import type { SourceStatus, SourcesPage } from '../types';
-import { matchSource } from '../urlPatterns';
 
-export type AddResult = 'added' | 'unsupported' | 'duplicate' | 'failed';
-
-export const SOURCES_PER_PAGE = 10;
-// Poll faster while something is crawling, ingesting or being removed
+export const PAGE_SIZES = [10, 25, 50];
+// Poll faster while something is crawling or ingesting
 const ACTIVE_POLL_MS = 5_000;
 const IDLE_POLL_MS = 30_000;
-const BUSY_STATUSES: SourceStatus[] = ['crawling', 'ingest_started', 'cleaning_up'];
-
-const ACTION_ERRORS: Record<string, string> = {
-  crawl_in_progress: 'That source is still crawling. Try again when the crawl finishes.',
-  cleanup_in_progress: 'That source is still being removed. Try again when it finishes.',
-  source_not_found: 'That source no longer exists.',
-};
-
-function actionMessage(error: unknown): string {
-  return (error instanceof api.ApiError && ACTION_ERRORS[error.code]) || 'Something went wrong. Try again.';
-}
+const BUSY_STATUSES: SourceStatus[] = ['crawl_in_progress', 'ingestion_started'];
 
 /**
- * One page of sources from GET /api/sources, polled, plus the actions that change them.
+ * One page of sources from GET /sources, polled, plus the ingest action.
  * Nothing is fetched until enabled is true, so no request goes out before sign-in has a token.
  */
 export function useSources(enabled: boolean) {
   // cursors[i] fetches page i; page 0 has none
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
   const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(PAGE_SIZES[0]);
   const [data, setData] = useState<SourcesPage | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -37,7 +25,7 @@ export function useSources(enabled: boolean) {
   const refresh = useCallback(async () => {
     const requestId = ++latestRequest.current;
     try {
-      const result = await api.listSources(SOURCES_PER_PAGE, cursors[page]);
+      const result = await api.listSources(pageSize, cursors[page]);
       if (requestId !== latestRequest.current) return; // a newer request superseded this one
       if (result.sources.length === 0 && page > 0) {
         // Deletes emptied this page
@@ -49,7 +37,7 @@ export function useSources(enabled: boolean) {
     } catch {
       if (requestId === latestRequest.current) setLoadError(true);
     }
-  }, [cursors, page]);
+  }, [cursors, page, pageSize]);
 
   useEffect(() => {
     if (enabled) refresh();
@@ -61,6 +49,13 @@ export function useSources(enabled: boolean) {
     const id = window.setInterval(refresh, active ? ACTIVE_POLL_MS : IDLE_POLL_MS);
     return () => window.clearInterval(id);
   }, [refresh, active, enabled]);
+
+  // Cursors belong to one page size, so start over from the first page
+  const changePageSize = useCallback((size: number) => {
+    setPageSize(size);
+    setCursors([undefined]);
+    setPage(0);
+  }, []);
 
   const goToPage = useCallback(
     (next: number) => {
@@ -76,56 +71,31 @@ export function useSources(enabled: boolean) {
     [page, data],
   );
 
-  const addSource = useCallback(
-    async (rawUrl: string): Promise<AddResult> => {
-      // Same listing as the server (shared/source_urls.yaml), so obvious mistakes skip the round trip
-      if (!matchSource(rawUrl)) return 'unsupported';
-      try {
-        await api.addSource(rawUrl.trim());
-      } catch (error) {
-        if (error instanceof api.ApiError && error.code === 'unsupported_url') return 'unsupported';
-        if (error instanceof api.ApiError && error.code === 'url_already_exists') return 'duplicate';
-        return 'failed';
-      }
-      setActionError(null);
-      // New sources are listed first
-      if (page === 0) await refresh();
-      else setPage(0);
-      return 'added';
-    },
-    [page, refresh],
-  );
-
-  const runAction = useCallback(
-    async (action: () => Promise<unknown>) => {
-      try {
-        await action();
-        setActionError(null);
-      } catch (error) {
-        setActionError(actionMessage(error));
-      }
-      await refresh();
-    },
-    [refresh],
-  );
-
-  const rerunSource = useCallback((id: string) => runAction(() => api.rerunSource(id)), [runAction]);
-  const deleteSource = useCallback((id: string) => runAction(() => api.deleteSource(id)), [runAction]);
   /** Ingest every crawled document that is not ingested yet, whichever source it belongs to. */
-  const ingestAll = useCallback(() => runAction(api.startIngest), [runAction]);
+  const ingestAll = useCallback(async () => {
+    try {
+      await api.startIngest();
+      setActionError(null);
+    } catch (error) {
+      setActionError(
+        error instanceof api.ApiError && error.status === 409
+          ? 'Ingestion is already running. Try again when it finishes.'
+          : 'Could not start ingestion. Try again.',
+      );
+    }
+    await refresh();
+  }, [refresh]);
 
   return {
     sources: data?.sources ?? [],
-    pendingCount: data?.pendingCount ?? 0,
     loaded: data !== null,
     loadError,
     actionError,
     page,
+    pageSize,
+    changePageSize,
     hasNextPage: Boolean(data?.nextCursor),
     goToPage,
-    addSource,
-    rerunSource,
-    deleteSource,
     ingestAll,
   };
 }

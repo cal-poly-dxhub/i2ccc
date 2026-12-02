@@ -1,6 +1,5 @@
 import { Play } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
-import AddSourcePanel from './components/AddSourcePanel';
 import Navbar from './components/Navbar';
 import SourcesTable from './components/SourcesTable';
 import { useAuth } from './hooks/useAuth';
@@ -10,16 +9,14 @@ export default function App() {
   const { isAuthenticated, isLoading, authError, user, logout } = useAuth();
   const {
     sources,
-    pendingCount,
     loaded,
     loadError,
     actionError,
     page,
+    pageSize,
+    changePageSize,
     hasNextPage,
     goToPage,
-    addSource,
-    rerunSource,
-    deleteSource,
     ingestAll,
   } = useSources(isAuthenticated);
   const [ingesting, setIngesting] = useState(false);
@@ -61,7 +58,7 @@ export default function App() {
           <button
             type="button"
             className="btn-primary"
-            disabled={pendingCount === 0 || ingesting}
+            disabled={ingesting}
             onClick={async () => {
               setIngesting(true);
               await ingestAll();
@@ -69,10 +66,9 @@ export default function App() {
             }}
           >
             <Play size={14} aria-hidden="true" />
-            Ingest new documents{pendingCount > 0 ? ` (${pendingCount})` : ''}
+            Ingest new documents
           </button>
         </div>
-        <AddSourcePanel onAdd={addSource} />
         {actionError && (
           <p role="alert" className="text-sm font-medium text-[var(--color-error)]">
             {actionError}
@@ -87,10 +83,10 @@ export default function App() {
           <SourcesTable
             sources={sources}
             page={page}
+            pageSize={pageSize}
+            onPageSizeChange={changePageSize}
             hasNextPage={hasNextPage}
             onPageChange={goToPage}
-            onRerun={rerunSource}
-            onDeleteSource={deleteSource}
           />
         )}
       </main>
