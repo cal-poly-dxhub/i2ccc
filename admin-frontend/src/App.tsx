@@ -1,17 +1,22 @@
-import { Play } from 'lucide-react';
+import { Loader2, Play } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 import Navbar from './components/Navbar';
 import SourcesTable from './components/SourcesTable';
 import { useAuth } from './hooks/useAuth';
 import { useSources } from './hooks/useSources';
 
+const NOTICE_COLOR = {
+  success: 'text-[var(--color-success)]',
+  error: 'text-[var(--color-error)]',
+};
+
 export default function App() {
   const { isAuthenticated, isLoading, authError, user, logout } = useAuth();
   const {
     sources,
     loaded,
-    loadError,
-    actionError,
+    notice,
+    ingestRunning,
     page,
     pageSize,
     changePageSize,
@@ -19,7 +24,6 @@ export default function App() {
     goToPage,
     ingestAll,
   } = useSources(isAuthenticated);
-  const [ingesting, setIngesting] = useState(false);
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     localStorage.getItem('i2-theme') === 'dark' ? 'dark' : 'light',
   );
@@ -58,25 +62,24 @@ export default function App() {
           <button
             type="button"
             className="btn-primary"
-            disabled={ingesting}
-            onClick={async () => {
-              setIngesting(true);
-              await ingestAll();
-              setIngesting(false);
-            }}
+            disabled={ingestRunning !== false}
+            onClick={ingestAll}
           >
-            <Play size={14} aria-hidden="true" />
-            Ingest new documents
+            {ingestRunning === false ? (
+              <Play size={14} aria-hidden="true" />
+            ) : (
+              <Loader2 size={14} className="spin" aria-hidden="true" />
+            )}
+            {ingestRunning === null
+              ? 'Checking…'
+              : ingestRunning
+                ? 'Documents ingesting…'
+                : 'Ingest new documents'}
           </button>
         </div>
-        {actionError && (
-          <p role="alert" className="text-sm font-medium text-[var(--color-error)]">
-            {actionError}
-          </p>
-        )}
-        {loadError && (
-          <p role="alert" className="text-sm font-medium text-[var(--color-error)]">
-            Could not load sources. Retrying…
+        {notice && (
+          <p role="alert" className={`text-sm font-medium ${NOTICE_COLOR[notice.tone]}`}>
+            {notice.text}
           </p>
         )}
         {loaded && (

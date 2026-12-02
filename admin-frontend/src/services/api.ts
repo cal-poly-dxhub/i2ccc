@@ -56,3 +56,12 @@ export async function listSources(limit: number, cursor?: string): Promise<Sourc
 
 /** POST /ingest: starts ingestion of all pending documents. Throws ApiError 409 if one is already running. */
 export const startIngest = () => request<{ executionArn: string }>('POST', 'ingest');
+
+export interface IngestStatus {
+  running: boolean;
+  /** The latest execution. status is a Step Functions status, e.g. SUCCEEDED or FAILED. */
+  lastRun: { status: string; stoppedAt: string | null } | null;
+}
+
+/** GET /ingest/status: whether an ingestion is running right now, and how the latest one ended. */
+export const getIngestStatus = () => request<IngestStatus>('GET', 'ingest/status');

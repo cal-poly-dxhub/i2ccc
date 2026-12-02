@@ -63,6 +63,11 @@ def start_ingest():
         "message": "Ingestion started successfully",
     }, 202
 
+@app.get("/ingest/status")
+def ingest_status():
+    """Reports whether an ingestion is running via the lock."""
+    running = ingest_lock_held()
+    return {"running": running}
 
 @app.get("/sources")
 def list_sources(
