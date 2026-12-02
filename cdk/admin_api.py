@@ -59,7 +59,7 @@ class AdminApi(Construct):
         root_query_gsi_name = "query_all_roots"
         documents_table.add_global_secondary_index(
             index_name=root_query_gsi_name,
-            partition_key=dynamodb.Attribute(name="root_url", type=dynamodb.AttributeType.STRING),
+            partition_key=dynamodb.Attribute(name="list_key", type=dynamodb.AttributeType.STRING),
             sort_key=dynamodb.Attribute(name="crawl_ts", type=dynamodb.AttributeType.STRING),
             projection_type=dynamodb.ProjectionType.INCLUDE,
             non_key_attributes=["title", "item_status", "item_type", "level"],
@@ -204,6 +204,7 @@ class AdminApi(Construct):
         auth = {"authorizer": authorizer, "authorization_type": apigw.AuthorizationType.COGNITO}
 
         api.root.add_resource("ingest").add_method("POST", integration, **auth)
+        api.root.add_resource("sources").add_method("GET", integration, **auth)
 
         self.api = api
         self.api_url = api.url
