@@ -205,6 +205,15 @@ def progress_store(aws_backend):
 
 
 @pytest.fixture
+def documents(aws_backend):
+    """A DocumentsStore on a table with the design doc's schema (docs/admin-table-design.md)."""
+    from i2cc_scraper.aws.documents import DocumentsStore, table_definition
+    name = 'documents-' + uuid.uuid4().hex[:12]
+    aws_backend.dynamodb.create_table(**table_definition(name))
+    return DocumentsStore(name)
+
+
+@pytest.fixture
 def bucket(aws_backend):
     name = f'i2cc-test-{uuid.uuid4().hex[:12]}'
     aws_backend.s3.create_bucket(Bucket=name)
