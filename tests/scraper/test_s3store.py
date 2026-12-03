@@ -1,5 +1,6 @@
 """S3Store specifics, against Moto's in-process S3: the layout and object metadata i2ccc's ingestion
 reads, streaming big downloads, and telling ingestion about replaced files."""
+import hashlib
 from dataclasses import replace
 from datetime import timedelta
 
@@ -264,3 +265,25 @@ def test_the_invalidator_clears_the_processed_entry_and_the_vectors(aws_backend,
     IngestInvalidator(table, search, 'chatbot-vs', dynamodb=aws_backend.dynamodb).invalidate(uri, 'F1')
     assert 'Item' not in aws_backend.dynamodb.get_item(TableName=table, Key={'s3_uri': {'S': uri}})
     assert search.docs == {'other': 'F2'}
+
+
+# --- Records in a bucket of their own --------------------------------------------------------------
+
+def test_with_a_metadata_bucket_the_ingest_bucket_holds_only_content(aws_backend, split_s3_store,
+                                                                       tmp_path):
+    store = split_s3_store
+    path = tmp_path / 'deck.pdf'
+    path.write_bytes(b'%PDF deck')
+    stored = store.put(Record(key='google_drive/deck', source_url='https://drive.google.com/file/d/deck/view',
+                              type='google_drive', files=[], content_sha256=hashlib.sha256(b'%PDF deck').hexdigest(),
+                              title='Deck'), [('.pdf', path)])
+    assert keys(store) == [stored.files[0]]                       # content only, no Record
+    meta = aws_backend.s3.list_objects_v2(Bucket=store.metadata_bucket, Prefix=store.prefix)
+    assert [o['Key'][len(store.prefix):] for o in meta['Contents']] == ['google_drive/deck.metadata.json']
+    again = store.get('google_drive/deck')
+    assert again.files == stored.files and again.etag
+    store.put_record(again, expected=again)                      # conditional writes still work
+    with pytest.raises(ConflictError):
+        store.put_record(again, expected=None)
+    store.delete('google_drive/deck')
+    assert store.get('google_drive/deck') is None and keys(store) == []

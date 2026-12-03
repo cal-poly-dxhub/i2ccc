@@ -1,8 +1,11 @@
 """A Store in an S3 bucket, laid out for the i2ccc ingestion pipeline:
 
-    <prefix><key>.metadata.json               the Record
+    <prefix><key>.metadata.json               the Record (in metadata_bucket, if given)
     <prefix><key>/<hash>/<Title><suffix>      its content files
     <prefix>.staging/<uuid>                   downloads in progress (stage())
+
+With a metadata_bucket, Records live there and only content (and staging) is in `bucket`, so the
+ingestion bucket holds nothing but what is ingested.
 
 i2ccc ingests every .txt/.vtt/.pdf/.mp4 in the bucket, reads the S3 object metadata that its own
 uploader writes (source-url, member-content, parent-folder-name/url, relative-start-time), and
@@ -89,11 +92,12 @@ def object_metadata(record: Record, object_key: str) -> dict[str, str]:
 
 class S3Store:
     def __init__(self, bucket: str, prefix: str = '', client=None,
-                 invalidator: Optional[Invalidator] = None):
+                 invalidator: Optional[Invalidator] = None, metadata_bucket: str = ''):
         import boto3
         if prefix and not prefix.endswith('/'):
             prefix += '/'
         self.bucket, self.prefix = bucket, prefix
+        self.metadata_bucket = metadata_bucket or bucket
         self.client = client or boto3.client('s3')
         self.invalidator = invalidator
 
@@ -124,7 +128,7 @@ class S3Store:
 
     def get(self, key: str) -> Optional[Record]:
         try:
-            response = get_object(self.client, self.bucket, self._record_key(key))
+            response = get_object(self.client, self.metadata_bucket, self._record_key(key))
         except ClientError as exc:
             if exc.response['Error']['Code'] in ('NoSuchKey', '404'):
                 return None
@@ -232,7 +236,7 @@ class S3Store:
         current = self.get(key)
         if current is not None:
             self._invalidate(current.files, strict=True)
-        self.client.delete_object(Bucket=self.bucket, Key=self._record_key(key))
+        self.client.delete_object(Bucket=self.metadata_bucket, Key=self._record_key(key))
         self._delete([obj['Key'][len(self.prefix):] for obj in self._objects_under(key)])
 
     # -- internals -------------------------------------------------------------------------
@@ -245,7 +249,7 @@ class S3Store:
             condition['IfMatch'] = expected.etag
         try:
             response = self.client.put_object(
-                Bucket=self.bucket, Key=self._record_key(record.key),
+                Bucket=self.metadata_bucket, Key=self._record_key(record.key),
                 Body=record.to_json().encode('utf-8'), ContentType='application/json',
                 **condition)
         except ClientError as exc:

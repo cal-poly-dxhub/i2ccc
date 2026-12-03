@@ -218,6 +218,21 @@ def s3_store(aws_backend, bucket):
     return S3Store(bucket, f'test-{uuid.uuid4().hex[:12]}/', client=aws_backend.s3)
 
 
+@pytest.fixture
+def metadata_bucket(aws_backend):
+    name = f'i2cc-meta-{uuid.uuid4().hex[:12]}'
+    aws_backend.s3.create_bucket(Bucket=name)
+    return name
+
+
+@pytest.fixture
+def split_s3_store(aws_backend, bucket, metadata_bucket):
+    """An S3Store whose Records are in a bucket of their own, as deployed."""
+    from i2cc_scraper.aws import S3Store
+    return S3Store(bucket, f'test-{uuid.uuid4().hex[:12]}/', client=aws_backend.s3,
+                   metadata_bucket=metadata_bucket)
+
+
 @pytest.fixture(autouse=True)
 def no_internet(monkeypatch):
     """Fail any test that tries to connect anywhere but this machine: tests must not depend on

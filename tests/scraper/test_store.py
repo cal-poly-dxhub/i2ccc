@@ -1,5 +1,5 @@
 """The behaviour every Store must have, parametrized over the implementations: LocalStore, and
-S3Store against Moto's in-process S3 (see conftest.aws_backend)."""
+S3Store against Moto's in-process S3, with Records in the content bucket or their own."""
 import errno
 import shutil
 import threading
@@ -10,13 +10,15 @@ import pytest
 
 from i2cc_scraper.store import UNCHECKED, ConflictError, LocalStore, Record
 
-STORES = ['local', 's3']
+STORES = ['local', 's3', 's3-split']
 
 
 @pytest.fixture(params=STORES)
 def any_store(request, tmp_path):
     if request.param == 's3':
         return request.getfixturevalue('s3_store')
+    if request.param == 's3-split':   # Records in their own bucket, as deployed
+        return request.getfixturevalue('split_s3_store')
     return LocalStore(tmp_path / 'store')
 
 
@@ -57,7 +59,7 @@ def exists(store, stored_name) -> bool:
 def raw_record(store, key) -> str:
     if isinstance(store, LocalStore):
         return store.path(key + '.metadata.json').read_text()
-    return store.client.get_object(Bucket=store.bucket,
+    return store.client.get_object(Bucket=store.metadata_bucket,
                                    Key=store.prefix + key + '.metadata.json')['Body'].read().decode()
 
 
