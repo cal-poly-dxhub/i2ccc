@@ -675,9 +675,9 @@ image; each function's CMD picks its handler) and `cdk/scraper.py` the CDK const
   `internet2.edu`) and private addresses.
 - **It doesn't start ingestion.** Stored files are picked up by i2ccc's next ingestion run;
   replaced ones have been made ready for it (§5, the S3 store).
-- **Tested locally:** the handlers run in order against Moto's in-process S3 and DynamoDB in
-  `tests/scraper/test_handlers.py`; the same was done with the built image under the Lambda Runtime
-  Interface Emulator. The state machine itself is checked by `cdk synth` only.
+- **Tested locally:** `tests/scraper/test_handlers.py` runs the handlers in order against Moto's
+  in-process S3 and DynamoDB mocks. The handlers were also tested in the built Lambda image.
+  `cdk synth` checks the state machine definition.
 
 ## 10. Testing
 

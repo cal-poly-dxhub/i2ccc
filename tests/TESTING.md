@@ -38,10 +38,9 @@ pip install -r requirements.txt -r requirements-dev.txt
 pytest
 ```
 
-The S3 store and the Lambda handlers run against [Moto](https://docs.getmoto.org/)'s
-in-process S3 and DynamoDB, so they run with the default command: no emulator, Docker, AWS
-credentials, or endpoint configuration. Each test gets fresh state and dummy credentials, and
-the fixture ignores configured AWS endpoints and profiles.
+The default test command runs the S3 store and Lambda handler tests against
+[Moto](https://docs.getmoto.org/)'s in-process S3 and DynamoDB mocks. The fixture gives each
+test fresh state and dummy credentials and ignores configured AWS endpoints and profiles.
 
 The mocked AWS suite covers the S3 store (content and Records in separate buckets), the
 handlers run in order, and the admin documents table: claiming a root, levels and folders,

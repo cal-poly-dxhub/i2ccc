@@ -65,7 +65,5 @@ jobs:
           # Exit-zero treats all errors as warnings, allowing the workflow to continue
           flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
 
-      # Local tests only. Emulator tests skip without a loopback endpoint;
-      # live AWS/Drive end-to-end tests are deliberately excluded.
       - name: Run Python tests
         run: python -m pytest tests/scraper tests/ingest_utils
