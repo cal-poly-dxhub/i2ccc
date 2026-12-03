@@ -644,14 +644,19 @@ image; each function's CMD picks its handler) and `cdk/scraper.py` the CDK const
 
 ```
  {"url", "depth"?}                                          (a staff member submits a page)
-   Crawl     crawl_into_store(url, ctx, depth)       pages stored as read -> .runs/<id>/crawl.json
+   Crawl     claim the root; crawl_into_store(...)   pages stored as read -> .runs/<id>/crawl.json
    Plan      dedupe, expand() every asset, dedupe    -> .runs/<id>/items.json (+ plan.json)
    IngestEachItem   Distributed Map over items.json, one Lambda per item:
              ingest(item, ctx)                       -> .runs/<id>/results/<sha1(url)>.json
                TransientError -> Retry (1 min, x3 backoff, 3 attempts); failures tolerated
-   Report    counts + failures                       -> .runs/<id>/report.json; the run's output
+   Report    counts + failures; close the crawl      -> .runs/<id>/report.json; the run's output
 ```
 
+- **Progress goes to the admin dashboard's documents table** through `aws/documents.py`, a
+  `Progress` reporter: one row per URL, the crawl's root and its children with their levels,
+  statuses, and each stored file's SHA-256 and change marker. Crawl claims the root (one crawl of
+  it at a time), Report closes it, and `execution_status` closes crawls whose execution ended
+  early. The rules (shared URLs, folders, fencing) are in the README.
 - **Plain data between steps.** Steps hand each other S3 keys (state is limited to 256 KB);
   items are `asdict(Source)`, read back with `Source.of()`. The run ID is the execution name.
 - **One container, many invocations.** `handlers._setup()` builds the store and `Config` once

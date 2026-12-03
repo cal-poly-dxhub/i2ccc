@@ -119,85 +119,79 @@ the next ingestion run picks up the new version. The state machine doesn't start
 * `src/scraper/Dockerfile` — the Lambda image (this directory is the build context).
 * `cdk/scraper.py` — the CDK construct, `ScraperPipeline` (its docstring shows how to wire it to
   `RagIngest`). Output: the state machine's ARN.
-* Invoke the construct's `start_function` with `{"url": "https://internet2.edu/...", "depth": 1}`.
-  It returns `source_id`, `run_id`, `execution_arn`, and `created`. Submitting the same source
-  while active returns that run (including its original depth). The execution's output is the summary, and
+* Start an execution of the state machine with `{"url": "https://internet2.edu/...", "depth": 1}`
+  (`depth` optional, 0-3). Its name is the run ID. The execution's output is the summary, and
   `i2cc-scraper/.runs/<execution name>/report.json` in the metadata bucket has every item's result.
+  No HTTP endpoint is included: the admin backend that will submit crawls is separate.
 
-### Discovery and download progress
+### The admin dashboard's documents table
 
-`SCRAPER_PROGRESS_TABLE` enables incremental DynamoDB reporting in the Lambda handlers.
-Without it, the library, CLI, and existing S3 reporting continue to work. This tracks discovery
-and downloading only: `stored` means content reached S3, not that search ingestion completed.
-No frontend HTTP endpoints are included.
+The handlers report each crawl into the admin dashboard's documents table
+([docs/admin-table-design.md](../../docs/admin-table-design.md)), which the admin API construct
+owns; `cdk/main.py` passes it to `ScraperPipeline` as `documents_table` and each function gets
+its name as `DOCUMENTS_TABLE`. There is one dashboard for everyone: rows aren't per user. The
+code is `i2cc_scraper/aws/documents.py`, and its `table_definition(name)` is the schema the tests
+create.
 
-The table has string `pk`/`sk` keys and a `sources` GSI (`catalog_pk`/`catalog_sk`). The schema
-used by the mocked AWS tests is `i2cc_scraper.aws.progress.table_definition(name)`:
+One row per URL (`item_url`). A **root** is the URL a crawl started from: `list_key = "ROOT"`,
+`level` 0. A **child** is a URL found under it: `root_url`, and its `level` (1 = linked from the
+root, 2 = from a level-1 page, ...). Both have `title` (the page or file's own title once known,
+the link text before that, else the URL), `crawl_ts` (ISO 8601 UTC with milliseconds, when this
+crawl of it started), `item_type` (`page`, `pdf`, `document`, `video`, `audio`: by the stored
+file once there is one, by the link before), and `item_status`:
 
-| pk | sk | Record |
-| --- | --- | --- |
-| `SOURCE#<source_id>` | `META` | Persistent source, title, latest/active run, latest phase and final counts |
-| `SOURCE#<source_id>` | `RUN#<timestamp>#<run_id>` | Run history, with final status and counts |
-| `RUN#<run_id>` | `META` | Execution ARN, phase, outcome, discovery completeness, timestamps |
-| `RUN#<run_id>` | `ITEM#<item_id>` | One discovered page, folder, or document and its progress |
-| `RUN#<run_id>` | `EDGE#<parent_id>#<child_id>` | Where an item was found, link text, and context |
+| | in progress | done | failed |
+| --- | --- | --- | --- |
+| Root | `crawl_in_progress` | `crawl_complete` (even if some children failed) | `crawl_failed`: its own page failed, or the run did |
+| Child | `crawl_in_progress` | `crawl_success` (stored, unchanged, or nothing to store) | `crawl_failed` |
 
-IDs are hashes of the existing normalized URL/provider identity, so link variants share an
-item. Every parent relationship is recorded before deduplicating work. Pages and folders can
-have multiple parents and cycles; clients traversing the graph must keep a visited set.
-Folder nodes survive expansion, including empty folders and failed listings. Run counts count
-unique items, not relationships. An edge does not mean a second download is queued.
+The scraper doesn't track ingestion: that is the regularly scheduled ingestion run's job. Each
+row also has `run_id` (the crawl that last owned it), `content_sha256` and `source_version` (the
+stored file's SHA-256 and the source's change marker), `error_reason` and `error_message` when it
+failed, `note` (why a success stored nothing, e.g. `no_text`), `updated_at`, and on roots
+`finished_at`.
 
-Each item has independent `discovery_status` (`queued`, `running`, `complete`, `failed`,
-`deferred`, `not_applicable`) and `content_status` (`queued`, `checking`, `downloading`,
-`retrying`, `stored`, `failed`, `deferred`, `skipped`, `not_applicable`). Stored results retain
-`new`/`updated`/`unchanged`, file references, and the store key. Errors include a reason and
-message. A page finishing discovery does not imply its children have finished downloading.
-
-Use the Python query methods on `ProgressStore(table_name)`: `get_source`, `get_run`,
-`get_item(run_id, url)`, `list_sources`, `list_runs(source_id)`, `list_items(run_id)`, and
-`list_children(run_id, parent_url)`. List methods return `items` and `next_key`; pass that key
-back as `after`, even if a filtered page was empty. `limit` defaults to 100. Child results are
-edges referencing item IDs. `summarize(run_id)` queries all item pages to calculate live
-counts; final counts are stored on the run and source when it finishes. GSI catalog reads are
-eventually consistent; run/item reads use the base table with strong consistency.
-
-Run metadata, history, items, and edges have `expires_at` set to 30 days after run creation.
-Enable DynamoDB TTL on that numeric epoch-seconds attribute. Query methods hide expired rows
-while AWS asynchronously deletes them. Source records and their latest summary persist.
-
-Source claims are transactional, so simultaneous submissions return one active run. The
-starter persists the original request and uses the run UUID as the Standard execution name;
-retrying an uncertain start uses exactly the same name and input. Each download attempt has
-a version that fences out late updates from older attempts. Finalization freezes run writes,
-marks unfinished work explicitly, records final counts, and releases the source for another run.
-EventBridge terminal execution events and a five-minute reconciliation job handle timeouts,
-stopped executions, missed events, and interrupted starts/finalizers.
-
-The CDK construct exposes `progress_table`, `start_function`, and
-`grant_frontend_access(admin_role)` (or the `frontend_role` constructor argument). The designated
-frontend role gets table reads and permission to invoke the starter; workers own progress
-writes. The construct creates no public function URL or frontend API. Integrate it into the
-existing `RagChatbotStack` through `stack.scraper.grant_frontend_access(admin_role)`
-when the admin frontend supplies its IAM role. Deployment still uses `app.py` and
-the normal `cdk deploy` flow in `us-east-1`; no separate app or stack is needed.
-CDK retains the table on stack removal and enables point-in-time recovery.
+* **One crawl per root.** The Crawl step claims the root and fails with `CrawlInProgress` while
+  another crawl of it is running. A refused start URL is rejected before it gets a row.
+* **Unchanged content is skipped.** A download is skipped when its source's change marker
+  (HTTP ETag/Last-Modified, Drive `modifiedTime`) matches the stored one. A page, or a file whose
+  source has no marker, is fetched and its SHA-256 compared: if it matches, nothing is stored
+  again. The comparison uses the item's Record (in the metadata bucket), which holds the same
+  hash and marker as its row.
+* **Shared URLs.** A URL has one row and one root. Another root's crawl that finds it keeps its
+  `root_url`, `level`, and `crawl_ts`; it writes the row only when the content it fetched was new,
+  updated, or failed (status, hash, and marker), and never while the row's own crawl is running.
+  A root found as another crawl's link only gets its hash updated. A URL submitted as a root
+  becomes a root, leaving the listing of a root it was found under.
+* **Drive folders have no rows.** Their files sit at the folder's level, one below the page that
+  linked it; files in subfolders share it. A folder that can't be listed is in `report.json` only.
+* **Fencing and closing.** Writes to a crawl's own rows are conditioned on its `run_id`, so a late
+  task can't overwrite a newer crawl. Report closes the crawl: whatever is still in progress fails
+  (`unavailable`), then the root completes. The workflow's catch, terminal execution events, and
+  a five-minute schedule that looks for roots still in progress close crawls whose execution
+  ended early (`timed_out`, `aborted`, ...). Rows of an earlier crawl that the new one doesn't
+  find again keep their last status.
 
 ### Scraper permissions
 
 Each function has its own role. `cdk/scraper.py` grants exact runtime actions rather than
 generic S3 or DynamoDB read/write bundles:
 
-| Function | S3 | Progress database | Other access |
+| Function | S3 | Documents table | Other access |
 | --- | --- | --- | --- |
-| Crawl | Content read/write/cleanup; write `crawl.json` | Item reads, queries, transactional puts/checks | Clear scraper-owned processed-file rows; clean vectors in the configured index |
-| Plan | Read `crawl.json`; write `items.json`/`plan.json` | Item reads, queries, transactional puts/checks | Read the configured Google secret |
-| Download | Content/staging read/write/cleanup; write per-item results | Item reads, transactional puts/checks | Read the Google secret; clear scraper-owned processed-file rows and vectors |
-| Report | Read run inputs/results; write `report.json` | Item reads, queries, transactional puts | None |
-| Failure | None | Item reads, queries, transactional puts | None |
-| Starter | None | Item reads and transactional puts | Start this state machine; describe its executions |
-| Reconciler | None | Item reads, queries, transactional puts; query the `sources` index | Start this state machine; describe its executions |
-| Admin frontend | None | `GetItem`/`Query` on this table; `Query` on `sources` | Invoke the starter only |
+| Crawl | Content read/write/cleanup; Records; write `crawl.json` | `GetItem`, `UpdateItem` | Clear scraper-owned processed-file rows; clean vectors in the configured index |
+| Plan | Read `crawl.json`; write `items.json`/`plan.json` | `GetItem`, `UpdateItem`, `DeleteItem` (a link that lists as a folder) | Read the configured Google secret |
+| Download | Content/staging read/write/cleanup; Records; write per-item results | `GetItem`, `UpdateItem` | Read the Google secret; clear scraper-owned processed-file rows and vectors |
+| Report | Read run inputs/results; write `report.json` | `GetItem`, `UpdateItem`; `Query` on `sort_children_within_root` | None |
+| Failure | None | as Report | None |
+| Reconciler | None | as Report, plus `Query` on `query_all_roots` | Describe this state machine's executions |
+
+Content and staging are in the ingest bucket; Records and run files are in the scraper's
+metadata bucket, under the same prefixes. No scraper function can start executions: only the
+workflow itself may, for its Distributed Map's child executions. Rows are written with
+conditional `UpdateItem` only; there is no `PutItem`, `Scan`, or batch write. DynamoDB IAM can't
+limit which `item_url`s a function writes, so the conditions in `documents.py` are what keep a
+crawl to its own rows.
 
 Content access is confined to the scraper's `pages/`, `files/`, `google_drive/`, `youtube/`,
 and `panopto/` paths. Bucket listing always requires a permitted `s3:prefix`; it cannot list
@@ -206,9 +200,7 @@ There are no ACL, retention, legal-hold, tagging, or object-version API grants.
 Missing-key reads confirm an ambiguous S3 403 through a list of that exact key prefix; an
 existing denied object or a denied list remains an authorization error.
 
-Progress writes are limited to `TransactWriteItems` and `SOURCE#`/`RUN#` partition families.
-Workers have no `Scan`, `DeleteItem`, or DynamoDB Streams grants on this table. Processed-file
-deletion is restricted by `dynamodb:LeadingKeys` to S3 URIs under the scraper's content paths;
+Processed-file deletion is restricted by `dynamodb:LeadingKeys` to S3 URIs under the scraper's content paths;
 the `ForAllValues` conditions also require the key to be present with `Null: false`.
 
 The workflow reads only run `items.json` objects and writes only its Map-results path. It can
@@ -230,7 +222,7 @@ The SDK-action baseline can be regenerated locally with IAM Policy Autopilot (no
 ```sh
 DISABLE_IAM_POLICY_AUTOPILOT_TELEMETRY=true uvx iam-policy-autopilot@latest generate-policies \
   "$PWD/src/scraper/i2cc_scraper/aws/handlers.py" \
-  "$PWD/src/scraper/i2cc_scraper/aws/progress.py" \
+  "$PWD/src/scraper/i2cc_scraper/aws/documents.py" \
   "$PWD/src/scraper/i2cc_scraper/aws/s3store.py" \
   "$PWD/src/scraper/i2cc_scraper/aws/invalidate.py" \
   --region us-east-1 --service-hints s3 dynamodb secretsmanager stepfunctions states --pretty
@@ -244,7 +236,8 @@ enforcement**. No live permissions are changed by running either test suite.
 
 `.venv/bin/python -m pytest` also runs the S3 store and the handlers end to end against Moto's
 in-process S3 and DynamoDB (`tests/scraper/test_s3store.py`, `tests/scraper/test_handlers.py`), plus
-transaction races, retry ordering, pagination, and retention (`tests/scraper/test_progress.py`).
+the documents table's rules: claims, levels, folders, shared URLs, fencing, and closing a crawl
+(`tests/scraper/test_documents.py`).
 Each test gets fresh mocked state and dummy credentials; configured AWS endpoints and profiles
 are ignored. `tests/scraper/test_cdk_scraper.py` synthesizes the construct
 locally when `aws-cdk-lib` is installed; it does not build images or deploy resources.

@@ -43,10 +43,11 @@ in-process S3 and DynamoDB, so they run with the default command: no emulator, D
 credentials, or endpoint configuration. Each test gets fresh state and dummy credentials, and
 the fixture ignores configured AWS endpoints and profiles.
 
-The mocked AWS suite covers incremental discovery/download reporting, shared children and
-folder cycles, simultaneous submissions, retry ordering, interrupted finalization, pagination,
-and 30-day retention. It creates tables with the production key/index schema and TTL setting.
-Moto checks application behavior, not IAM enforcement.
+The mocked AWS suite covers the S3 store (content and Records in separate buckets), the
+handlers run in order, and the admin documents table: claiming a root, levels and folders,
+URLs shared between roots, skipping unchanged content, fencing late workers, and closing crawls
+that end early (`tests/scraper/test_documents.py`). It creates the table with the design doc's
+key and index schema. Moto checks application behavior, not IAM enforcement.
 
 `tests/scraper/test_cdk_scraper.py` synthesizes the scraper construct and the existing
 `RagChatbotStack` in `us-east-1`. The full-stack test substitutes unbundled Lambda source
