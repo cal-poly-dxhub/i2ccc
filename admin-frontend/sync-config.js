@@ -40,8 +40,8 @@ try {
   const clientId = get('CognitoAppClientId');
   if (!domain || !clientId) throw new Error(`Cognito outputs not found on stack ${stackName}`);
   // AdminAPIEndpoint ends at the stage (".../prod/"); the admin routes hang directly off it
-  const adminApi = get('AdminAPIEndpoint');
-  if (!adminApi) throw new Error(`AdminAPIEndpoint output not found on stack ${stackName}`);
+  const adminApi = get('AdminApiRestApiEndpoint');
+  if (!adminApi) throw new Error(`AdminApiRestApiEndpoint output not found on stack ${stackName}`);
 
   const origin = 'http://localhost:5174';
   const env = [
