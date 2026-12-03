@@ -1,7 +1,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
-from botocore.exceptions import ClientError, ConnectTimeoutError
+from botocore.exceptions import ClientError, ConnectTimeoutError, ParamValidationError
 import json
 
 import handler  # env vars and sys.path are set in conftest.py
@@ -673,3 +673,48 @@ def test_a_retry_that_fails_to_start_is_audited(caplog):
         with pytest.raises(ClientError):
             call("POST", "/sources/retry", {"url": ROOT_URL})
     assert [line["outcome"] for line in audit_lines(caplog)] == ["start_failed"]
+
+
+# --- GET /sources with a bad page_token -----------------------------------------------------------------
+
+class RaisingPaginator:
+    def __init__(self, error):
+        self.error = error
+
+    def paginate(self, **kwargs):
+        error = self.error
+        def build_full_result():
+            raise error
+        return MagicMock(build_full_result=build_full_result)
+
+
+VALIDATION = ClientError({"Error": {"Code": "ValidationException", "Message": "bad key"}}, "Query")
+
+
+@pytest.mark.parametrize("error", [ParamValidationError(report="Invalid type for parameter ExclusiveStartKey"), VALIDATION])
+def test_a_bad_page_token_is_a_400(error):
+    with patch.object(handler, "paginator", RaisingPaginator(error)):
+        resp = get_sources({"limit": "10", "page_token": "garbage"})
+    assert resp["statusCode"] == 400
+    assert json.loads(resp["body"]) == {"message": "Invalid page_token"}
+
+
+def test_a_real_bad_token_from_botocore_is_a_400():
+    """botocore's own token decoding and parameter check. Stubber checks call order before
+    parameters are validated, so it needs a queued response; validation rejects the call
+    before that response is used, and nothing reaches the network."""
+    from botocore.stub import Stubber
+    with Stubber(handler.ddb) as stub:
+        stub.add_response("query", {"Items": []})
+        resp = get_sources({"limit": "10", "page_token": "not-a-token!!"})
+    assert resp["statusCode"] == 400
+
+
+@pytest.mark.parametrize("query, error", [
+    ({"limit": "10"}, VALIDATION),                                      # no token: not the client's fault
+    ({"limit": "10", "page_token": "t"}, ClientError({"Error": {"Code": "ProvisionedThroughputExceededException"}}, "Query")),
+])
+def test_other_query_errors_are_not_reported_as_bad_tokens(query, error):
+    with patch.object(handler, "paginator", RaisingPaginator(error)):
+        with pytest.raises(ClientError):
+            get_sources(query)

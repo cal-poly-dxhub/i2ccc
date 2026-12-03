@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import logging
 from typing import Any, Annotated
 import boto3
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
 from datetime import datetime, UTC
 from urllib.parse import urlparse
 
@@ -375,16 +375,27 @@ def list_sources(
     if page_token:
         config["StartingToken"] = page_token
 
-    result = (
-        paginator.paginate(
-            TableName=DOCUMENTS_TABLE,
-            IndexName=ROOT_QUERY_GSI_NAME,
-            KeyConditionExpression="list_key = :lk",
-            ExpressionAttributeValues={":lk": {"S": "ROOT"}},
-            ScanIndexForward=False,
-            PaginationConfig=config,
-        ).build_full_result()
-    )  # Iterate through all dynamo results and construct complete result
+    try:
+        result = (
+            paginator.paginate(
+                TableName=DOCUMENTS_TABLE,
+                IndexName=ROOT_QUERY_GSI_NAME,
+                KeyConditionExpression="list_key = :lk",
+                ExpressionAttributeValues={":lk": {"S": "ROOT"}},
+                ScanIndexForward=False,
+                PaginationConfig=config,
+            ).build_full_result()
+        )  # Iterate through all dynamo results and construct complete result
+    except (ParamValidationError, ClientError) as exc:
+        # A token botocore can't decode fails its parameter check before any request; one that
+        # decodes to a key this index doesn't have is DynamoDB's ValidationException. Either
+        # way the client sent a bad token, so say so rather than fail with a 500.
+        bad_token = isinstance(exc, ParamValidationError) or (
+            exc.response["Error"]["Code"] == "ValidationException"
+        )
+        if page_token and bad_token:
+            return {"message": "Invalid page_token"}, 400
+        raise
 
     roots = result["Items"]
     with ThreadPoolExecutor(max_workers=CHILD_QUERY_WORKERS) as pool:
