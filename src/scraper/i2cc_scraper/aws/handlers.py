@@ -1,10 +1,17 @@
 """Lambda handlers of the scraper state machine. One container image; each function runs one:
 
-    crawl   {"input": {"url", "depth"?}, "run_id"}  crawl from url, storing each page as it's read
+    crawl   {"input": {"url", "depth"?}, "run_id"}  claim the root on the dashboard, then crawl
+                                                    from url, storing each page as it's read
     plan    crawl's output                          dedupe the assets, expand Drive folders, dedupe
-    ingest  {"run_id", "item"}                      download and store one item (a Distributed Map
+    ingest  {"run_id", "url", "item"}               download and store one item (a Distributed Map
                                                     runs it for every item in plan's items file)
-    report  plan's output                           what happened: the state machine's output
+    report  plan's output                           what happened: the state machine's output;
+                                                    closes the crawl on the dashboard
+    execution_status                                closes crawls whose execution ended early
+
+Start an execution with {"url", "depth"?}; its name is the run ID. Progress goes to the admin
+dashboard's documents table (DOCUMENTS_TABLE, docs/admin-table-design.md), one row per URL:
+only one crawl of a root runs at a time, and a URL whose content is unchanged is not stored again.
 
 Steps hand each other S3 keys, not data: a run's files are under <prefix>.runs/<run_id>/ (Step
 Functions state is limited to 256 KB). ingest raises TransientError for a failure worth
@@ -14,13 +21,15 @@ Content goes to SCRAPER_BUCKET (i2ccc's ingest bucket). Each item's Record and e
 go to SCRAPER_METADATA_BUCKET (the content bucket if unset), so the ingest bucket holds only what
 is ingested.
 
-Environment: SCRAPER_BUCKET, SCRAPER_METADATA_BUCKET, SCRAPER_PREFIX; PROCESSED_FILES_TABLE, OPENSEARCH_ENDPOINT and
+Environment: SCRAPER_BUCKET, SCRAPER_METADATA_BUCKET, SCRAPER_PREFIX; DOCUMENTS_TABLE;
+SCRAPER_STATE_MACHINE_ARN (the reconciler); PROCESSED_FILES_TABLE, OPENSEARCH_ENDPOINT and
 INDEX_NAME (i2ccc's, so replaced files get ingested again; optional); GOOGLE_CREDENTIALS_SECRET
 (a Secrets Manager secret holding a service-account key; optional: public links without it);
 and I2CC_* settings (config.Config.from_env), e.g. I2CC_ALLOWED_START_DOMAINS=internet2.edu.
 """
 import functools
 import hashlib
+import json
 import logging
 import os
 import re
@@ -35,8 +44,10 @@ from ..downloader import (Context, DeadlineExceeded, DownloadError, DownloadResu
                           failed_result, ingest as ingest_one)
 from ..downloader.models import FAILED
 from ..logs import setup_logging
+from ..netguard import validate_start_url
 from ..progress import NULL_PROGRESS
-from .progress import ProgressStore, RunStarter
+from ..url_classifier import classify_url
+from .documents import IN_PROGRESS, CrawlInProgress, DocumentsStore
 from .invalidate import IngestInvalidator, opensearch_client
 from .s3store import S3Store, read_json, write_json
 
@@ -88,16 +99,20 @@ def _drive_client():
     return DriveClient(key)
 
 
-def _progress_store():
-    name = os.environ.get('SCRAPER_PROGRESS_TABLE')
-    return ProgressStore(name) if name else None
+def _documents() -> Optional[DocumentsStore]:
+    name = os.environ.get('DOCUMENTS_TABLE')
+    return DocumentsStore(name) if name else None
 
 
-def _context(lambda_context, drive: bool = False, run_id: str = '') -> Context:
+def _reporter(root_url: str, run_id: str):
+    """This crawl's progress reporter for the documents table, or none without a table."""
+    documents = _documents()
+    return documents.reporter(root_url, run_id) if documents else NULL_PROGRESS
+
+
+def _context(lambda_context, drive: bool = False, progress=NULL_PROGRESS) -> Context:
     store, config = _setup()
     budget = lambda_context.get_remaining_time_in_millis() / 1000 - MARGIN
-    progress_store = _progress_store()
-    progress = progress_store.reporter(run_id) if progress_store and run_id else NULL_PROGRESS
     return Context(store, config=config, drive=_drive_client() if drive else None, budget=budget,
                    progress=progress,
                    reserve=min(60.0, budget * 0.1))
@@ -108,6 +123,14 @@ def _run_id(event: dict) -> str:
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
         raise ValueError(f'"run_id" must be 1-80 letters, digits, "-" or "_": {run_id!r}')
     return run_id
+
+
+def _root_url(event: dict) -> str:
+    """The URL the crawl started from: `url` in every step's input after the first."""
+    url = event.get('url')
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError('"url" (the crawl\'s start URL) is required')
+    return url.strip()
 
 
 def _run_key(store: S3Store, run_id: str, name: str) -> str:
@@ -137,33 +160,22 @@ def _request(request):
     return url.strip(), depth
 
 
-def start(event: dict, lambda_context) -> dict:
-    """Invoke from the admin frontend's role. Returns the active run on repeated submissions."""
-    url, depth = _request(event)
-    from ..netguard import validate_start_url
-    from ..url_classifier import classify_url
-    if classify_url(url) is None:
-        validate_start_url(url, Config.from_env())
-    store = _progress_store()
-    if store is None:
-        raise RuntimeError('SCRAPER_PROGRESS_TABLE is required')
-    return RunStarter(store, os.environ['SCRAPER_STATE_MACHINE_ARN']).start(url, depth)
-
-
 def _step(phase):
-    """Finalize an infrastructure failure; document failures are handled in the item task."""
+    """Close the run as failed if a step breaks; document failures are handled per item."""
     def decorate(fn):
         @functools.wraps(fn)
         def invoke(event, lambda_context):
-            store = _progress_store()
             run_id = _run_id(event)
-            if store and phase != 'crawling':
-                store.phase(run_id, phase)
             try:
                 return fn(event, lambda_context)
+            except CrawlInProgress:
+                raise              # another run owns the root: nothing of ours to close
             except Exception as exc:
-                if store:
-                    store.finish(run_id, status='failed', error=str(exc), reason=phase)
+                documents = _documents()
+                url = (event.get('input') or {}).get('url') if phase == 'crawling' else event.get('url')
+                if documents and isinstance(url, str) and url.strip():
+                    documents.finish(url.strip(), run_id, failed=True, reason=phase,
+                                     error=str(exc))
                 raise
         return invoke
     return decorate
@@ -171,19 +183,18 @@ def _step(phase):
 
 @_step('crawling')
 def crawl(event: dict, lambda_context) -> dict:
+    """The first step: claim the root (one crawl of it at a time), then crawl from it."""
     url, depth = _request(event.get('input') or {})
     run_id = _run_id(event)
-    progress_store = _progress_store()
-    if progress_store:
-        claim = progress_store.claim(url, depth, run_id=run_id)
-        if claim.run_id != run_id:
-            raise ValueError(f'Source already has an active run: {claim.run_id}')
-        progress_store.phase(run_id, 'crawling')
-        if event.get('execution_arn'):
-            progress_store.bind_execution(run_id, event['execution_arn'])
+    config = _setup()[1]
+    if classify_url(url) is None:              # a page: refuse a URL we may not crawl, before
+        validate_start_url(url, config)        # it gets a row on the dashboard
+    documents = _documents()
+    if documents:
+        documents.claim_root(url, run_id, kind=classify_url(url) or '')
     store = _setup()[0]
-    with _context(lambda_context, run_id=run_id) as ctx:
-        report = crawl_into_store(url.strip(), ctx, depth,
+    with _context(lambda_context, progress=_reporter(url, run_id)) as ctx:
+        report = crawl_into_store(url, ctx, depth,
                                   time_limit=max(1.0, ctx.time_left() - ctx.reserve))
     key = _run_key(store, run_id, 'crawl.json')
     write_json(store.client, store.metadata_bucket, key, {
@@ -200,8 +211,12 @@ def plan(event: dict, lambda_context) -> dict:
     run_id = _run_id(event)
     store = _setup()[0]
     found = read_json(store.client, store.metadata_bucket, _run_key(store, run_id, 'crawl.json'))
+    progress = _reporter(found['url'], run_id)
+    if hasattr(progress, 'note_level'):        # each asset's depth: a folder's files share it
+        for asset in found['assets']:
+            progress.note_level(asset['url'], asset['depth'])
     items, failures = [], []
-    with _context(lambda_context, drive=True, run_id=run_id) as ctx:
+    with _context(lambda_context, drive=True, progress=progress) as ctx:
         for asset in dedupe(found['assets'], ctx.options):
             try:
                 expanded = expand(asset, ctx)
@@ -218,18 +233,17 @@ def plan(event: dict, lambda_context) -> dict:
     write_json(store.client, store.metadata_bucket, items_key, [asdict(i) for i in items])
     write_json(store.client, store.metadata_bucket, _run_key(store, run_id, 'plan.json'),
                {'failures': [asdict(f) for f in failures]})
-    progress_store = _progress_store()
-    if progress_store:
-        progress_store.phase(run_id, 'downloading', discovery_complete=not found['truncated'])
     return {'run_id': run_id, 'url': found['url'], 'bucket': store.metadata_bucket,
             'items_key': items_key, 'items': len(items), 'failures': len(failures)}
 
 
 def ingest(event: dict, lambda_context) -> dict:
+    """One planned item: {"run_id", "url" (the crawl's root), "item"}. An item whose source
+    reports it unchanged (same change marker, or the same SHA-256 once fetched) isn't stored again."""
     run_id = _run_id(event)
     store = _setup()[0]
     item = Source.of(event['item'])
-    with _context(lambda_context, drive=True, run_id=run_id) as ctx:
+    with _context(lambda_context, drive=True, progress=_reporter(_root_url(event), run_id)) as ctx:
         try:
             result = ingest_one(item, ctx)    # TransientError: raised, for the retry
         except DeadlineExceeded as exc:       # a retry would run out of time the same way
@@ -264,56 +278,75 @@ def report(event: dict, lambda_context) -> dict:
     write_json(store.client, store.metadata_bucket, key, {'url': found['url'], 'results': rows})
     failed = [{k: r[k] for k in ('url', 'title', 'reason', 'error')}
               for r in rows if r['status'] == FAILED]
-    progress_store = _progress_store()
-    if progress_store:
-        progress_store.finish(run_id, report_key=key)
+    documents = _documents()
+    if documents:
+        # Items without a result (retries ran out, a task died) are still in progress: they fail.
+        documents.finish(found['url'], run_id, reason='unavailable',
+                         error='Not stored: it kept failing temporarily (or timed out) after retries.')
     return {'run_id': run_id, 'url': found['url'],
             'counts': dict(Counter(r['status'] for r in rows)), 'truncated': found['truncated'],
             'failed': failed[:50], 'report_key': key}
 
 
-def execution_status(event: dict, lambda_context) -> None:
-    """Reconcile terminal executions, including tasks killed before reporting a result.
+TERMINAL = ('SUCCEEDED', 'FAILED', 'TIMED_OUT', 'ABORTED')
 
-    EventBridge events give prompt updates. A scheduled invocation checks active sources as
-    a fallback for lost events and repairs a starter killed between claiming and starting.
+
+def execution_status(event: dict, lambda_context) -> None:
+    """Close crawls whose execution ended without reporting it, including tasks killed mid-way.
+
+    Three callers: the workflow's catch ({"run_id", "url", "failure"}), EventBridge's terminal
+    execution events, and a schedule that looks for roots still in progress (lost events, or an
+    execution stopped from the console). An execution that succeeded has already finished its
+    root in Report; finishing it again changes nothing.
     """
-    store = _progress_store()
-    if store is None:
+    documents = _documents()
+    if documents is None:
         return
     if 'failure' in event:
         failure = event['failure']
-        store.finish(_run_id(event), status='failed', error=failure.get('Cause', ''),
-                     reason=failure.get('Error', 'workflow_error'))
+        documents.finish(_root_url(event), _run_id(event), failed=True,
+                         reason=failure.get('Error', 'workflow_error'),
+                         error=failure.get('Cause', ''))
         return
     import boto3
     client = boto3.client('stepfunctions')
     detail = event.get('detail')
     if detail:
-        runs = [{'run_id': detail['name'], 'execution_arn': detail['executionArn']}]
-    else:
-        def active_runs():
-            after = None
-            while True:
-                page = store.list_sources(after=after)
-                for source in page['items']:
-                    if source.get('active_run_id'):
-                        run = store.get_run(source['active_run_id'])
-                        if run:
-                            yield run
-                after = page['next_key']
-                if not after:
-                    break
-        runs = active_runs()
-    for run in runs:
-        arn = run.get('execution_arn')
-        if not arn:
-            if run.get('status') == 'queued':
-                RunStarter(store, os.environ['SCRAPER_STATE_MACHINE_ARN'], client=client).start(
-                    run['url'], int(run['depth']))
+        _close(documents, detail['name'], detail['status'], detail.get('input'),
+               detail.get('cause', ''), client, detail.get('executionArn', ''))
+        return
+    machine = os.environ['SCRAPER_STATE_MACHINE_ARN']
+    for root in list(documents.roots(status=IN_PROGRESS)):
+        row = documents.get(root['item_url'])
+        if not row or row.get('item_status') != IN_PROGRESS or not row.get('run_id'):
             continue
-        state = client.describe_execution(executionArn=arn)
-        status = state['status']
-        if status in ('FAILED', 'TIMED_OUT', 'ABORTED', 'SUCCEEDED'):
-            store.finish(run['run_id'], status=(None if status == 'SUCCEEDED' else status.lower()),
-                         error=state.get('cause', ''), reason=state.get('error', ''))
+        arn = _execution_arn(machine, row['run_id'])
+        try:
+            state = client.describe_execution(executionArn=arn)
+        except client.exceptions.ExecutionDoesNotExist:
+            documents.finish(row['item_url'], row['run_id'], failed=True, reason='not_found',
+                             error='The crawl\'s execution no longer exists.')
+            continue
+        if state['status'] in TERMINAL:
+            documents.finish(row['item_url'], row['run_id'],
+                             failed=state['status'] != 'SUCCEEDED',
+                             reason=state['status'].lower(), error=state.get('cause', ''))
+
+
+def _close(documents, run_id, status, raw_input, cause, client, arn):
+    if status not in TERMINAL:
+        return
+    if raw_input is None and arn:               # events can omit an oversized input
+        raw_input = client.describe_execution(executionArn=arn).get('input')
+    try:
+        url = (json.loads(raw_input or '{}').get('url') or '').strip()
+    except (TypeError, ValueError):
+        url = ''
+    if url:
+        documents.finish(url, run_id, failed=status != 'SUCCEEDED', reason=status.lower(),
+                         error=cause)
+
+
+def _execution_arn(state_machine_arn: str, name: str) -> str:
+    head, machine = state_machine_arn.split(':stateMachine:')
+    return f'{head}:execution:{machine.split(":")[0]}:{name}'

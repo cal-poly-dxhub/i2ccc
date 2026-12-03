@@ -26,13 +26,12 @@ def policies(tmp_path):
     documents = dynamodb.Table(stack, 'Documents', partition_key=dynamodb.Attribute(
         name='item_url', type=dynamodb.AttributeType.STRING))
     secret = secretsmanager.Secret(stack, 'Google')
-    admin = iam.Role(stack, 'Admin', assumed_by=iam.ServicePrincipal('lambda.amazonaws.com'))
     scraper = ScraperPipeline(
         stack, 'Scraper', input_assets_bucket=bucket, processed_files_table=cache, documents_table=documents,
         opensearch_endpoint='https://test.us-east-1.aoss.amazonaws.com',
         opensearch_index_name='test-index', opensearch_collection_name='test-collection',
         opensearch_collection_arn='arn:aws:aoss:us-east-1:000000000000:collection/test',
-        google_credentials_secret=secret, frontend_role=admin,
+        google_credentials_secret=secret,
     )
     resources = Template.from_stack(stack).to_json()['Resources']
     app.synth()
@@ -71,23 +70,21 @@ def function_role(resources, label):
 def test_each_function_has_only_its_required_actions(policies):
     resources, _, _ = policies
     logs = {'logs:CreateLogStream', 'logs:PutLogEvents'}
-    read_write = {'dynamodb:GetItem', 'dynamodb:PutItem'}
+    read = {'dynamodb:GetItem'}
     query = {'dynamodb:Query'}
-    check = {'dynamodb:ConditionCheckItem'}
     objects = {'s3:GetObject', 's3:PutObject', 's3:ListBucket'}
     cleanup = {'s3:DeleteObject', 's3:AbortMultipartUpload', 'dynamodb:DeleteItem',
                'aoss:APIAccessAll'}
     secret = {'secretsmanager:GetSecretValue'}
-    execution = {'states:StartExecution', 'states:DescribeExecution'}
     documents = {'dynamodb:UpdateItem'}   # with GetItem (above); Plan also deletes folder rows
     expected = {
-        'Crawl': logs | read_write | documents | query | check | objects | cleanup,
-        'Plan': logs | read_write | documents | {'dynamodb:DeleteItem'} | query | check | objects | secret,
-        'Ingest': logs | read_write | documents | check | objects | cleanup | secret,
-        'Report': logs | read_write | documents | query | objects,
-        'Failure': logs | read_write | documents | query,
-        'Start': logs | read_write | execution,
-        'Reconcile': logs | read_write | documents | query | execution,
+        'Crawl': logs | read | documents | objects | cleanup,
+        'Plan': logs | read | documents | {'dynamodb:DeleteItem'} | objects | secret,
+        'Ingest': logs | read | documents | objects | cleanup | secret,
+        'Report': logs | read | documents | query | objects,
+        'Failure': logs | read | documents | query,
+        # Closes crawls only: it looks executions up and never starts one.
+        'Reconcile': logs | read | documents | query | {'states:DescribeExecution'},
     }
     for label, allowed in expected.items():
         role_id, statements = function_role(resources, label)
@@ -118,18 +115,12 @@ def test_s3_grants_cannot_reach_other_ingestion_data(policies):
                         assert 's3:DeleteObject' not in actions
 
 
-def test_transactions_cache_deletion_and_index_access_are_bounded(policies):
-    resources, stack, scraper = policies
-    table = stack.resolve(scraper.progress_table.table_arn)
-    for label in ('Crawl', 'Plan', 'Ingest', 'Report', 'Failure', 'Start', 'Reconcile'):
+def test_cache_deletion_is_bounded_to_scraper_content(policies):
+    resources, _, _ = policies
+    for label in ('Crawl', 'Plan', 'Ingest', 'Report', 'Failure', 'Reconcile'):
         _, statements = function_role(resources, label)
         for statement in statements:
             actions = as_list(statement['Action'])
-            if 'dynamodb:PutItem' in actions:
-                assert statement['Resource'] in (table, [table])
-                conditions = statement['Condition']
-                assert conditions['StringEquals']['dynamodb:EnclosingOperation'] == 'TransactWriteItems'
-                assert conditions['Null']['dynamodb:LeadingKeys'] == 'false'
             if 'dynamodb:DeleteItem' in actions and 'Documents' not in json.dumps(statement['Resource']):
                 assert label in ('Crawl', 'Ingest')
                 conditions = statement['Condition']
@@ -140,14 +131,9 @@ def test_transactions_cache_deletion_and_index_access_are_bounded(policies):
                     's3://scraper-input-bucket/i2cc-scraper/files/id/content.pdf', p) for p in patterns)
                 assert not any(fnmatch.fnmatchcase(
                     's3://scraper-input-bucket/files-to-process/private.pdf', p) for p in patterns)
-            if '/index/' in json.dumps(statement['Resource']) and 'ProgressTable' in json.dumps(
-                    statement['Resource']):
-                assert label == 'Reconcile'
-                assert actions == ['dynamodb:Query']
-                assert '/index/sources' in json.dumps(statement['Resource'])
 
 
-def test_workflow_and_admin_are_scoped_to_scraper_resources(policies):
+def test_workflow_and_reconciler_are_scoped_to_scraper_resources(policies):
     resources, stack, scraper = policies
     role_id = stack.resolve(scraper.state_machine.role.role_arn)['Fn::GetAtt'][0]
     statements = role_statements(resources, role_id)
@@ -162,19 +148,18 @@ def test_workflow_and_admin_are_scoped_to_scraper_resources(policies):
     assert trust['Condition']['StringEquals'] == {'aws:SourceAccount': '000000000000'}
     assert literal(trust['Condition']['ArnLike']['aws:SourceArn'], resources) == (
         'arn:aws:states:us-east-1:000000000000:stateMachine:*')
-    for label in ('Start', 'Reconcile'):
-        _, permissions = function_role(resources, label)
-        for statement in permissions:
-            if 'states:DescribeExecution' in as_list(statement['Action']):
-                assert ':execution:' in json.dumps(statement['Resource'])
-                assert 'ScraperScraperStateMachine' in json.dumps(statement['Resource'])
-            if 'states:StartExecution' in as_list(statement['Action']):
-                assert statement['Resource'] == stack.resolve(scraper.state_machine.state_machine_arn)
-    admin_id = next(name for name, row in resources.items()
-                    if name.startswith('Admin') and row['Type'] == 'AWS::IAM::Role')
-    admin_statements = role_statements(resources, admin_id)
-    assert {a for s in admin_statements for a in as_list(s['Action'])} == {
-        'dynamodb:GetItem', 'dynamodb:Query', 'lambda:InvokeFunction'}
+    _, permissions = function_role(resources, 'Reconcile')
+    for statement in permissions:
+        if 'states:DescribeExecution' in as_list(statement['Action']):
+            assert ':execution:' in json.dumps(statement['Resource'])
+            assert 'ScraperScraperStateMachine' in json.dumps(statement['Resource'])
+    # No scraper function can start executions (whoever submits crawls is granted that). Only
+    # the workflow itself may, for its Distributed Map's child executions of itself.
+    starts = [(row['Properties']['Roles'], s['Resource'])
+              for row in resources.values() if row['Type'] == 'AWS::IAM::Policy'
+              for s in row['Properties']['PolicyDocument']['Statement']
+              if 'states:StartExecution' in as_list(s['Action'])]
+    assert starts == [([{'Ref': role_id}], stack.resolve(scraper.state_machine.state_machine_arn))]
 
 
 def test_index_cleanup_has_no_index_management_or_unrelated_principals(policies):
@@ -186,7 +171,7 @@ def test_index_cleanup_has_no_index_management_or_unrelated_principals(policies)
     assert 'aoss:ReadDocument' in text and 'aoss:WriteDocument' in text
     assert 'CreateIndex' not in text and 'DeleteIndex' not in text and 'index/test-collection/*' not in text
     assert 'ScraperCrawlFunctionServiceRole' in text and 'ScraperIngestFunctionServiceRole' in text
-    for label in ('Plan', 'Report', 'Failure', 'Start', 'Reconcile'):
+    for label in ('Plan', 'Report', 'Failure', 'Reconcile'):
         assert f'Scraper{label}FunctionServiceRole' not in text
     for name, row in resources.items():
         if row['Type'] == 'AWS::Lambda::Function':

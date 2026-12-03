@@ -1,5 +1,6 @@
 """Synthesize locally: no credentials, Docker builds, AWS lookups, or deployment."""
 import json
+from importlib import import_module
 
 import pytest
 
@@ -12,7 +13,7 @@ from aws_cdk.assertions import Template
 from cdk.scraper import ScraperPipeline
 
 
-def test_progress_table_workflow_and_frontend_grants_synthesize(tmp_path):
+def test_the_workflow_reports_into_the_given_documents_table_and_owns_no_table(tmp_path):
     app = cdk.App(outdir=str(tmp_path / 'cdk.out'))
     stack = cdk.Stack(app, 'ScraperTest', env=cdk.Environment(
         account='000000000000', region='us-east-1'))
@@ -21,52 +22,44 @@ def test_progress_table_workflow_and_frontend_grants_synthesize(tmp_path):
         name='s3_uri', type=dynamodb.AttributeType.STRING))
     documents = dynamodb.Table(stack, 'Documents', partition_key=dynamodb.Attribute(
         name='item_url', type=dynamodb.AttributeType.STRING))
-    frontend = iam.Role(stack, 'AdminFrontend', assumed_by=iam.ServicePrincipal('lambda.amazonaws.com'))
     scraper = ScraperPipeline(
         stack, 'Scraper', input_assets_bucket=bucket, processed_files_table=processed, documents_table=documents,
         opensearch_endpoint='https://test.us-east-1.aoss.amazonaws.com',
         opensearch_index_name='test',
         opensearch_collection_arn='arn:aws:aoss:us-east-1:000000000000:collection/test',
         opensearch_collection_name='test-collection',
-        frontend_role=frontend,
     )
     template = Template.from_stack(stack)
-    template.has_resource_properties('AWS::DynamoDB::Table', {
-        'BillingMode': 'PAY_PER_REQUEST',
-        'TimeToLiveSpecification': {'AttributeName': 'expires_at', 'Enabled': True},
-        'PointInTimeRecoverySpecification': {'PointInTimeRecoveryEnabled': True},
-        'GlobalSecondaryIndexes': [{
-            'IndexName': 'sources',
-            'KeySchema': [{'AttributeName': 'catalog_pk', 'KeyType': 'HASH'},
-                          {'AttributeName': 'catalog_sk', 'KeyType': 'RANGE'}],
-            'Projection': {'ProjectionType': 'ALL'},
-        }],
-    })
     resources = template.to_json()['Resources']
-    progress = next(r for r in resources.values() if r['Type'] == 'AWS::DynamoDB::Table'
-                    and 'TimeToLiveSpecification' in r['Properties'])
-    assert progress['DeletionPolicy'] == progress['UpdateReplacePolicy'] == 'Retain'
+    # The old progress table is gone: the only tables are the ones passed in.
+    tables = {name for name, r in resources.items() if r['Type'] == 'AWS::DynamoDB::Table'}
+    assert {t.rstrip('0123456789ABCDEF') for t in tables} == {'Processed', 'Documents'}
+    documents_id = next(t for t in tables if t.startswith('Documents'))
     functions = {r['Properties']['ImageConfig']['Command'][0].rsplit('.', 1)[-1]: r
                  for r in resources.values() if r['Type'] == 'AWS::Lambda::Function'}
-    assert 'start' in functions
-    assert 'SCRAPER_STATE_MACHINE_ARN' in functions['start']['Properties']['Environment']['Variables']
+    assert set(functions) == {'crawl', 'plan', 'ingest', 'report', 'execution_status'}
+    for function in functions.values():
+        command = function['Properties']['ImageConfig']['Command'][0]
+        module, entrypoint = command.rsplit('.', 1)
+        assert callable(getattr(import_module(module), entrypoint))
+        variables = function['Properties']['Environment']['Variables']
+        assert variables['DOCUMENTS_TABLE'] == {'Ref': documents_id}
+        assert 'SCRAPER_PROGRESS_TABLE' not in variables
     assert not any(r['Type'] in ('AWS::ApiGateway::RestApi', 'AWS::Lambda::Url')
                    for r in resources.values())
-    policy = next(r['Properties']['PolicyDocument'] for name, r in resources.items()
-                  if name.startswith('AdminFrontendDefaultPolicy'))
-    actions = {action for statement in policy['Statement']
-               for action in (statement['Action'] if isinstance(statement['Action'], list)
-                              else [statement['Action']])}
-    assert 'lambda:InvokeFunction' in actions and 'dynamodb:Query' in actions
-    assert not actions & {'states:StartExecution', 'dynamodb:PutItem', 'dynamodb:UpdateItem',
-                          'dynamodb:DeleteItem', 's3:GetObject'}
     template.resource_count_is('AWS::Events::Rule', 2)
-    definition = json.dumps(next(r['Properties']['DefinitionString'] for r in resources.values()
-                                 if r['Type'] == 'AWS::StepFunctions::StateMachine'))
-    assert 'RecordFailure' in definition and 'execution_arn' in definition
-    assert scraper.start_function is not None
+    machine = next(r for r in resources.values() if r['Type'] == 'AWS::StepFunctions::StateMachine')
+    definition = json.loads(''.join(part if isinstance(part, str) else 'REF'
+                                    for part in machine['Properties']['DefinitionString']['Fn::Join'][1]))
+    states = definition['States']
+    assert definition['StartAt'] == 'Crawl'
+    # The crawl's root reaches every item, and the failure catch, so both can close the crawl.
+    selector = states['IngestEachItem']['ItemSelector']
+    assert selector['url.$'] == '$.url' and selector['run_id.$'] == '$.run_id'
+    assert states['RecordFailure']['Parameters']['url.$'] == '$.url'
+    assert states['RecordFailure']['Parameters']['run_id.$'] == '$$.Execution.Name'
+    assert scraper.metadata_bucket is not None
     app.synth()  # also checks dependencies and produces an assembly only in the temp directory
-
 
 
 def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
@@ -106,7 +99,7 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
         'Environment': {'Variables': {
             'SCRAPER_BUCKET': stack.resolve(ingest.input_assets_bucket.bucket_name),
             'PROCESSED_FILES_TABLE': stack.resolve(ingest.processed_files_table.table_name),
-            'SCRAPER_PROGRESS_TABLE': stack.resolve(stack.scraper.progress_table.table_name),
+            'SCRAPER_METADATA_BUCKET': stack.resolve(stack.scraper.metadata_bucket.bucket_name),
             'DOCUMENTS_TABLE': documents_ref,
         }},
     })
@@ -119,6 +112,5 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
     resources = template.to_json()['Resources']
     for name, resource in resources.items():
         if resource['Type'] == 'AWS::IAM::Policy' and not name.startswith('Scraper'):
-            assert 'ScraperProgressTable' not in json.dumps(resource['Properties'])
-            assert 'ScraperStartFunction' not in json.dumps(resource['Properties'])
+            assert 'ScraperMetadataBucket' not in json.dumps(resource['Properties'])
     assert len(app.synth().stacks) == 1

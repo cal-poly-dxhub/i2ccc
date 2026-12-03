@@ -3,8 +3,9 @@ and downloads what it links to into the ingest bucket, ready for DataIngestionSt
 
     Crawl -> Plan -> IngestEachItem (Distributed Map, one Lambda per item) -> Report
 
-Invoke start_function with {"url": "https://internet2.edu/...", "depth": 1} (depth optional, 0-3).
-It returns the existing active run for repeated submissions of the same source. The workflow's
+Start an execution with {"url": "https://internet2.edu/...", "depth": 1} (depth optional, 0-3).
+Its first step claims the URL as a root in the admin dashboard's documents table and fails while
+another crawl of it is in progress; every step then reports into that table. The workflow's
 output is the run's summary (counts, failures, the S3 key of the full report). It doesn't start
 ingestion: what it stores is picked up by the next ingestion run.
 
@@ -13,6 +14,7 @@ Lives in i2ccc's cdk/; create it next to RagIngest, e.g.:
     ScraperPipeline(self, "Scraper",
         input_assets_bucket=ingest.input_assets_bucket,
         processed_files_table=ingest.processed_files_table,
+        documents_table=admin_api.documents_table,
         opensearch_endpoint=ingest.opensearch_endpoint, opensearch_index_name=index_name,
         opensearch_collection_arn=ingest.collection_arn,
         google_credentials_secret=content_sync_google_secret)
@@ -70,7 +72,6 @@ class ScraperPipeline(Construct):
         key_prefix: str = "i2cc-scraper/",
         allowed_start_domains: tuple[str, ...] = ("internet2.edu",),
         max_concurrency: int = 4,
-        frontend_role: iam.IGrantable | None = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -81,24 +82,6 @@ class ScraperPipeline(Construct):
             if not name or name == "_all" or any(c in name for c in "*?/, "):
                 raise ValueError("OpenSearch collection/index must be a single literal name")
         bucket = input_assets_bucket
-        self.progress_table = dynamodb.Table(
-            self, "ProgressTable",
-            partition_key=dynamodb.Attribute(name="pk", type=dynamodb.AttributeType.STRING),
-            sort_key=dynamodb.Attribute(name="sk", type=dynamodb.AttributeType.STRING),
-            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-            encryption=dynamodb.TableEncryption.AWS_MANAGED,
-            time_to_live_attribute="expires_at",
-            point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
-                point_in_time_recovery_enabled=True),
-            removal_policy=RemovalPolicy.RETAIN,
-        )
-        self.progress_table.add_global_secondary_index(
-            index_name="sources",
-            partition_key=dynamodb.Attribute(name="catalog_pk", type=dynamodb.AttributeType.STRING),
-            sort_key=dynamodb.Attribute(name="catalog_sk", type=dynamodb.AttributeType.STRING),
-            projection_type=dynamodb.ProjectionType.ALL,
-        )
-
         # The scraper's own metadata: each item's Record (what was stored and how to tell it
         # changed) and each run's working files. Kept out of the ingest bucket, which then holds
         # only what is ingested. Records are the change-detection cache, so the bucket is kept.
@@ -122,14 +105,12 @@ class ScraperPipeline(Construct):
             "SCRAPER_BUCKET": bucket.bucket_name,
             "SCRAPER_METADATA_BUCKET": metadata.bucket_name,
             "SCRAPER_PREFIX": key_prefix,
-            "SCRAPER_PROGRESS_TABLE": self.progress_table.table_name,
             "DOCUMENTS_TABLE": documents_table.table_name,
             "I2CC_ALLOWED_START_DOMAINS": ",".join(allowed_start_domains),
         }
         def function(name: str, step: str, memory: int, *, storage=True,
                      **options) -> lambda_.DockerImageFunction:
             environment = (dict(storage_environment) if storage else {
-                "SCRAPER_PROGRESS_TABLE": self.progress_table.table_name,
                 "DOCUMENTS_TABLE": documents_table.table_name,
                 "I2CC_ALLOWED_START_DOMAINS": ",".join(allowed_start_domains),
             })
@@ -175,31 +156,6 @@ class ScraperPipeline(Construct):
 
         # Runtime policy baseline: IAM Policy Autopilot; resources and optional API
         # permissions narrowed per handler (see the README's permissions section).
-        families = {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["SOURCE#*", "RUN#*"]},
-                    "Null": {"dynamodb:LeadingKeys": "false"}}
-
-        def progress_access(fn, *, query=False, checks=False, catalog=False):
-            fn.add_to_role_policy(iam.PolicyStatement(
-                actions=["dynamodb:GetItem"] + (["dynamodb:Query"] if query else []),
-                resources=[self.progress_table.table_arn], conditions=families,
-            ))
-            fn.add_to_role_policy(iam.PolicyStatement(
-                actions=["dynamodb:PutItem"] + (["dynamodb:ConditionCheckItem"] if checks else []),
-                resources=[self.progress_table.table_arn],
-                conditions={**families, "StringEquals": {
-                    "dynamodb:EnclosingOperation": "TransactWriteItems"}},
-            ))
-            if catalog:
-                fn.add_to_role_policy(iam.PolicyStatement(
-                    actions=["dynamodb:Query"],
-                    resources=[f"{self.progress_table.table_arn}/index/sources"],
-                ))
-
-        progress_access(crawl_fn, query=True, checks=True)
-        progress_access(plan_fn, query=True, checks=True)
-        progress_access(ingest_fn, checks=True)
-        progress_access(report_fn, query=True)
-        progress_access(failure_fn, query=True)
 
         # The admin dashboard's documents table (owned by the admin API construct). Rows are
         # changed with conditional UpdateItem only; Plan also drops the row of a link that
@@ -323,6 +279,7 @@ class ScraperPipeline(Construct):
             item_reader=_RunItemsReader(bucket=metadata, prefix=key_prefix),
             item_selector={
                 "run_id": sfn.JsonPath.string_at("$.run_id"),
+                "url": sfn.JsonPath.string_at("$.url"),       # the crawl's root
                 "item": sfn.JsonPath.object_at("$$.Map.Item.Value"),
             },
             max_concurrency=max_concurrency,
@@ -338,6 +295,8 @@ class ScraperPipeline(Construct):
             self, "RecordFailure", lambda_function=failure_fn, payload_response_only=True,
             payload=sfn.TaskInput.from_object({
                 "run_id": sfn.JsonPath.string_at("$$.Execution.Name"),
+                # Every step's input carries the root: the execution input, then each output.
+                "url": sfn.JsonPath.string_at("$.url"),
                 "failure": sfn.JsonPath.object_at("$.failure"),
             }),
         )
@@ -368,31 +327,20 @@ class ScraperPipeline(Construct):
             }],
         }
 
-        # The caller invokes this function, so the active-run claim cannot be bypassed.
-        # Keeping it outside the workflow avoids an environment/definition dependency cycle.
-        self.start_function = function("StartFunction", "start", 512, storage=False)
-        progress_access(self.start_function)
-        self.start_function.add_environment("SCRAPER_STATE_MACHINE_ARN",
-                                            self.state_machine.state_machine_arn)
-        self.state_machine.grant_start_execution(self.start_function)
         execution_arn = Stack.of(self).format_arn(
             service="states", resource="execution",
             resource_name=f"{self.state_machine.state_machine_name}:*",
             arn_format=ArnFormat.COLON_RESOURCE_NAME,
         )
-        self.start_function.add_to_role_policy(iam.PolicyStatement(
-            actions=["states:DescribeExecution"], resources=[execution_arn],
-        ))
-
+        # Closes crawls whose execution ended without Report running (a timeout, an abort, a task
+        # killed mid-way), from execution events and a schedule that catches lost events.
         reconcile_fn = function("ReconcileFunction", "execution_status", 512, storage=False)
-        progress_access(reconcile_fn, query=True, catalog=True)
         documents_access(reconcile_fn, indexes=["query_all_roots", "sort_children_within_root"])
         reconcile_fn.add_environment("SCRAPER_STATE_MACHINE_ARN",
                                      self.state_machine.state_machine_arn)
         reconcile_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["states:DescribeExecution"], resources=[execution_arn],
         ))
-        self.state_machine.grant_start_execution(reconcile_fn)
         events.Rule(
             self, "ExecutionStatusChanges",
             event_pattern=events.EventPattern(
@@ -404,12 +352,7 @@ class ScraperPipeline(Construct):
         )
         events.Rule(self, "ReconcileActiveRuns", schedule=events.Schedule.rate(Duration.minutes(5)),
                     targets=[event_targets.LambdaFunction(reconcile_fn)])
-        if frontend_role is not None:
-            self.grant_frontend_access(frontend_role)
-
-        CfnOutput(self, "ScraperProgressTableName", value=self.progress_table.table_name)
         CfnOutput(self, "ScraperMetadataBucketName", value=metadata.bucket_name)
-        CfnOutput(self, "ScraperStartFunctionArn", value=self.start_function.function_arn)
 
         CfnOutput(
             self,
@@ -418,19 +361,3 @@ class ScraperPipeline(Construct):
             description='Start with {"url": "<page>", "depth": 1} to scrape a page into the '
                         "ingest bucket",
         )
-
-    def grant_frontend_access(self, grantee: iam.IGrantable) -> None:
-        """Only the designated admin frontend can read progress and submit scraper work.
-
-        Progress writes belong to the workers; no frontend table writes, raw StartExecution
-        grant, public function URL, or HTTP endpoint is created.
-        """
-        iam.Grant.add_to_principal(
-            grantee=grantee, actions=["dynamodb:GetItem", "dynamodb:Query"],
-            resource_arns=[self.progress_table.table_arn],
-        )
-        iam.Grant.add_to_principal(
-            grantee=grantee, actions=["dynamodb:Query"],
-            resource_arns=[f"{self.progress_table.table_arn}/index/sources"],
-        )
-        self.start_function.grant_invoke(grantee)

@@ -195,16 +195,6 @@ def aws_backend(isolated_env, monkeypatch):
 
 
 @pytest.fixture
-def progress_store(aws_backend):
-    from i2cc_scraper.aws.progress import ProgressStore, table_definition
-    name = 'i2cc-progress-' + uuid.uuid4().hex[:12]
-    aws_backend.dynamodb.create_table(**table_definition(name))
-    aws_backend.dynamodb.update_time_to_live(
-        TableName=name, TimeToLiveSpecification={'Enabled': True, 'AttributeName': 'expires_at'})
-    return ProgressStore(name)
-
-
-@pytest.fixture
 def documents(aws_backend):
     """A DocumentsStore on a table with the design doc's schema (docs/admin-table-design.md)."""
     from i2cc_scraper.aws.documents import DocumentsStore, table_definition
