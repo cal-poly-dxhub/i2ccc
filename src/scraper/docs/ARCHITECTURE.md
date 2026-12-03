@@ -449,11 +449,14 @@ reads the S3 object metadata i2ccc's own uploader writes, and shows the file nam
 citation title:
 
 ```
-<prefix><key>.metadata.json               the Record (ingestion ignores .json)
+<prefix><key>.metadata.json               the Record, in metadata_bucket (the content bucket if unset)
 <prefix><key>/<hash>/<Title><suffix>      content; <hash> = 12 hex of the main file's SHA-256
 <prefix>.staging/<uuid>                   stage(): a multipart upload, 8 MiB parts
-<prefix>.runs/<run id>/...                the state machine's working files (§9)
+<prefix>.runs/<run id>/...                the state machine's working files (§9), metadata bucket
 ```
+
+Deployed, `metadata_bucket` is the scraper's own bucket, so the ingest bucket holds only content
+and staged downloads.
 
 - **Names.** The title, folded to safe ASCII (`file_title`), so citations read well; the hash
   folder means new content always gets new object names (racing writers never overwrite each
@@ -635,7 +638,8 @@ Only the command-line tools also look for `./credentials.json`.
 ## 9. Running it in AWS
 
 `i2cc_scraper/aws/` (the `aws` extra) runs it as a Step Functions state machine of Lambda
-functions, storing into i2ccc's ingest bucket. `src/scraper/Dockerfile` is the Lambda image (one
+functions, storing content into i2ccc's ingest bucket and Records and run files into its own
+metadata bucket. `src/scraper/Dockerfile` is the Lambda image (one
 image; each function's CMD picks its handler) and `cdk/scraper.py` the CDK construct.
 
 ```

@@ -205,3 +205,50 @@ def test_policy_prefix_cannot_expand_to_other_bucket_keys(tmp_path, prefix):
             opensearch_collection_arn='arn:aws:aoss:us-east-1:000000000000:collection/test',
             key_prefix=prefix,
         )
+
+
+def test_run_files_and_records_live_in_the_metadata_bucket_not_the_ingest_bucket(policies):
+    resources, stack, scraper = policies
+    ingest_id = next(n for n, r in resources.items() if r['Type'] == 'AWS::S3::Bucket'
+                     and r['Properties'].get('BucketName') == 'scraper-input-bucket')
+    metadata_id = stack.resolve(scraper.metadata_bucket.bucket_arn)['Fn::GetAtt'][0]
+    for label in ('Crawl', 'Plan', 'Ingest', 'Report'):
+        _, statements = function_role(resources, label)
+        for statement in statements:
+            if not any(a.startswith('s3:') for a in as_list(statement['Action'])):
+                continue
+            text = json.dumps(statement['Resource'])
+            if '.runs/' in text:
+                assert metadata_id in text and ingest_id not in text, label
+    for label in ('Plan', 'Report'):            # they touch run files only
+        _, statements = function_role(resources, label)
+        assert not any(ingest_id in json.dumps(s['Resource']) for s in statements
+                       if any(a.startswith('s3:') for a in as_list(s['Action']))), label
+    # Crawl and Ingest store content in the ingest bucket and Records in the metadata bucket.
+    for label in ('Crawl', 'Ingest'):
+        _, statements = function_role(resources, label)
+        writes = json.dumps([s['Resource'] for s in statements
+                             if 's3:PutObject' in as_list(s['Action'])])
+        assert ingest_id in writes and metadata_id in writes, label
+    machine = scraper.state_machine.role.role_arn
+    role_id = stack.resolve(machine)['Fn::GetAtt'][0]
+    for statement in role_statements(resources, role_id):
+        if any(a.startswith('s3:') for a in as_list(statement['Action'])):
+            assert metadata_id in json.dumps(statement['Resource'])
+            assert ingest_id not in json.dumps(statement['Resource'])
+
+
+def test_the_metadata_bucket_is_private_retained_and_expires_run_files(policies):
+    resources, stack, scraper = policies
+    metadata_id = stack.resolve(scraper.metadata_bucket.bucket_arn)['Fn::GetAtt'][0]
+    row = resources[metadata_id]
+    assert row['DeletionPolicy'] == row['UpdateReplacePolicy'] == 'Retain'
+    assert row['Properties']['PublicAccessBlockConfiguration'] == {
+        'BlockPublicAcls': True, 'BlockPublicPolicy': True,
+        'IgnorePublicAcls': True, 'RestrictPublicBuckets': True}
+    [rule] = row['Properties']['LifecycleConfiguration']['Rules']
+    assert rule['Prefix'] == 'i2cc-scraper/.runs/' and rule['ExpirationInDays'] == 30
+    policy = next(r for r in resources.values() if r['Type'] == 'AWS::S3::BucketPolicy'
+                  and r['Properties']['Bucket'] == {'Ref': metadata_id})
+    assert any(s['Effect'] == 'Deny' and s['Condition'] == {'Bool': {'aws:SecureTransport': 'false'}}
+               for s in policy['Properties']['PolicyDocument']['Statement'])

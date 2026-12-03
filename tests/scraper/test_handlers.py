@@ -12,9 +12,10 @@ LAMBDA = types.SimpleNamespace(get_remaining_time_in_millis=lambda: 900_000)
 
 
 @pytest.fixture
-def env(aws_backend, bucket, progress_store, monkeypatch, tmp_path):
+def env(aws_backend, bucket, metadata_bucket, progress_store, monkeypatch, tmp_path):
     prefix = f'run-{tmp_path.name[-20:]}/'
-    for name, value in {'SCRAPER_BUCKET': bucket, 'SCRAPER_PREFIX': prefix,
+    for name, value in {'SCRAPER_BUCKET': bucket, 'SCRAPER_METADATA_BUCKET': metadata_bucket,
+                        'SCRAPER_PREFIX': prefix,
                         'I2CC_BLOCK_PRIVATE_ADDRESSES': '0', 'I2CC_CRAWL_DELAY': '0',
                         'I2CC_RETRY_BACKOFF': '0', 'I2CC_RETRY_JITTER': '0',
                         'SCRAPER_PROGRESS_TABLE': progress_store.table.name}.items():
@@ -25,7 +26,8 @@ def env(aws_backend, bucket, progress_store, monkeypatch, tmp_path):
     handlers._setup.cache_clear()
     handlers._drive_client.cache_clear()
     yield types.SimpleNamespace(s3=aws_backend.s3, dynamodb=aws_backend.dynamodb, bucket=bucket,
-                                prefix=prefix, progress=progress_store)
+                                metadata_bucket=metadata_bucket, prefix=prefix,
+                                progress=progress_store)
     handlers._setup.cache_clear()
     handlers._drive_client.cache_clear()
 
@@ -42,8 +44,9 @@ def run(url, run_id='run-1', depth=1):
     return handlers.report(planned, LAMBDA)
 
 
-def objects(env):
-    response = env.s3.list_objects_v2(Bucket=env.bucket, Prefix=env.prefix)
+def objects(env, bucket=None):
+    """Keys under the run's prefix: in the ingest bucket, unless another bucket is given."""
+    response = env.s3.list_objects_v2(Bucket=bucket or env.bucket, Prefix=env.prefix)
     return sorted(o['Key'][len(env.prefix):] for o in response.get('Contents', []))
 
 
@@ -58,12 +61,14 @@ def forum(site, fake_yt_dlp):
 def test_a_submitted_url_ends_up_in_s3_ready_for_ingestion(env, forum):
     summary = run(forum.url('/forum/'))
     assert summary['counts'] == {'new': 3} and summary['failed'] == []
-    content = [k for k in objects(env) if not k.startswith('.runs/')
-               and not k.endswith('.metadata.json')]
-    assert sorted(k.rsplit('/', 1)[1] for k in content) == [
+    # The ingest bucket holds what is ingested and nothing else: no Records, no run files.
+    assert sorted(k.rsplit('/', 1)[1] for k in objects(env)) == [
         'Agenda.pdf', 'Keynote recording.en.vtt', 'Keynote recording.mp4', 'forum.txt']
-    assert not [k for k in objects(env) if k.startswith('.staging/')]
-    report = json.loads(env.s3.get_object(Bucket=env.bucket, Key=env.prefix + summary['report_key']
+    metadata = objects(env, env.metadata_bucket)
+    assert len([k for k in metadata if k.endswith('.metadata.json')]) == 3
+    assert {'.runs/run-1/crawl.json', '.runs/run-1/items.json', '.runs/run-1/plan.json',
+            '.runs/run-1/report.json'} <= set(metadata)
+    report = json.loads(env.s3.get_object(Bucket=env.metadata_bucket, Key=env.prefix + summary['report_key']
                                           [len(env.prefix):])['Body'].read())
     assert {r['status'] for r in report['results']} == {'new'}
     assert env.progress.get_run('run-1')['status'] == 'complete'

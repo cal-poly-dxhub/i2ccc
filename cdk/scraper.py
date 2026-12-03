@@ -98,16 +98,28 @@ class ScraperPipeline(Construct):
             projection_type=dynamodb.ProjectionType.ALL,
         )
 
+        # The scraper's own metadata: each item's Record (what was stored and how to tell it
+        # changed) and each run's working files. Kept out of the ingest bucket, which then holds
+        # only what is ingested. Records are the change-detection cache, so the bucket is kept.
+        self.metadata_bucket = s3.Bucket(
+            self, "MetadataBucket",
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            encryption=s3.BucketEncryption.S3_MANAGED,
+            enforce_ssl=True,
+            removal_policy=RemovalPolicy.RETAIN,
+        )
+        metadata = self.metadata_bucket
         # Downloads in progress, and each run's working files, don't outlive their use.
         bucket.add_lifecycle_rule(
             prefix=f"{key_prefix}.staging/",
             expiration=Duration.days(2),
             abort_incomplete_multipart_upload_after=Duration.days(1),
         )
-        bucket.add_lifecycle_rule(prefix=f"{key_prefix}.runs/", expiration=Duration.days(30))
+        metadata.add_lifecycle_rule(prefix=f"{key_prefix}.runs/", expiration=Duration.days(30))
 
         storage_environment = {
             "SCRAPER_BUCKET": bucket.bucket_name,
+            "SCRAPER_METADATA_BUCKET": metadata.bucket_name,
             "SCRAPER_PREFIX": key_prefix,
             "SCRAPER_PROGRESS_TABLE": self.progress_table.table_name,
             "I2CC_ALLOWED_START_DOMAINS": ",".join(allowed_start_domains),
@@ -186,14 +198,14 @@ class ScraperPipeline(Construct):
         progress_access(report_fn, query=True)
         progress_access(failure_fn, query=True)
 
-        def objects(fn, actions, patterns):
+        def objects(fn, actions, patterns, target=bucket):
             fn.add_to_role_policy(iam.PolicyStatement(
-                actions=actions, resources=[bucket.arn_for_objects(p) for p in patterns],
+                actions=actions, resources=[target.arn_for_objects(p) for p in patterns],
             ))
 
-        def list_prefixes(fn, patterns):
+        def list_prefixes(fn, patterns, target=bucket):
             fn.add_to_role_policy(iam.PolicyStatement(
-                actions=["s3:ListBucket"], resources=[bucket.bucket_arn],
+                actions=["s3:ListBucket"], resources=[target.bucket_arn],
                 conditions={"StringLike": {"s3:prefix": patterns}},
             ))
 
@@ -201,24 +213,26 @@ class ScraperPipeline(Construct):
             "pages", "files", "google_drive", "youtube", "panopto")]
         runs = f"{key_prefix}.runs/*/"
         for fn, staging in ((crawl_fn, []), (ingest_fn, [f"{key_prefix}.staging/*"])):
+            # Content (and staging) in the ingest bucket; each item's Record, under the same
+            # keys, in the metadata bucket.
             objects(fn, ["s3:GetObject", "s3:PutObject", "s3:DeleteObject",
                          "s3:AbortMultipartUpload"], content + staging)
             list_prefixes(fn, content)
+            objects(fn, ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], content, metadata)
+            list_prefixes(fn, content, metadata)
             if bucket.encryption_key is not None:
                 bucket.encryption_key.grant(fn, "kms:Decrypt", "kms:GenerateDataKey")
-        objects(crawl_fn, ["s3:PutObject"], [runs + "crawl.json"])
-        objects(ingest_fn, ["s3:PutObject"], [runs + "results/*.json"])
-        objects(plan_fn, ["s3:GetObject"], [runs + "crawl.json"])
-        objects(plan_fn, ["s3:PutObject"], [runs + "items.json", runs + "plan.json"])
-        list_prefixes(plan_fn, [runs + "crawl.json"])
+        # Run files are in the metadata bucket only.
+        objects(crawl_fn, ["s3:PutObject"], [runs + "crawl.json"], metadata)
+        objects(ingest_fn, ["s3:PutObject"], [runs + "results/*.json"], metadata)
+        objects(plan_fn, ["s3:GetObject"], [runs + "crawl.json"], metadata)
+        objects(plan_fn, ["s3:PutObject"], [runs + "items.json", runs + "plan.json"], metadata)
+        list_prefixes(plan_fn, [runs + "crawl.json"], metadata)
         report_inputs = [runs + name for name in (
             "crawl.json", "items.json", "plan.json", "results/*.json")]
-        objects(report_fn, ["s3:GetObject"], report_inputs)
-        objects(report_fn, ["s3:PutObject"], [runs + "report.json"])
-        list_prefixes(report_fn, report_inputs)
-        if bucket.encryption_key is not None:
-            for fn in (plan_fn, report_fn):
-                bucket.encryption_key.grant(fn, "kms:Decrypt", "kms:GenerateDataKey")
+        objects(report_fn, ["s3:GetObject"], report_inputs, metadata)
+        objects(report_fn, ["s3:PutObject"], [runs + "report.json"], metadata)
+        list_prefixes(report_fn, report_inputs, metadata)
 
         # Pages (crawl) and downloads (ingest) can replace stored files: they clear the
         # replaced file's processed-files entry and its vectors.
@@ -282,7 +296,7 @@ class ScraperPipeline(Construct):
         each_item = sfn.DistributedMap(
             self,
             "IngestEachItem",
-            item_reader=_RunItemsReader(bucket=bucket, prefix=key_prefix),
+            item_reader=_RunItemsReader(bucket=metadata, prefix=key_prefix),
             item_selector={
                 "run_id": sfn.JsonPath.string_at("$.run_id"),
                 "item": sfn.JsonPath.object_at("$$.Map.Item.Value"),
@@ -290,7 +304,7 @@ class ScraperPipeline(Construct):
             max_concurrency=max_concurrency,
             tolerated_failure_percentage=100,   # Report lists what didn't make it
             # Item outputs go to S3, not into the state (limited to 256 KB).
-            result_writer=_MapResultsWriter(bucket=bucket, prefix=f"{key_prefix}.runs/map-results"),
+            result_writer=_MapResultsWriter(bucket=metadata, prefix=f"{key_prefix}.runs/map-results"),
             result_path=sfn.JsonPath.DISCARD,
         )
         each_item.item_processor(ingest)
@@ -369,6 +383,7 @@ class ScraperPipeline(Construct):
             self.grant_frontend_access(frontend_role)
 
         CfnOutput(self, "ScraperProgressTableName", value=self.progress_table.table_name)
+        CfnOutput(self, "ScraperMetadataBucketName", value=metadata.bucket_name)
         CfnOutput(self, "ScraperStartFunctionArn", value=self.start_function.function_arn)
 
         CfnOutput(

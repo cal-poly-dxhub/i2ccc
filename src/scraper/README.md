@@ -97,14 +97,20 @@ entries.
 ## Run in AWS (for i2ccc)
 
 `i2cc_scraper.aws` (the `aws` extra) runs the scraper as a Step Functions state machine of Lambda
-functions — crawl, plan, one Lambda per item (Distributed Map), report — storing into i2ccc's
-ingest bucket under `i2cc-scraper/`:
+functions — crawl, plan, one Lambda per item (Distributed Map), report — storing content into i2ccc's
+ingest bucket and its own metadata into a scraper metadata bucket, both under `i2cc-scraper/`:
 
 ```
-i2cc-scraper/<key>/<hash>/<Title>.pdf|.txt|.mp4|.en.vtt   what i2ccc ingests, with the S3
-                                                          metadata its ingest functions read
-i2cc-scraper/<key>.metadata.json                          the Record (ignored by ingestion)
+ingest bucket    i2cc-scraper/<key>/<hash>/<Title>.pdf|.txt|.mp4|.en.vtt   what i2ccc ingests,
+                                                          with the S3 metadata its ingest functions read
+                 i2cc-scraper/.staging/<uuid>             downloads in progress (2-day lifecycle)
+metadata bucket  i2cc-scraper/<key>.metadata.json         the Record: what is stored, and how to
+                                                          tell whether the source has changed
+                 i2cc-scraper/.runs/<run id>/...          each run's working files (30-day lifecycle)
 ```
+
+The ingest bucket then holds only what is ingested. The metadata bucket is private, enforces
+TLS, and is retained when the stack is deleted, since its Records are the change-detection cache.
 
 The file name is the title because i2ccc shows it as the citation. When a stored file is
 replaced, its entry in i2ccc's processed-files table and its OpenSearch vectors are deleted, so
@@ -116,7 +122,7 @@ the next ingestion run picks up the new version. The state machine doesn't start
 * Invoke the construct's `start_function` with `{"url": "https://internet2.edu/...", "depth": 1}`.
   It returns `source_id`, `run_id`, `execution_arn`, and `created`. Submitting the same source
   while active returns that run (including its original depth). The execution's output is the summary, and
-  `i2cc-scraper/.runs/<execution name>/report.json` has every item's result.
+  `i2cc-scraper/.runs/<execution name>/report.json` in the metadata bucket has every item's result.
 
 ### Discovery and download progress
 

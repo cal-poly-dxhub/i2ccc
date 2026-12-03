@@ -10,7 +10,11 @@ Steps hand each other S3 keys, not data: a run's files are under <prefix>.runs/<
 Functions state is limited to 256 KB). ingest raises TransientError for a failure worth
 retrying, which the state machine retries with backoff; everything else is a result.
 
-Environment: SCRAPER_BUCKET, SCRAPER_PREFIX; PROCESSED_FILES_TABLE, OPENSEARCH_ENDPOINT and
+Content goes to SCRAPER_BUCKET (i2ccc's ingest bucket). Each item's Record and every run file
+go to SCRAPER_METADATA_BUCKET (the content bucket if unset), so the ingest bucket holds only what
+is ingested.
+
+Environment: SCRAPER_BUCKET, SCRAPER_METADATA_BUCKET, SCRAPER_PREFIX; PROCESSED_FILES_TABLE, OPENSEARCH_ENDPOINT and
 INDEX_NAME (i2ccc's, so replaced files get ingested again; optional); GOOGLE_CREDENTIALS_SECRET
 (a Secrets Manager secret holding a service-account key; optional: public links without it);
 and I2CC_* settings (config.Config.from_env), e.g. I2CC_ALLOWED_START_DOMAINS=internet2.edu.
@@ -51,7 +55,8 @@ def _setup() -> tuple[S3Store, Config]:
     config = Config.from_env()
     config_module.set_default(config)
     store = S3Store(os.environ['SCRAPER_BUCKET'], os.environ.get('SCRAPER_PREFIX', DEFAULT_PREFIX),
-                    invalidator=_invalidator())
+                    invalidator=_invalidator(),
+                    metadata_bucket=os.environ.get('SCRAPER_METADATA_BUCKET', ''))
     return store, config
 
 
@@ -181,12 +186,12 @@ def crawl(event: dict, lambda_context) -> dict:
         report = crawl_into_store(url.strip(), ctx, depth,
                                   time_limit=max(1.0, ctx.time_left() - ctx.reserve))
     key = _run_key(store, run_id, 'crawl.json')
-    write_json(store.client, store.bucket, key, {
+    write_json(store.client, store.metadata_bucket, key, {
         'url': url, 'depth': depth, 'truncated': report.truncated,
         'pages': [asdict(r) for r in report.pages],
         'problems': [asdict(r) for r in report.problems],
         'assets': [asdict(r) for r in report.assets]})
-    return {'run_id': run_id, 'url': url, 'bucket': store.bucket, 'crawl_key': key,
+    return {'run_id': run_id, 'url': url, 'bucket': store.metadata_bucket, 'crawl_key': key,
             'pages': len(report.pages), 'assets': len(report.assets)}
 
 
@@ -194,7 +199,7 @@ def crawl(event: dict, lambda_context) -> dict:
 def plan(event: dict, lambda_context) -> dict:
     run_id = _run_id(event)
     store = _setup()[0]
-    found = read_json(store.client, store.bucket, _run_key(store, run_id, 'crawl.json'))
+    found = read_json(store.client, store.metadata_bucket, _run_key(store, run_id, 'crawl.json'))
     items, failures = [], []
     with _context(lambda_context, drive=True, run_id=run_id) as ctx:
         for asset in dedupe(found['assets'], ctx.options):
@@ -210,13 +215,13 @@ def plan(event: dict, lambda_context) -> dict:
             ctx.progress.content(failure.url, 'failed', result=asdict(failure),
                                  error=failure.error, reason=failure.reason)
     items_key = _run_key(store, run_id, 'items.json')
-    write_json(store.client, store.bucket, items_key, [asdict(i) for i in items])
-    write_json(store.client, store.bucket, _run_key(store, run_id, 'plan.json'),
+    write_json(store.client, store.metadata_bucket, items_key, [asdict(i) for i in items])
+    write_json(store.client, store.metadata_bucket, _run_key(store, run_id, 'plan.json'),
                {'failures': [asdict(f) for f in failures]})
     progress_store = _progress_store()
     if progress_store:
         progress_store.phase(run_id, 'downloading', discovery_complete=not found['truncated'])
-    return {'run_id': run_id, 'url': found['url'], 'bucket': store.bucket,
+    return {'run_id': run_id, 'url': found['url'], 'bucket': store.metadata_bucket,
             'items_key': items_key, 'items': len(items), 'failures': len(failures)}
 
 
@@ -231,7 +236,7 @@ def ingest(event: dict, lambda_context) -> dict:
             result = failed_result(item.url, item.kind, exc, item.link_text)
             ctx.progress.content(item.url, 'failed', result=asdict(result),
                                  error=result.error, reason=result.reason)
-    write_json(store.client, store.bucket,
+    write_json(store.client, store.metadata_bucket,
                _run_key(store, run_id, 'results/' + _result_name(item.url)), asdict(result))
     return {'status': result.status}         # small: a Map collects every item's output
 
@@ -242,7 +247,7 @@ def report(event: dict, lambda_context) -> dict:
     store = _setup()[0]
 
     def load(name):
-        return read_json(store.client, store.bucket, _run_key(store, run_id, name))
+        return read_json(store.client, store.metadata_bucket, _run_key(store, run_id, name))
 
     found, planned, items = load('crawl.json'), load('plan.json'), load('items.json')
     rows = found['pages'] + found['problems'] + planned['failures']
@@ -256,7 +261,7 @@ def report(event: dict, lambda_context) -> dict:
                 error='Not stored: it kept failing temporarily (or timed out) after retries. '
                       'Run it again later.')))
     key = _run_key(store, run_id, 'report.json')
-    write_json(store.client, store.bucket, key, {'url': found['url'], 'results': rows})
+    write_json(store.client, store.metadata_bucket, key, {'url': found['url'], 'results': rows})
     failed = [{k: r[k] for k in ('url', 'title', 'reason', 'error')}
               for r in rows if r['status'] == FAILED]
     progress_store = _progress_store()
