@@ -594,3 +594,82 @@ def test_recrawl_re_crawls_the_root_even_with_failed_children():
 def test_recrawl_rejects_bad_combinations(body):
     resp, _, started = post_retry(body, FakeDdb(root_row(), children=[kid("a", "crawl_failed")]))
     assert resp["statusCode"] == 422 and started is None
+
+
+# --- audit log --------------------------------------------------------------------------------------
+
+CLAIMS = {"email": "admin@internet2.edu", "sub": "user-123"}
+
+
+def call(method, path, body=None, claims=CLAIMS):
+    event = {
+        "httpMethod": method,
+        "path": path,
+        "headers": {"Content-Type": "application/json"},
+        "requestContext": {"stage": "prod", "authorizer": {"claims": claims}},
+        "body": None if body is None else json.dumps(body),
+        "isBase64Encoded": False,
+    }
+    return handler.lambda_handler(event, None)
+
+
+def audit_lines(caplog):
+    lines = []
+    for record in caplog.records:
+        try:
+            entry = json.loads(record.getMessage())
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and "audit" in entry:
+            lines.append(entry)
+    return lines
+
+
+def test_a_started_crawl_is_audited_with_who_started_it(caplog):
+    caplog.set_level("INFO")
+    with patch.object(handler, "sfn") as sfn, patch.object(handler, "ddb") as ddb:
+        ddb.get_item.return_value = {}
+        sfn.start_execution.return_value = {"executionArn": CRAWL_ARN}
+        assert call("POST", "/crawl", {"url": "https://internet2.edu/a", "depth": 2})["statusCode"] == 202
+    assert audit_lines(caplog) == [{
+        "audit": "start_crawl", "outcome": "started", "user": "admin@internet2.edu", "sub": "user-123",
+        "url": "https://internet2.edu/a", "depth": 2, "execution_arn": CRAWL_ARN,
+    }]
+
+
+def test_a_started_retry_is_audited_with_what_it_covers(caplog):
+    caplog.set_level("INFO")
+    ddb = FakeDdb(root_row(), children=[kid("a", "crawl_failed")])
+    with patch.object(handler, "ddb", ddb), patch.object(handler, "sfn") as sfn:
+        sfn.start_execution.return_value = {"executionArn": RETRY_ARN}
+        assert call("POST", "/sources/retry", {"url": ROOT_URL, "items": ["a"]})["statusCode"] == 202
+    (line,) = audit_lines(caplog)
+    assert (line["audit"], line["outcome"], line["user"], line["sub"]) == (
+        "retry_source", "started", "admin@internet2.edu", "user-123")
+    assert (line["url"], line["items"], line["recrawl"]) == (ROOT_URL, ["a"], False)
+    assert line["result"] == {"mode": "retry", "items": 1, "remaining": 0}
+    assert line["execution_arn"] == RETRY_ARN
+
+
+@pytest.mark.parametrize("path, body, setup, outcome", [
+    ("/ingest", None, lambda ddb: setattr(ddb.get_item, "return_value", {"Item": {"PK": {"S": "ingest-lock"}}}), "already_running"),
+    ("/sources/retry", {"url": ROOT_URL}, lambda ddb: setattr(ddb.get_item, "return_value", {}), "not_found"),
+])
+def test_refused_requests_are_audited_too(caplog, path, body, setup, outcome):
+    caplog.set_level("INFO")
+    with patch.object(handler, "sfn") as sfn, patch.object(handler, "ddb") as ddb:
+        setup(ddb)
+        call("POST", path, body)
+    (line,) = audit_lines(caplog)
+    assert (line["outcome"], line["user"]) == (outcome, "admin@internet2.edu")
+    sfn.start_execution.assert_not_called()
+
+
+def test_a_retry_that_fails_to_start_is_audited(caplog):
+    caplog.set_level("INFO")
+    ddb = FakeDdb(root_row(), children=[kid("a", "crawl_failed")])
+    with patch.object(handler, "ddb", ddb), patch.object(handler, "sfn") as sfn:
+        sfn.start_execution.side_effect = ClientError({"Error": {"Code": "ThrottlingException"}}, "StartExecution")
+        with pytest.raises(ClientError):
+            call("POST", "/sources/retry", {"url": ROOT_URL})
+    assert [line["outcome"] for line in audit_lines(caplog)] == ["start_failed"]

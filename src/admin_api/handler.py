@@ -60,6 +60,19 @@ app = APIGatewayRestResolver(
 )
 
 
+def audit(action: str, outcome: str, **details) -> None:
+    """One JSON log line per write request: who (from the token the Cognito authorizer verified),
+    what, on which source, and how it ended. Search the function's logs for "audit"."""
+    claims = app.current_event.request_context.authorizer.claims or {}
+    logger.info(json.dumps({
+        "audit": action,
+        "outcome": outcome,
+        "user": claims.get("email"),
+        "sub": claims.get("sub"),
+        **details,
+    }, default=str))
+
+
 def ingest_lock_held():
     """Returns True if the lock is held, False otherwise"""
     lock = ddb.get_item(
@@ -74,9 +87,11 @@ def ingest_lock_held():
 def start_ingest():
     """Starts ingestion of all pending documents."""
     if ingest_lock_held():
+        audit("start_ingest", "already_running")
         return {"message": "Ingestion already running, try again later"}, 409
 
     response = sfn.start_execution(stateMachineArn=STATE_MACHINE_ARN)
+    audit("start_ingest", "started", execution_arn=response["executionArn"])
     return {
         "executionArn": response["executionArn"],
         "message": "Ingestion started successfully",
@@ -133,6 +148,7 @@ def crawl_in_progress(url: str) -> bool:
 @app.post("/crawl")
 def start_crawl(request: Annotated[CrawlRequest, Body()]):
     if crawl_in_progress(request.url):
+        audit("start_crawl", "already_running", url=request.url, depth=request.depth)
         return {"message": "A crawl of this URL is already running"}, 409
 
     # The execution's generated name (a UUID) becomes the scraper's run ID
@@ -140,6 +156,8 @@ def start_crawl(request: Annotated[CrawlRequest, Body()]):
         stateMachineArn=SCRAPER_MACHINE_ARN,
         input=json.dumps({"url": request.url, "depth": request.depth}),
     )
+    audit("start_crawl", "started", url=request.url, depth=request.depth,
+          execution_arn=response["executionArn"])
     return {
         "executionArn": response["executionArn"],
         "message": "Crawl started successfully",
@@ -162,14 +180,18 @@ def retry_source(request: Annotated[RetryRequest, Body()]):
         Key={"item_url": {"S": request.url}},
         ConsistentRead=True,
     ).get("Item")
+    asked = {"url": request.url, "items": request.items, "recrawl": request.recrawl}
     if not root or root.get("list_key", {}).get("S") != "ROOT":
+        audit("retry_source", "not_found", **asked)
         return {"message": "No source with this URL"}, 404
     if root.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS:
+        audit("retry_source", "already_running", **asked)
         return {"message": "This source is already being crawled"}, 409
 
     if request.items:
         retry = child_items(request.url, list(dict.fromkeys(request.items)))
         if not retry:
+            audit("retry_source", "no_items", **asked)
             return {"message": "None of these items are under this source"}, 409
         children, remaining = [], 0
     elif request.recrawl:
@@ -193,6 +215,7 @@ def retry_source(request: Annotated[RetryRequest, Body()]):
     # or failing that, the scraper's reconciler fails the root once it sees no such execution.
     run_id = str(uuid.uuid4())
     if not claim_for_run(request.url, run_id):
+        audit("retry_source", "already_running", **asked)
         return {"message": "This source is already being crawled"}, 409
     try:
         response = sfn.start_execution(
@@ -200,7 +223,9 @@ def retry_source(request: Annotated[RetryRequest, Body()]):
         )
     except Exception:
         release_claim(request.url, run_id, root)
+        audit("retry_source", "start_failed", **asked)
         raise
+    audit("retry_source", "started", **asked, result=result, execution_arn=response["executionArn"])
     return {"executionArn": response["executionArn"], **result}, 202
 
 
