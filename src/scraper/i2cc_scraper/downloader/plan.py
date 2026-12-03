@@ -258,7 +258,7 @@ def crawl_into_store(start_url: str, ctx: Context, max_depth: int = 1, *,
     pages: list[DownloadResult] = []
 
     def on_page(page: CrawlResult) -> None:
-        ctx.progress.discovered(page.url, page.type, title=page.title)
+        ctx.progress.discovered(page.url, page.type, title=page.title, depth=page.depth)
         if page.text:
             ctx.progress.content(page.url, 'checking')
             try:

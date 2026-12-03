@@ -179,3 +179,31 @@ def test_a_later_crawl_sharing_found_reads_the_pages_a_cut_short_one_missed(even
     assert events_site.hits['/about/'] == 0
     scraper.crawl_for_ingest(events_site.url('/events/'), 1, found=found)
     assert events_site.hits['/about/'] == 1
+
+
+def test_progress_reports_each_discovery_with_its_depth_from_the_start(events_site):
+    class Recorder:
+        def __init__(self):
+            self.found = []
+
+        def discovered(self, url, kind, *, parent='', title='', context='', depth=None):
+            self.found.append((url.replace(events_site.base, ''), parent.replace(events_site.base, ''),
+                               depth))
+
+        def discovery(self, *args, **kwargs):
+            pass
+
+        def content(self, *args, **kwargs):
+            pass
+
+    progress = Recorder()
+    scraper.crawl_for_ingest(events_site.url('/events/'), 2, progress=progress)
+    depths = {url: depth for url, _, depth in progress.found}
+    assert depths['/events/'] == 0
+    assert depths['/events/2025/'] == depths['/files/handout.pdf'] == depths[YOUTUBE] == 1
+    assert depths['/events/2025/talks/'] == depths[DRIVE_2025] == 2
+    assert all(depth is not None for _, _, depth in progress.found)
+    # Every child is reported one level below the page it was found on.
+    for url, parent, depth in progress.found:
+        if parent:
+            assert depth == depths[parent] + 1, url

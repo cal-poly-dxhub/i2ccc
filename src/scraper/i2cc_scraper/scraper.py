@@ -292,7 +292,7 @@ def _crawl(start_url: str, max_depth: int, allowed_domains: Optional[Iterable[st
                                     or not _domain_allowed(result.url, allowed)):
             return  # off-site, or a YouTube page (never crawled, whatever the allowed domains)
         progress.discovered(result.url, result.type, parent=result.found_on or '',
-                            title=result.title, context=result.context)
+                            title=result.title, context=result.context, depth=result.depth)
         if key in found:
             return
         found.add(key)

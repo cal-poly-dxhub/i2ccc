@@ -9,7 +9,9 @@ from typing import Protocol
 
 class Progress(Protocol):
     def discovered(self, url: str, kind: str, *, parent: str = '', title: str = '',
-                   context: str = '') -> None: ...
+                   context: str = '', depth: int | None = None) -> None:
+        """`depth`: links from the start URL (0 for it), when the reporter's caller knows it --
+        the crawler always does; folder listings and downloads report None."""
 
     def discovery(self, url: str, status: str, *, error: str = '', reason: str = '') -> None: ...
 

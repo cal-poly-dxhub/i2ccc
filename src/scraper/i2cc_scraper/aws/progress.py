@@ -294,7 +294,7 @@ class RunProgress:
         return self.store._edit(self.run['pk'], sk, change,
                                 active_run='' if self.finalizing else self.run['run_id'])
 
-    def discovered(self, url, kind, *, parent='', title='', context=''):
+    def discovered(self, url, kind, *, parent='', title='', context='', depth=None):
         item_id = identity(url)
         now = int(self.store.clock())
         def update(row):
