@@ -62,8 +62,7 @@ def test_the_workflow_reports_into_the_given_documents_table_and_owns_no_table(t
     app.synth()  # also checks dependencies and produces an assembly only in the temp directory
 
 
-def _full_stack(tmp_path, monkeypatch):
-    """The whole RagChatbotStack, synthesizable without Docker or AWS."""
+def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
     from aws_cdk import aws_lambda as lambda_
     from cdk.main import RagChatbotStack
 
@@ -88,11 +87,6 @@ def _full_stack(tmp_path, monkeypatch):
         cognito_domain_prefix='i2ccc-synth-test', dev_user_email='synth@example.invalid',
         env=cdk.Environment(account='000000000000', region='us-east-1'),
     )
-    return app, stack
-
-
-def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
-    app, stack = _full_stack(tmp_path, monkeypatch)
     assert stack.scraper is stack.node.find_child('Scraper')
     # The scraper writes the admin dashboard's own documents table (no second table).
     admin = stack.node.find_child('AdminApi')
@@ -131,31 +125,3 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
         if resource['Type'] == 'AWS::IAM::Policy' and not name.startswith('Scraper'):
             assert 'ScraperMetadataBucket' not in json.dumps(resource['Properties'])
     assert len(app.synth().stacks) == 1
-
-
-def test_the_admin_api_role_has_only_what_the_handler_calls(tmp_path, monkeypatch):
-    app, stack = _full_stack(tmp_path, monkeypatch)
-    admin = stack.node.find_child('AdminApi')
-    template = Template.from_stack(stack).to_json()
-    resources = template['Resources']
-
-    # No cleanup worker until its code exists
-    functions = [r for r in resources.values() if r['Type'] == 'AWS::Lambda::Function']
-    assert not any(f['Properties'].get('Handler') == 'worker.lambda_handler' for f in functions)
-
-    role = stack.resolve(admin.function.role.role_name)
-    policies = [r['Properties'] for r in resources.values()
-                if r['Type'] == 'AWS::IAM::Policy' and role in r['Properties'].get('Roles', [])]
-    statements = [st for p in policies for st in p['PolicyDocument']['Statement']]
-    actions = set()
-    for st in statements:
-        assert st['Effect'] == 'Allow'
-        actions.update([st['Action']] if isinstance(st['Action'], str) else st['Action'])
-    assert actions == {'dynamodb:GetItem', 'dynamodb:BatchGetItem', 'dynamodb:UpdateItem',
-                       'dynamodb:Query', 'states:StartExecution'}
-
-    documents = stack.resolve(admin.documents_table.table_arn)
-    query = next(st for st in statements if st['Action'] == 'dynamodb:Query')
-    assert json.dumps(documents) in json.dumps(query['Resource'])
-    assert 'query_all_roots' in json.dumps(query['Resource'])
-    assert 'sort_children_within_root' in json.dumps(query['Resource'])

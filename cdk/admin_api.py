@@ -9,10 +9,17 @@ from aws_cdk import aws_cognito as cognito
 from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as _lambda
+from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_stepfunctions as sfn
 from constructs import Construct
 
 from .paths import PROJECT_ROOT
+
+# Prefixes the admin API may list and delete. Everything else in the bucket
+# (Confluence and Drive content) is out of its reach.
+ADMIN_PREFIXES = ("web/", "quarantine/web/")
+
+CLEANUP_WORKER_TIMEOUT = Duration.minutes(15)
 
 URL_FILE_NAME = "source_urls.yaml"
 SHARED_DIRECTORY = PROJECT_ROOT / "shared"
@@ -25,10 +32,15 @@ class AdminApi(Construct):
         construct_id: str,
         user_pool: cognito.IUserPool,
         allowed_origins: list[str],
+        input_assets_bucket: s3.IBucket,
+        processed_files_table: dynamodb.ITable,
         lock_table: dynamodb.ITable,
         run_table: dynamodb.ITable,
         ingestion_state_machine: sfn.IStateMachine,
         scraper_state_machine: sfn.IStateMachine,
+        opensearch_endpoint: str,
+        opensearch_index_name: str,
+        opensearch_collection_arn: str,
         # Fixed name, to avoid circular references with other constructs
         function_name: str = None,
         **kwargs,
@@ -77,6 +89,35 @@ class AdminApi(Construct):
                 ],
             ),
         )
+        common_env = {
+            "DOCUMENTS_TABLE": documents_table.table_name,
+            "LOCK_TABLE": lock_table.table_name,
+            "RUN_TABLE": run_table.table_name,
+            "PROCESSED_FILES_TABLE": processed_files_table.table_name,
+            "BUCKET_NAME": input_assets_bucket.bucket_name,
+            "STATE_MACHINE_ARN": ingestion_state_machine.state_machine_arn,
+            "SCRAPER_MACHINE_ARN": scraper_state_machine.state_machine_arn
+        }
+
+        # Removes a source's content for rerun and delete, which can take longer than
+        # API Gateway's 29 seconds. Failures are recorded on the source row and retried
+        # from the UI, so Lambda's own retries are off.
+        worker = _lambda.Function(
+            self,
+            "AdminCleanupWorker",
+            runtime=_lambda.Runtime.PYTHON_3_13,
+            code=code,
+            handler="worker.lambda_handler",
+            timeout=CLEANUP_WORKER_TIMEOUT,
+            memory_size=512,
+            retry_attempts=0,
+            environment={
+                **common_env,
+                "OPENSEARCH_ENDPOINT": opensearch_endpoint,
+                "OPENSEARCH_INDEX": opensearch_index_name,
+            },
+        )
+
         function = _lambda.Function(
             self,
             "AdminApiHandler",
@@ -87,51 +128,70 @@ class AdminApi(Construct):
             timeout=Duration.seconds(30),
             memory_size=512,
             environment={
-                "DOCUMENTS_TABLE": documents_table.table_name,
-                "LOCK_TABLE": lock_table.table_name,
-                "RUN_TABLE": run_table.table_name,
+                **common_env,
                 "STATE_MACHINE_ARN": ingestion_state_machine.state_machine_arn,
                 "SCRAPER_MACHINE_ARN": scraper_state_machine.state_machine_arn,
+                "CLEANUP_FUNCTION_NAME": worker.function_name,
+                # Past this, the cleanup worker is known to have stopped, so a source
+                # still marked busy counts as failed
+                "CLEANUP_TIMEOUT_MINUTES": str(int(CLEANUP_WORKER_TIMEOUT.to_minutes()) + 1),
                 "ROOT_QUERY_GSI_NAME": root_query_gsi_name,
                 "CHILDREN_GSI_NAME": children_gsi_name,
                 "ALLOWED_ORIGINS": ",".join(allowed_origins),
             },
         )
 
-        # Exactly what handler.py calls, nothing more.
-        # Documents table: read sources and their children (the table and both indexes),
-        # and claim a source for a retry run (a conditional UpdateItem). No puts or deletes.
+        for fn in (function, worker):
+            documents_table.grant_read_write_data(fn)
+            # Listing under the admin prefixes: status of chunked videos, and cleanup
+            fn.add_to_role_policy(
+                iam.PolicyStatement(
+                    actions=["s3:ListBucket"],
+                    resources=[input_assets_bucket.bucket_arn],
+                    conditions={"StringLike": {"s3:prefix": [f"{p}*" for p in ADMIN_PREFIXES]}},
+                )
+            )
+
+        # API: read-only on ingest state, plus starting ingests and cleanups
         function.add_to_role_policy(
             iam.PolicyStatement(
-                actions=["dynamodb:GetItem", "dynamodb:BatchGetItem", "dynamodb:UpdateItem"],
-                resources=[documents_table.table_arn],
+                actions=["dynamodb:BatchGetItem", "dynamodb:GetItem"],
+                resources=[processed_files_table.table_arn],
             )
         )
         function.add_to_role_policy(
             iam.PolicyStatement(
-                actions=["dynamodb:Query"],
-                resources=[
-                    f"{documents_table.table_arn}/index/{root_query_gsi_name}",
-                    f"{documents_table.table_arn}/index/{children_gsi_name}",
-                ],
+                actions=["states:StartExecution", "states:ListExecutions"],
+                resources=[ingestion_state_machine.state_machine_arn],
             )
         )
-        # Ingestion state: whether it runs (the lock) and its counters (the run row)
         function.add_to_role_policy(
             iam.PolicyStatement(
-                actions=["dynamodb:GetItem"],
-                resources=[lock_table.table_arn, run_table.table_arn],
+                actions=["states:StartExecution", "states:ListExecutions"],
+                resources=[scraper_state_machine.state_machine_arn],
             )
         )
-        # Starting ingestions and crawls
-        function.add_to_role_policy(
+        lock_table.grant_read_data(function)
+        run_table.grant_read_data(function)
+        worker.grant_invoke(function)
+
+        # Worker: the deletes, limited to content under the admin prefixes
+        worker.add_to_role_policy(
             iam.PolicyStatement(
-                actions=["states:StartExecution"],
-                resources=[
-                    ingestion_state_machine.state_machine_arn,
-                    scraper_state_machine.state_machine_arn,
-                ],
+                actions=["dynamodb:BatchWriteItem", "dynamodb:DeleteItem"],
+                resources=[processed_files_table.table_arn],
             )
+        )
+        worker.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["s3:DeleteObject"],
+                resources=[input_assets_bucket.arn_for_objects(f"{p}*") for p in ADMIN_PREFIXES],
+            )
+        )
+        # The collection's data access policy already grants the whole account,
+        # so the IAM permission is all the role needs
+        worker.add_to_role_policy(
+            iam.PolicyStatement(actions=["aoss:APIAccessAll"], resources=[opensearch_collection_arn])
         )
 
         api = apigw.RestApi(
@@ -170,3 +230,4 @@ class AdminApi(Construct):
         self.api_url = api.url
         self.documents_table = documents_table
         self.function = function
+        self.cleanup_worker = worker
