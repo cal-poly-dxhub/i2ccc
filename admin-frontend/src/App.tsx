@@ -1,24 +1,14 @@
-import { Loader2, Play } from 'lucide-react';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import ActionMenu from './components/ActionMenu';
+import CrawlModal from './components/CrawlModal';
 import Navbar from './components/Navbar';
 import SourcesTable from './components/SourcesTable';
+import Toast from './components/Toast';
 import { useAuth } from './hooks/useAuth';
 import { useSources } from './hooks/useSources';
-import type { IngestProgress } from './services/api';
 
-const NOTICE_COLOR = {
-  success: 'text-[var(--color-success)]',
-  error: 'text-[var(--color-error)]',
-};
-
-/** " 3/12" or " 3/12 · 1 failed": done counts failed documents too, since they are finished.
- * Both numbers are capped at the total, so a double-counted increment can't show more than 100%. */
-function progressLabel(progress: IngestProgress | null) {
-  if (!progress || progress.total === null) return '';
-  const failed = Math.min(progress.failed, progress.total);
-  const done = Math.min(progress.completed + progress.failed, progress.total);
-  return ` ${done}/${progress.total}${failed > 0 ? ` · ${failed} failed` : ''}`;
-}
+// How long a theme switch fades colors (the 0.3s in index.css's .theme-transition), plus a margin
+const THEME_TRANSITION_MS = 350;
 
 export default function App() {
   const { isAuthenticated, isLoading, authError, user, logout } = useAuth();
@@ -26,6 +16,7 @@ export default function App() {
     sources,
     loaded,
     notice,
+    dismissNotice,
     ingestRunning,
     progress,
     page,
@@ -34,14 +25,34 @@ export default function App() {
     hasNextPage,
     goToPage,
     ingestAll,
+    startCrawl,
+    retry,
   } = useSources(isAuthenticated);
+  const [crawlOpen, setCrawlOpen] = useState(false);
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     localStorage.getItem('i2-theme') === 'dark' ? 'dark' : 'light',
   );
 
+  // The theme last applied: null until the first, which the page loads with and gets at once
+  const appliedTheme = useRef<'light' | 'dark' | null>(null);
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', theme === 'dark');
+    const root = document.documentElement;
+    // Fade everything together on a switch. Comparing with the last theme (not "first run")
+    // keeps StrictMode's repeated effect in development from fading the page on load
+    const animate =
+      appliedTheme.current !== null &&
+      appliedTheme.current !== theme &&
+      !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    appliedTheme.current = theme;
+    if (animate) root.classList.add('theme-transition');
+    root.classList.toggle('dark', theme === 'dark');
     localStorage.setItem('i2-theme', theme);
+    if (!animate) return;
+    const id = window.setTimeout(() => root.classList.remove('theme-transition'), THEME_TRANSITION_MS);
+    return () => {
+      window.clearTimeout(id);
+      root.classList.remove('theme-transition');
+    };
   }, [theme]);
 
   if (isLoading) {
@@ -70,29 +81,13 @@ export default function App() {
       <main className="mx-auto flex max-w-6xl flex-col gap-6 px-6 py-8">
         <div className="flex items-center justify-between">
           <h1 className="text-2xl font-semibold tracking-tight">Sources</h1>
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={ingestRunning !== false}
-            onClick={ingestAll}
-          >
-            {ingestRunning === false ? (
-              <Play size={14} aria-hidden="true" />
-            ) : (
-              <Loader2 size={14} className="spin" aria-hidden="true" />
-            )}
-            {ingestRunning === null
-              ? 'Checking…'
-              : ingestRunning
-                ? `Documents ingesting…${progressLabel(progress)}`
-                : 'Ingest new documents'}
-          </button>
+          <ActionMenu
+            ingestRunning={ingestRunning}
+            progress={progress}
+            onIngest={ingestAll}
+            onCrawl={() => setCrawlOpen(true)}
+          />
         </div>
-        {notice && (
-          <p role="alert" className={`text-sm font-medium ${NOTICE_COLOR[notice.tone]}`}>
-            {notice.text}
-          </p>
-        )}
         {loaded && (
           <SourcesTable
             sources={sources}
@@ -101,9 +96,19 @@ export default function App() {
             onPageSizeChange={changePageSize}
             hasNextPage={hasNextPage}
             onPageChange={goToPage}
+            onRetry={retry}
           />
         )}
       </main>
+      <Toast notice={notice} onDismiss={dismissNotice} />
+      <CrawlModal
+        open={crawlOpen}
+        onClose={() => setCrawlOpen(false)}
+        onSubmit={async (url, depth) => {
+          await startCrawl(url, depth);
+          setCrawlOpen(false);
+        }}
+      />
     </div>
   );
 }

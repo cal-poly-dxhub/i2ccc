@@ -1,4 +1,4 @@
-import type { Source, SourcesPage } from '../types';
+import type { Child, Source, SourcesPage } from '../types';
 
 // In development Vite proxies /api/ to the deployed API (see vite.config.ts), which avoids CORS
 const baseUrl = import.meta.env.DEV ? '/api/' : (import.meta.env.VITE_API_ENDPOINT as string);
@@ -13,12 +13,16 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   const idToken = sessionStorage.getItem('cognito_id_token');
   if (idToken) headers.Authorization = `Bearer ${idToken}`;
 
-  const response = await fetch(`${baseUrl.replace(/\/$/, '')}/${path}`, { method, headers });
+  const response = await fetch(`${baseUrl.replace(/\/$/, '')}/${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
 
   if (response.status === 401) {
     // Expired or rejected token: sign in again
@@ -32,10 +36,25 @@ async function request<T>(method: string, path: string): Promise<T> {
 
 // The API returns DynamoDB items as-is, so every value is wrapped by type: { S: "text" }
 type DdbItem = Record<string, { S?: string; N?: string } | undefined>;
+// /sources adds each root's children next to its attributes
+type RootItem = DdbItem & { children?: DdbItem[]; children_truncated?: boolean };
 
 const str = (item: DdbItem, key: string) => item[key]?.S ?? '';
 
-function toSource(item: DdbItem): Source {
+function toChild(item: DdbItem): Child {
+  const url = str(item, 'item_url');
+  return {
+    id: url,
+    url,
+    title: str(item, 'title') || url,
+    type: str(item, 'item_type') as Child['type'],
+    status: str(item, 'item_status') as Child['status'],
+    addedAt: str(item, 'crawl_ts'),
+    level: Number(item.level?.N ?? 1),
+  };
+}
+
+function toSource(item: RootItem): Source {
   const url = str(item, 'item_url');
   return {
     id: url,
@@ -44,13 +63,15 @@ function toSource(item: DdbItem): Source {
     type: str(item, 'item_type') as Source['type'],
     status: str(item, 'item_status') as Source['status'],
     addedAt: str(item, 'crawl_ts'),
+    children: (item.children ?? []).map(toChild),
+    childrenTruncated: item.children_truncated ?? false,
   };
 }
 
 /** GET /sources: roots, newest first. limit is 1 to 50. */
 export async function listSources(limit: number, cursor?: string): Promise<SourcesPage> {
   const query = new URLSearchParams({ limit: String(limit), ...(cursor ? { page_token: cursor } : {}) });
-  const data = await request<{ items: DdbItem[]; next_token?: string | null }>('GET', `sources?${query}`);
+  const data = await request<{ items: RootItem[]; next_token?: string | null }>('GET', `sources?${query}`);
   return { sources: data.items.map(toSource), nextCursor: data.next_token ?? undefined };
 }
 
@@ -77,3 +98,20 @@ export interface IngestProgress {
 /** GET /ingest/progress: counts for the running ingestion, or null before it has written any. */
 export const getIngestProgress = async () =>
   (await request<{ running: boolean; progress: IngestProgress | null }>('GET', 'ingest/progress')).progress;
+
+/** Deepest crawl the scraper accepts. */
+export const MAX_CRAWL_DEPTH = 3;
+
+/** POST /crawl: starts a crawl from url. depth defaults to 1 on the server when omitted. */
+export const startCrawl = (url: string, depth?: number) =>
+  request<{ executionArn: string }>('POST', 'crawl', depth === undefined ? { url } : { url, depth });
+
+export type RetryResult =
+  | { executionArn: string; mode: 'retry'; items: number; remaining: number }
+  | { executionArn: string; mode: 'recrawl'; depth: number };
+
+/** POST /sources/retry: fetch the given failed children again, or, without items, retry every
+ * failed child of the source (re-crawling it at its depth if none failed). recrawl: re-crawl it at
+ * its depth regardless. 409 while it is crawling. */
+export const retrySource = (url: string, { items, recrawl }: { items?: string[]; recrawl?: boolean } = {}) =>
+  request<RetryResult>('POST', 'sources/retry', { url, ...(items ? { items } : {}), ...(recrawl ? { recrawl } : {}) });

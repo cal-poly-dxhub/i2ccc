@@ -2,6 +2,7 @@
 
 
 from aws_cdk import Stack
+from aws_cdk import aws_stepfunctions as sfn
 from constructs import Construct
 
 from .admin_api import AdminApi
@@ -143,6 +144,12 @@ class RagChatbotStack(Stack):
 
         # Create fixed names to avoid circular dependency at deployment
         admin_function_name = f"{self.stack_name}-admin-api"
+        # The scraper needs the admin API's documents table, so the admin API gets the
+        # scraper's state machine by name before the scraper is created
+        scraper_state_machine_name = f"{self.stack_name}-scraper"
+        scraper_state_machine = sfn.StateMachine.from_state_machine_name(
+            self, "ScraperStateMachineRef", scraper_state_machine_name
+        )
 
         # Admin UI backend: sources, crawl/ingest status, rerun and delete
         admin_api = AdminApi(
@@ -155,6 +162,7 @@ class RagChatbotStack(Stack):
             lock_table=ingest_stack.lock_table,
             run_table=ingest_stack.run_table,
             ingestion_state_machine=ingest_stack.state_machine,
+            scraper_state_machine=scraper_state_machine,
             opensearch_endpoint=ingest_stack.opensearch_endpoint,
             opensearch_index_name=opensearch_index_name,
             opensearch_collection_arn=ingest_stack.collection_arn,
@@ -189,6 +197,7 @@ class RagChatbotStack(Stack):
             opensearch_collection_name=opensearch_collection_name,
             # The scraper reports each crawl into the admin dashboard's documents table
             documents_table=admin_api.documents_table,
+            state_machine_name=scraper_state_machine_name,
         )
 
         # Weekly Excel export of conversations, emailed as a download link so

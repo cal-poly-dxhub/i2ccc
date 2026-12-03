@@ -37,6 +37,7 @@ class AdminApi(Construct):
         lock_table: dynamodb.ITable,
         run_table: dynamodb.ITable,
         ingestion_state_machine: sfn.IStateMachine,
+        scraper_state_machine: sfn.IStateMachine,
         opensearch_endpoint: str,
         opensearch_index_name: str,
         opensearch_collection_arn: str,
@@ -66,8 +67,9 @@ class AdminApi(Construct):
             non_key_attributes=["title", "item_status", "item_type", "level"],
         )
         # Used to query all children items within a root
+        children_gsi_name = "sort_children_within_root"
         documents_table.add_global_secondary_index(
-            index_name="sort_children_within_root",
+            index_name=children_gsi_name,
             partition_key=dynamodb.Attribute(name="root_url", type=dynamodb.AttributeType.STRING),
             sort_key=dynamodb.Attribute(name="crawl_ts", type=dynamodb.AttributeType.STRING),
             projection_type=dynamodb.ProjectionType.INCLUDE,
@@ -94,6 +96,7 @@ class AdminApi(Construct):
             "PROCESSED_FILES_TABLE": processed_files_table.table_name,
             "BUCKET_NAME": input_assets_bucket.bucket_name,
             "STATE_MACHINE_ARN": ingestion_state_machine.state_machine_arn,
+            "SCRAPER_MACHINE_ARN": scraper_state_machine.state_machine_arn
         }
 
         # Removes a source's content for rerun and delete, which can take longer than
@@ -127,11 +130,13 @@ class AdminApi(Construct):
             environment={
                 **common_env,
                 "STATE_MACHINE_ARN": ingestion_state_machine.state_machine_arn,
+                "SCRAPER_MACHINE_ARN": scraper_state_machine.state_machine_arn,
                 "CLEANUP_FUNCTION_NAME": worker.function_name,
                 # Past this, the cleanup worker is known to have stopped, so a source
                 # still marked busy counts as failed
                 "CLEANUP_TIMEOUT_MINUTES": str(int(CLEANUP_WORKER_TIMEOUT.to_minutes()) + 1),
                 "ROOT_QUERY_GSI_NAME": root_query_gsi_name,
+                "CHILDREN_GSI_NAME": children_gsi_name,
                 "ALLOWED_ORIGINS": ",".join(allowed_origins),
             },
         )
@@ -158,6 +163,12 @@ class AdminApi(Construct):
             iam.PolicyStatement(
                 actions=["states:StartExecution", "states:ListExecutions"],
                 resources=[ingestion_state_machine.state_machine_arn],
+            )
+        )
+        function.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["states:StartExecution", "states:ListExecutions"],
+                resources=[scraper_state_machine.state_machine_arn],
             )
         )
         lock_table.grant_read_data(function)
@@ -210,7 +221,10 @@ class AdminApi(Construct):
         ingest.add_method("POST", integration, **auth)
         ingest.add_resource("status").add_method("GET", integration, **auth)
         ingest.add_resource("progress").add_method("GET", integration, **auth)
-        api.root.add_resource("sources").add_method("GET", integration, **auth)
+        sources = api.root.add_resource("sources")
+        sources.add_method("GET", integration, **auth)
+        sources.add_resource("retry").add_method("POST", integration, **auth)
+        api.root.add_resource("crawl").add_method("POST", integration, **auth)
 
         self.api = api
         self.api_url = api.url

@@ -120,7 +120,8 @@ the next ingestion run picks up the new version. The state machine doesn't start
 * `cdk/scraper.py` — the CDK construct, `ScraperPipeline` (its docstring shows how to wire it to
   `RagIngest`). Output: the state machine's ARN.
 * Start an execution of the state machine with `{"url": "https://internet2.edu/...", "depth": 1}`
-  (`depth` optional, 0-3). Its name is the run ID. The execution's output is the summary, and
+  (`depth` optional, 0-3), or `{"url": <root>, "retry": [<child URLs>]}` to fetch up to 100 of a
+  root's children again without moving them out from under it. Its name is the run ID. The execution's output is the summary, and
   `i2cc-scraper/.runs/<execution name>/report.json` in the metadata bucket has every item's result.
   No HTTP endpoint is included: the admin backend that will submit crawls is separate.
 

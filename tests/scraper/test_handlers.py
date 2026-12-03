@@ -364,3 +364,120 @@ def test_only_the_steps_that_use_drive_read_its_credentials(env, forum, monkeypa
     assert asked == [1]
     handlers.report(planned, LAMBDA)
     assert asked == [1]
+
+
+# --- retrying some of a root's items -------------------------------------------------------------
+
+def run_input(request, run_id):
+    """run(), for any execution input."""
+    crawled = handlers.crawl({'input': request, 'run_id': run_id}, LAMBDA)
+    planned = handlers.plan(crawled, LAMBDA)
+    store = handlers._setup()[0]
+    items = json.loads(store.client.get_object(Bucket=planned['bucket'],
+                                               Key=planned['items_key'])['Body'].read())
+    for item in items:
+        handlers.ingest({'run_id': run_id, 'url': planned['url'], 'item': item}, LAMBDA)
+    return handlers.report(planned, LAMBDA)
+
+
+def test_a_crawl_saves_its_depth_on_the_root(env, forum):
+    run(forum.url('/forum/'), depth=2)
+    assert env.documents.get(forum.url('/forum/'))['crawl_depth'] == 2
+
+
+def test_retrying_a_failed_document_fetches_only_it_and_keeps_it_under_its_root(env, site, fake_yt_dlp):
+    site.route('/files/A.pdf', b'%PDF a', content_type='application/pdf')
+    site.route('/files/B.pdf', b'gone', status=404, content_type='text/plain')
+    site.page('/forum/', '<a href="/files/A.pdf">A</a> <a href="/files/B.pdf">B</a>')
+    root_url, a, b = site.url('/forum/'), site.url('/files/A.pdf'), site.url('/files/B.pdf')
+    run(root_url, 'run-1', depth=2)
+    before = env.documents.get(root_url)
+    assert env.documents.get(b)['item_status'] == 'crawl_failed'
+
+    site.route('/files/B.pdf', b'%PDF b', content_type='application/pdf')
+    summary = run_input({'url': root_url, 'retry': [b]}, 'run-2')
+
+    assert summary['counts'] == {'new': 1}                      # B only: A wasn't touched
+    root, children = rows(env, root_url)
+    assert {k: children[b][k] for k in ('item_status', 'root_url', 'level', 'run_id')} == {
+        'item_status': 'crawl_success', 'root_url': root_url, 'level': 1, 'run_id': 'run-2'}
+    assert children[a]['run_id'] == 'run-1'
+    # The root ran again but kept its place in the list and the depth to re-crawl it with
+    assert (root['item_status'], root['run_id']) == ('crawl_complete', 'run-2')
+    assert root['crawl_ts'] == before['crawl_ts'] and root['crawl_depth'] == 2
+    assert [r['item_url'] for r in env.documents.roots()] == [root_url]
+
+
+def test_a_retried_page_is_crawled_as_deep_as_before_and_its_finds_get_their_levels(env, site, fake_yt_dlp):
+    site.route('/sub/', b'busy', status=404, content_type='text/html')
+    site.page('/hub/', '<a href="/sub/">Sub</a>')
+    root_url, sub, deep = site.url('/hub/'), site.url('/sub/'), site.url('/files/deep.pdf')
+    run(root_url, 'run-1', depth=1)
+    assert env.documents.get(sub)['item_status'] == 'crawl_failed'
+
+    site.page('/sub/', '<a href="/files/deep.pdf">Deep</a>')
+    site.route('/files/deep.pdf', b'%PDF deep', content_type='application/pdf')
+    run_input({'url': root_url, 'retry': [sub]}, 'run-2')
+
+    _, children = rows(env, root_url)
+    assert (children[sub]['item_status'], children[sub]['level']) == ('crawl_success', 1)
+    assert (children[deep]['item_status'], children[deep]['level']) == ('crawl_success', 2)
+    assert children[deep]['root_url'] == root_url
+
+
+def test_a_retry_that_fails_again_leaves_the_item_failed(env, site, fake_yt_dlp):
+    site.route('/files/B.pdf', b'gone', status=404, content_type='text/plain')
+    site.page('/forum/', '<a href="/files/B.pdf">B</a>')
+    root_url, b = site.url('/forum/'), site.url('/files/B.pdf')
+    run(root_url, 'run-1')
+    run_input({'url': root_url, 'retry': [b]}, 'run-2')
+    row = env.documents.get(b)
+    assert (row['item_status'], row['run_id'], row['root_url']) == ('crawl_failed', 'run-2', root_url)
+    assert env.documents.get(root_url)['item_status'] == 'crawl_complete'
+
+
+def test_a_retry_leaves_urls_that_are_not_the_roots_children_alone(env, forum, site):
+    root_url = forum.url('/forum/')
+    run(root_url, 'run-1')
+    stranger = site.url('/elsewhere.pdf')
+    summary = run_input({'url': root_url, 'retry': [stranger]}, 'run-2')
+    assert summary['counts'] == {}
+    assert env.documents.get(stranger) is None
+
+
+@pytest.mark.parametrize('retry', [[], 'https://x.org/a', [42], [''], ['https://x.org/' + 'a' * 2048],
+                                   ['https://x.org/%d' % i for i in range(handlers.MAX_RETRY + 1)]])
+def test_bad_retry_lists_are_refused(env, retry):
+    with pytest.raises(ValueError):
+        handlers.crawl({'input': {'url': 'https://x.org/', 'retry': retry}, 'run_id': 'r'}, LAMBDA)
+    assert list(env.documents.roots()) == []
+
+
+def test_a_root_the_admin_api_already_claimed_for_this_run_is_retried_as_usual(env, site, fake_yt_dlp):
+    site.route('/files/B.pdf', b'gone', status=404, content_type='text/plain')
+    site.page('/forum/', '<a href="/files/B.pdf">B</a>')
+    root_url, b = site.url('/forum/'), site.url('/files/B.pdf')
+    run(root_url, 'run-1')
+    # What POST /sources/retry does before starting the execution named run-2
+    env.documents.table.update_item(
+        Key={'item_url': root_url}, UpdateExpression='SET item_status = :busy, run_id = :run',
+        ExpressionAttributeValues={':busy': 'crawl_in_progress', ':run': 'run-2'})
+    site.route('/files/B.pdf', b'%PDF b', content_type='application/pdf')
+    summary = run_input({'url': root_url, 'retry': [b]}, 'run-2')
+    assert summary['counts'] == {'new': 1}
+    assert env.documents.get(root_url)['item_status'] == 'crawl_complete'
+    with pytest.raises(handlers.CrawlInProgress):        # and only that run gets in
+        env.documents.table.update_item(
+            Key={'item_url': root_url}, UpdateExpression='SET item_status = :busy, run_id = :run',
+            ExpressionAttributeValues={':busy': 'crawl_in_progress', ':run': 'run-3'})
+        handlers.crawl({'input': {'url': root_url, 'retry': [b]}, 'run_id': 'run-4'}, LAMBDA)
+
+
+def test_retrying_a_successful_item_fetches_it_again_and_keeps_it_under_its_root(env, forum):
+    root_url, agenda = forum.url('/forum/'), forum.url('/files/Agenda.pdf')
+    run(root_url, 'run-1')
+    summary = run_input({'url': root_url, 'retry': [agenda]}, 'run-2')
+    assert summary['counts'] == {'unchanged': 1}             # fetched, and not stored twice
+    _, children = rows(env, root_url)
+    assert {k: children[agenda][k] for k in ('item_status', 'root_url', 'level', 'run_id')} == {
+        'item_status': 'crawl_success', 'root_url': root_url, 'level': 1, 'run_id': 'run-2'}

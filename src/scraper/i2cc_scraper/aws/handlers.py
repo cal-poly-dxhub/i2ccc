@@ -2,6 +2,9 @@
 
     crawl   {"input": {"url", "depth"?}, "run_id"}  claim the root on the dashboard, then crawl
                                                     from url, storing each page as it's read
+            {"input": {"url", "retry": [...]}, ...} or, for a retry, fetch just those children
+                                                    of the root url again (each as a depth-0
+                                                    crawl), keeping them under it
     plan    crawl's output                          dedupe the assets, expand Drive folders, dedupe
     ingest  {"run_id", "url", "item"}               download and store one item (a Distributed Map
                                                     runs it for every item in plan's items file)
@@ -9,7 +12,8 @@
                                                     closes the crawl on the dashboard
     execution_status                                closes crawls whose execution ended early
 
-Start an execution with {"url", "depth"?}; its name is the run ID. Progress goes to the admin
+Start an execution with {"url", "depth"?}, or {"url", "retry": [child URLs]} to retry some of a
+root's items (at most MAX_RETRY); its name is the run ID. Progress goes to the admin
 dashboard's documents table (DOCUMENTS_TABLE, docs/admin-table-design.md), one row per URL:
 only one crawl of a root runs at a time, and a URL whose content is unchanged is not stored again.
 
@@ -55,6 +59,9 @@ log = logging.getLogger('i2cc_scraper.aws')
 
 DEFAULT_PREFIX = 'i2cc-scraper/'
 MAX_DEPTH = 3
+# Child URLs one retry may list: 100 of the longest URLs stay under Step Functions' 256 KB input
+MAX_RETRY = 100
+MAX_URL_LENGTH = 2048
 MARGIN = 15.0     # seconds kept back from the invocation's time, to write the result and return
 RUN_ID = re.compile(r'[A-Za-z0-9_-]{1,80}')
 
@@ -152,12 +159,19 @@ def _failure(url: str, kind: str, exc: Exception, title: str = '') -> DownloadRe
 # --- the steps ------------------------------------------------------------------------------------
 
 def _request(request):
+    """(url, depth, retry): retry is the child URLs to fetch again, or None for a crawl."""
     url, depth = request.get('url'), request.get('depth', 1)
-    if not isinstance(url, str) or not url.strip() or len(url) > 2048:
+    if not isinstance(url, str) or not url.strip() or len(url) > MAX_URL_LENGTH:
         raise ValueError('"url" must be the address of a page to crawl')
     if isinstance(depth, bool) or not isinstance(depth, int) or not 0 <= depth <= MAX_DEPTH:
         raise ValueError(f'"depth" must be a whole number from 0 to {MAX_DEPTH}')
-    return url.strip(), depth
+    retry = request.get('retry')
+    if retry is not None:
+        if (not isinstance(retry, list) or not 1 <= len(retry) <= MAX_RETRY
+                or not all(isinstance(u, str) and u.strip() and len(u) <= MAX_URL_LENGTH for u in retry)):
+            raise ValueError(f'"retry" must list 1 to {MAX_RETRY} child URLs')
+        retry = list(dict.fromkeys(u.strip() for u in retry))
+    return url.strip(), depth, retry
 
 
 def _step(phase):
@@ -183,27 +197,79 @@ def _step(phase):
 
 @_step('crawling')
 def crawl(event: dict, lambda_context) -> dict:
-    """The first step: claim the root (one crawl of it at a time), then crawl from it."""
-    url, depth = _request(event.get('input') or {})
+    """The first step: claim the root (one crawl of it at a time), then crawl from it, or, for
+    a retry, from each listed child."""
+    url, depth, retry = _request(event.get('input') or {})
     run_id = _run_id(event)
     config = _setup()[1]
     if classify_url(url) is None:              # a page: refuse a URL we may not crawl, before
         validate_start_url(url, config)        # it gets a row on the dashboard
     documents = _documents()
+    # The depth the root was crawled to, so a retried page is crawled as far as it was then
+    root_depth = (documents.get(url) or {}).get('crawl_depth') if retry and documents else None
     if documents:
-        documents.claim_root(url, run_id, kind=classify_url(url) or '')
+        # A retry keeps the root's depth (for re-crawling it later) and its place in the list
+        documents.claim_root(url, run_id, kind=classify_url(url) or '',
+                             depth=None if retry else depth, restamp=not retry)
     store = _setup()[0]
-    with _context(lambda_context, progress=_reporter(url, run_id)) as ctx:
-        report = crawl_into_store(url, ctx, depth,
-                                  time_limit=max(1.0, ctx.time_left() - ctx.reserve))
+    progress = _reporter(url, run_id)
+    with _context(lambda_context, progress=progress) as ctx:
+        if retry:
+            found = _retry_children(url, retry, documents, progress, ctx, config, root_depth)
+        else:
+            report = crawl_into_store(url, ctx, depth,
+                                      time_limit=max(1.0, ctx.time_left() - ctx.reserve))
+            found = {'truncated': report.truncated,
+                     'pages': [asdict(r) for r in report.pages],
+                     'problems': [asdict(r) for r in report.problems],
+                     'assets': [asdict(r) for r in report.assets]}
     key = _run_key(store, run_id, 'crawl.json')
-    write_json(store.client, store.metadata_bucket, key, {
-        'url': url, 'depth': depth, 'truncated': report.truncated,
-        'pages': [asdict(r) for r in report.pages],
-        'problems': [asdict(r) for r in report.problems],
-        'assets': [asdict(r) for r in report.assets]})
+    write_json(store.client, store.metadata_bucket, key,
+               {'url': url, 'depth': depth, 'retry': retry, **found})
     return {'run_id': run_id, 'url': url, 'bucket': store.metadata_bucket, 'crawl_key': key,
-            'pages': len(report.pages), 'assets': len(report.assets)}
+            'pages': len(found['pages']), 'assets': len(found['assets'])}
+
+
+def _retry_children(root_url, retry, documents, progress, ctx, config, root_depth=None) -> dict:
+    """crawl.json's findings for a retry: each child crawled again on its own, at its level under
+    the root, as deep as the root's crawl went past it (root_depth - level; 0, the child and
+    the documents it links to, when that isn't known). A URL that isn't this root's child any
+    more is left alone."""
+    found = {'truncated': False, 'pages': [], 'problems': [], 'assets': []}
+    for child in retry:
+        row = documents.get(child) if documents else None
+        if documents and (row is None or row.get('root_url') != root_url):
+            log.info('Not retrying %s: it is not a child of %s', child, root_url)
+            continue
+        level = int(row.get('level', 1)) if row else 1
+        if hasattr(progress, 'note_level'):     # the crawler counts depth from the child
+            progress.note_level(child, level)
+            progress.depth_offset = level
+        # Back in progress under this run first, so even a failure below is recorded as its own
+        ctx.progress.discovered(child, classify_url(child) or 'page', title=(row or {}).get('title', ''),
+                                depth=0)
+        try:
+            if classify_url(child) is None:     # a page: the same check as a start URL
+                validate_start_url(child, config)
+            remaining = max(0, int(root_depth) - level) if root_depth is not None else 0
+            report = crawl_into_store(child, ctx, remaining,
+                                      time_limit=max(1.0, ctx.time_left() - ctx.reserve))
+        except Exception as exc:                # one child that can't be crawled fails alone
+            failure = _failure(child, classify_url(child) or 'page', exc)
+            ctx.progress.content(child, 'failed', result=asdict(failure),
+                                 error=failure.error, reason=failure.reason)
+            found['problems'].append(asdict(failure))
+            continue
+        found['truncated'] = found['truncated'] or report.truncated
+        found['pages'] += [asdict(r) for r in report.pages]
+        found['problems'] += [asdict(r) for r in report.problems]
+        for asset in report.assets:
+            entry = asdict(asset)
+            entry['depth'] = entry.get('depth', 0) + level   # plan() records it as the level
+            found['assets'].append(entry)
+    if hasattr(progress, 'depth_offset'):
+        progress.depth_offset = 0
+    return found
 
 
 @_step('planning')

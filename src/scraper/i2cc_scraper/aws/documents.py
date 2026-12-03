@@ -158,17 +158,26 @@ class DocumentsStore:
 
     # --- a crawl's root ------------------------------------------------------------------------
 
-    def claim_root(self, url: str, run_id: str, *, kind: str = '') -> dict:
+    def claim_root(self, url: str, run_id: str, *, kind: str = '', depth: int | None = None,
+                   restamp: bool = True) -> dict:
         """Mark url as a root whose crawl `run_id` is in progress. Refused, with
         CrawlInProgress, while another crawl of it is; repeating the same run's claim is fine.
+
+        depth is saved as crawl_depth, so the crawl can be repeated the same way; a retry of
+        some of its items passes None and keeps it. restamp=False keeps crawl_ts too, so a
+        retry doesn't move the root in the newest-first listing.
 
         A URL that was another root's child becomes a root of its own: it leaves that root's
         listing."""
         now = self.now()
+        sets = {'list_key': ROOT, 'level': 0, 'item_status': IN_PROGRESS,
+                'run_id': run_id, 'updated_at': now, 'item_type': item_type(kind, url),
+                'title': ('if_not_exists', url),
+                'crawl_ts': now if restamp else ('if_not_exists', now)}
+        if depth is not None:
+            sets['crawl_depth'] = depth
         claimed = self._update(
-            url, {'list_key': ROOT, 'level': 0, 'crawl_ts': now, 'item_status': IN_PROGRESS,
-                  'run_id': run_id, 'updated_at': now, 'item_type': item_type(kind, url),
-                  'title': ('if_not_exists', url)},
+            url, sets,
             remove=('root_url', 'error_reason', 'error_message', 'finished_at'),
             condition='attribute_not_exists(item_url) OR item_status <> :busy OR run_id = :run',
             values={':busy': IN_PROGRESS, ':run': run_id})
@@ -239,6 +248,9 @@ class DocumentsProgress:
         self.store, self.root, self.run = store, root_url, run_id
         self.levels: dict[str, int] = {root_url: 0}
         self.folders: set[str] = set()
+        # Added to the depths the crawler reports, which count from where that crawl started:
+        # a retry crawls from a child, whose level under the root this is
+        self.depth_offset = 0
 
     def note_level(self, url: str, level: int) -> None:
         self.levels.setdefault(url, int(level))
@@ -271,7 +283,7 @@ class DocumentsProgress:
 
     def _level(self, url, parent, depth) -> int:
         if depth is not None:
-            return int(depth)
+            return int(depth) + self.depth_offset
         if url in self.levels:
             return self.levels[url]
         if parent in self.folders:          # a folder's files share its level

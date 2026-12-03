@@ -72,6 +72,8 @@ class ScraperPipeline(Construct):
         key_prefix: str = "i2cc-scraper/",
         allowed_start_domains: tuple[str, ...] = ("internet2.edu",),
         max_concurrency: int = 4,
+        # Fixed name, so other constructs can reference the state machine before it exists
+        state_machine_name: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -307,6 +309,7 @@ class ScraperPipeline(Construct):
         self.state_machine = sfn.StateMachine(
             self,
             "ScraperStateMachine",
+            state_machine_name=state_machine_name,
             definition_body=sfn.DefinitionBody.from_chainable(
                 crawl.next(plan).next(each_item).next(report)
             ),

@@ -1,13 +1,18 @@
 """Admin API for the admin frontend: sources, their documents, rerun, delete and ingest."""
 
 import json
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 import logging
 from typing import Any, Annotated
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 from datetime import datetime, UTC
+from urllib.parse import urlparse
 
-from aws_lambda_powertools.event_handler.openapi.params import Query
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StringConstraints, field_validator, model_validator
+
+from aws_lambda_powertools.event_handler.openapi.params import Body, Query
 from aws_lambda_powertools.event_handler import (
     APIGatewayRestResolver,
     CORSConfig,
@@ -25,10 +30,23 @@ ddb = boto3.client("dynamodb")
 paginator = ddb.get_paginator("query")
 
 STATE_MACHINE_ARN = os.environ["STATE_MACHINE_ARN"]
+SCRAPER_MACHINE_ARN = os.environ["SCRAPER_MACHINE_ARN"]
 DOCUMENTS_TABLE = os.environ["DOCUMENTS_TABLE"]
 LOCK_TABLE = os.environ["LOCK_TABLE"]
 RUN_TABLE = os.environ["RUN_TABLE"]
 ROOT_QUERY_GSI_NAME = os.environ["ROOT_QUERY_GSI_NAME"]
+# Children of a root, keyed on root_url and sorted by crawl_ts (docs/admin-table-design.md)
+CHILDREN_GSI_NAME = os.environ.get("CHILDREN_GSI_NAME", "sort_children_within_root")
+# Children returned per root. A deep crawl can find thousands, and up to 50 roots share one
+# response, which Lambda caps at 6 MB
+MAX_CHILDREN = 200
+CHILD_QUERY_WORKERS = 10
+MAX_CRAWL_DEPTH = 3
+MAX_URL_LENGTH = 2048
+CRAWL_IN_PROGRESS = "crawl_in_progress"
+CRAWL_FAILED = "crawl_failed"
+MAX_RETRY_ITEMS = 100
+DEFAULT_CRAWL_DEPTH = 1
 # Same key the ingestion state machine writes and the unlock lambda deletes
 LOCK_KEY = os.environ.get("LOCK_KEY", "ingest-lock")
 
@@ -63,6 +81,221 @@ def start_ingest():
         "executionArn": response["executionArn"],
         "message": "Ingestion started successfully",
     }, 202
+
+class CrawlRequest(BaseModel):
+    """Body of POST /crawl."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_URL_LENGTH)]
+    # StrictInt: true, 1.0 and "2" are refused rather than coerced
+    depth: Annotated[StrictInt, Field(ge=0, le=MAX_CRAWL_DEPTH)] = 1
+
+    @field_validator("url")
+    @classmethod
+    def http_url(cls, url: str) -> str:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("url must be an http:// or https:// address")
+        return url
+
+
+class RetryRequest(BaseModel):
+    """Body of POST /sources/retry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_URL_LENGTH)]
+    # Specific failed children to fetch again; omit to retry the whole root
+    items: Annotated[
+        list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_URL_LENGTH)]],
+        Field(min_length=1, max_length=MAX_RETRY_ITEMS),
+    ] | None = None
+    # Re-crawl the whole root at its depth, even if some children failed
+    recrawl: StrictBool = False
+
+    @model_validator(mode="after")
+    def one_kind_of_retry(self):
+        if self.recrawl and self.items:
+            raise ValueError("pass items or recrawl, not both")
+        return self
+
+
+def crawl_in_progress(url: str) -> bool:
+    item = ddb.get_item(
+        TableName=DOCUMENTS_TABLE,
+        Key={"item_url": {"S": url}},
+        ConsistentRead=True,
+    ).get("Item")
+    return bool(item) and item.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS
+
+
+@app.post("/crawl")
+def start_crawl(request: Annotated[CrawlRequest, Body()]):
+    if crawl_in_progress(request.url):
+        return {"message": "A crawl of this URL is already running"}, 409
+
+    # The execution's generated name (a UUID) becomes the scraper's run ID
+    response = sfn.start_execution(
+        stateMachineArn=SCRAPER_MACHINE_ARN,
+        input=json.dumps({"url": request.url, "depth": request.depth}),
+    )
+    return {
+        "executionArn": response["executionArn"],
+        "message": "Crawl started successfully",
+    }, 202
+
+
+@app.post("/sources/retry")
+def retry_source(request: Annotated[RetryRequest, Body()]):
+    """Runs a root's crawl again, or just some of its failed items.
+
+    With recrawl: re-crawls the root as deep as it was crawled, whatever failed.
+    With items: fetches those children again, keeping them under the root, whatever their status
+    (a successful one is fetched afresh; unchanged content isn't stored again). Each must be this
+    root's child; others are ignored.
+    Without items: if the root has failed children, retries them (up to MAX_RETRY_ITEMS; the
+    response says how many are left). Otherwise re-crawls the root as deep as it was crawled.
+    """
+    root = ddb.get_item(
+        TableName=DOCUMENTS_TABLE,
+        Key={"item_url": {"S": request.url}},
+        ConsistentRead=True,
+    ).get("Item")
+    if not root or root.get("list_key", {}).get("S") != "ROOT":
+        return {"message": "No source with this URL"}, 404
+    if root.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS:
+        return {"message": "This source is already being crawled"}, 409
+
+    if request.items:
+        retry = child_items(request.url, list(dict.fromkeys(request.items)))
+        if not retry:
+            return {"message": "None of these items are under this source"}, 409
+        children, remaining = [], 0
+    elif request.recrawl:
+        children, retry, remaining = list(all_children(request.url)), [], 0
+    else:
+        children = list(all_children(request.url))
+        failed = [c["item_url"]["S"] for c in children if c.get("item_status", {}).get("S") == CRAWL_FAILED]
+        retry, remaining = failed[:MAX_RETRY_ITEMS], max(0, len(failed) - MAX_RETRY_ITEMS)
+
+    if retry:
+        execution_input = {"url": request.url, "retry": retry}
+        result = {"mode": "retry", "items": len(retry), "remaining": remaining}
+    else:
+        depth = crawl_depth(root, children)
+        execution_input = {"url": request.url, "depth": depth}
+        result = {"mode": "recrawl", "depth": depth}
+
+    # Claim the root for the run before starting it, under the run ID the execution will have, so
+    # the list shows it crawling at once and two retries can't both start. The scraper's own claim
+    # accepts a claim by its run ID. If the execution never starts, the claim is undone below,
+    # or failing that, the scraper's reconciler fails the root once it sees no such execution.
+    run_id = str(uuid.uuid4())
+    if not claim_for_run(request.url, run_id):
+        return {"message": "This source is already being crawled"}, 409
+    try:
+        response = sfn.start_execution(
+            stateMachineArn=SCRAPER_MACHINE_ARN, name=run_id, input=json.dumps(execution_input)
+        )
+    except Exception:
+        release_claim(request.url, run_id, root)
+        raise
+    return {"executionArn": response["executionArn"], **result}, 202
+
+
+def now_iso() -> str:
+    """The scraper's timestamp format: ISO 8601 UTC with milliseconds."""
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def claim_for_run(url: str, run_id: str) -> bool:
+    """Mark the root crawling for run_id, unless a crawl of it already runs. False if one does."""
+    try:
+        ddb.update_item(
+            TableName=DOCUMENTS_TABLE,
+            Key={"item_url": {"S": url}},
+            UpdateExpression="SET item_status = :busy, run_id = :run, updated_at = :now",
+            ConditionExpression="list_key = :root AND item_status <> :busy",
+            ExpressionAttributeValues={
+                ":busy": {"S": CRAWL_IN_PROGRESS},
+                ":run": {"S": run_id},
+                ":now": {"S": now_iso()},
+                ":root": {"S": "ROOT"},
+            },
+        )
+        return True
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def release_claim(url: str, run_id: str, before: dict) -> None:
+    """Put the root back as it was, if run_id still holds it. Best effort: the reconciler is the backstop."""
+    sets = {"item_status": before["item_status"]}
+    if "run_id" in before:
+        sets["run_id"] = before["run_id"]
+    names = {f"#a{i}": k for i, k in enumerate(sets)}
+    values = {f":v{i}": v for i, v in enumerate(sets.values())}
+    try:
+        ddb.update_item(
+            TableName=DOCUMENTS_TABLE,
+            Key={"item_url": {"S": url}},
+            UpdateExpression="SET " + ", ".join(f"#a{i} = :v{i}" for i in range(len(sets)))
+            + ("" if "run_id" in before else " REMOVE run_id"),
+            ConditionExpression="run_id = :run AND item_status = :busy",
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues={**values, ":run": {"S": run_id}, ":busy": {"S": CRAWL_IN_PROGRESS}},
+        )
+    except (ClientError, BotoCoreError):
+        logger.exception("Could not release the claim on %s for run %s", url, run_id)
+
+
+def child_items(root_url: str, urls: list[str]) -> list[str]:
+    """The urls that are root_url's children, in the order given."""
+    keys = [{"item_url": {"S": u}} for u in urls]
+    found: dict[str, dict] = {}
+    while keys:
+        response = ddb.batch_get_item(
+            RequestItems={DOCUMENTS_TABLE: {
+                "Keys": keys,
+                "ConsistentRead": True,
+                "ProjectionExpression": "item_url, root_url",
+            }}
+        )
+        for row in response.get("Responses", {}).get(DOCUMENTS_TABLE, []):
+            found[row["item_url"]["S"]] = row
+        keys = response.get("UnprocessedKeys", {}).get(DOCUMENTS_TABLE, {}).get("Keys", [])
+    return [u for u in urls if u in found and found[u].get("root_url", {}).get("S") == root_url]
+
+
+def all_children(root_url: str):
+    """Every child of root_url, from the children index (title, status, type and level)."""
+    kwargs = {
+        "TableName": DOCUMENTS_TABLE,
+        "IndexName": CHILDREN_GSI_NAME,
+        "KeyConditionExpression": "root_url = :root",
+        "ExpressionAttributeValues": {":root": {"S": root_url}},
+    }
+    while True:
+        page = ddb.query(**kwargs)
+        yield from page["Items"]
+        if "LastEvaluatedKey" not in page:
+            return
+        kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
+def crawl_depth(root: dict, children: list[dict]) -> int:
+    """The depth the root was crawled to. Roots crawled before the scraper saved it fall back to
+    the deepest child's level, a lower bound, or DEFAULT_CRAWL_DEPTH without children."""
+    if "crawl_depth" in root:
+        depth = int(root["crawl_depth"]["N"])
+    else:
+        levels = [int(c["level"]["N"]) for c in children if "level" in c]
+        depth = max(levels) if levels else DEFAULT_CRAWL_DEPTH
+    return min(max(depth, 0), MAX_CRAWL_DEPTH)
+
 
 @app.get("/ingest/status")
 def ingest_status():
@@ -128,10 +361,41 @@ def list_sources(
         ).build_full_result()
     )  # Iterate through all dynamo results and construct complete result
 
+    roots = result["Items"]
+    with ThreadPoolExecutor(max_workers=CHILD_QUERY_WORKERS) as pool:
+        for root, (children, truncated) in zip(roots, pool.map(root_children, roots)):
+            root["children"] = children
+            root["children_truncated"] = truncated
+
     return {
-        "items": result["Items"],
+        "items": roots,
         "next_token": result.get("NextToken"),
     }
+
+
+def root_children(root: dict) -> tuple[list[dict], bool]:
+    """A root's children in discovery order, at most MAX_CHILDREN, and whether there were more.
+
+    Every child that names this root as its root_url, including ones an earlier crawl found and
+    the latest did not: their content is still stored and ingested.
+    """
+    kwargs = {
+        "TableName": DOCUMENTS_TABLE,
+        "IndexName": CHILDREN_GSI_NAME,
+        "KeyConditionExpression": "root_url = :root",
+        "ExpressionAttributeValues": {":root": root["item_url"]},
+        "ScanIndexForward": True,
+    }
+    children: list[dict] = []
+    while True:
+        # One extra item tells whether the list was cut short
+        page = ddb.query(**kwargs, Limit=MAX_CHILDREN + 1 - len(children))
+        children += page["Items"]
+        if len(children) > MAX_CHILDREN:
+            return children[:MAX_CHILDREN], True
+        if "LastEvaluatedKey" not in page:
+            return children, False
+        kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
 
 def lambda_handler(event: dict[str, Any], context: LambdaContext) -> dict[str, Any]:

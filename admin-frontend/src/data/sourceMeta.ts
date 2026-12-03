@@ -1,4 +1,4 @@
-import type { SourceStatus, SourceType } from '../types';
+import type { ChildStatus, SourceStatus, SourceType } from '../types';
 
 export const TYPE_META: Record<SourceType, { label: string; color: string }> = {
   page: { label: 'Page', color: '#34c759' },
@@ -10,10 +10,14 @@ export const TYPE_META: Record<SourceType, { label: string; color: string }> = {
 
 export type StatusTone = 'success' | 'warning' | 'neutral' | 'error';
 
-export const STATUS_META: Record<SourceStatus, { label: string; tone: StatusTone; active: boolean }> = {
+export const STATUS_META: Record<SourceStatus | ChildStatus, { label: string; tone: StatusTone; active: boolean }> = {
   crawl_in_progress: { label: 'Crawling', tone: 'warning', active: true },
   crawl_complete: { label: 'Crawl complete', tone: 'success', active: false },
   crawl_failed: { label: 'Crawl failed', tone: 'error', active: false },
   ingestion_started: { label: 'Ingest started', tone: 'warning', active: true },
   ingestion_complete: { label: 'Ingest complete', tone: 'success', active: false },
+  // Child statuses
+  crawl_success: { label: 'Crawled', tone: 'success', active: false },
+  ingestion_success: { label: 'Ingested', tone: 'success', active: false },
+  ingestion_failed: { label: 'Ingest failed', tone: 'error', active: false },
 };

@@ -109,6 +109,17 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
             'GOOGLE_CREDENTIALS_SECRET': stack.resolve(content_sync.google_secret.secret_arn),
         }},
     })
+    # The admin API starts crawls on the scraper's state machine, found by its fixed name
+    template.has_resource_properties('AWS::StepFunctions::StateMachine', {
+        'StateMachineName': 'RagChatbotStack-scraper',
+    })
+    template.has_resource_properties('AWS::Lambda::Function', {
+        'Handler': 'handler.lambda_handler',
+        'Environment': {'Variables': {
+            'SCRAPER_MACHINE_ARN': stack.resolve(
+                stack.node.find_child('ScraperStateMachineRef').state_machine_arn),
+        }},
+    })
     resources = template.to_json()['Resources']
     for name, resource in resources.items():
         if resource['Type'] == 'AWS::IAM::Policy' and not name.startswith('Scraper'):
