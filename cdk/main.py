@@ -151,21 +151,16 @@ class RagChatbotStack(Stack):
             self, "ScraperStateMachineRef", scraper_state_machine_name
         )
 
-        # Admin UI backend: sources, crawl/ingest status, rerun and delete
+        # Admin UI backend: sources and their children, crawls, retries and ingestion
         admin_api = AdminApi(
             self,
             "AdminApi",
             user_pool=auth.user_pool,
             allowed_origins=[f"https://{admin_stack.public_domain_name}"],
-            input_assets_bucket=ingest_stack.input_assets_bucket,
-            processed_files_table=ingest_stack.processed_files_table,
             lock_table=ingest_stack.lock_table,
             run_table=ingest_stack.run_table,
             ingestion_state_machine=ingest_stack.state_machine,
             scraper_state_machine=scraper_state_machine,
-            opensearch_endpoint=ingest_stack.opensearch_endpoint,
-            opensearch_index_name=opensearch_index_name,
-            opensearch_collection_arn=ingest_stack.collection_arn,
             function_name=admin_function_name,
         )
 

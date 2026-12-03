@@ -1,4 +1,4 @@
-"""Admin API for the admin frontend: sources, their documents, rerun, delete and ingest."""
+"""Admin API for the admin frontend: sources and their children, crawls, retries and ingestion."""
 
 import json
 import uuid
