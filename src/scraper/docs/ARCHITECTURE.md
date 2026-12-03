@@ -439,7 +439,7 @@ part of a Record's content: it is never written to the metadata file and ignored
 `LocalStore` implements it on a directory: files move into place via a uniquely named `.part`
 file and an atomic rename, and each write (the check, the moves and the Record) happens under a
 lock file in the directory, so threads and processes can share it. `tests/scraper/test_store.py` is the
-contract every implementation passes (`S3Store` against AWS Emulator): conflicts, the 8-writer
+contract every implementation passes (`S3Store` against Moto's in-process S3): conflicts, the 8-writer
 read-merge-write race, one winner among several creators.
 
 ### The S3 store (`aws/s3store.py`)
@@ -666,16 +666,15 @@ image; each function's CMD picks its handler) and `cdk/scraper.py` the CDK const
   `internet2.edu`) and private addresses.
 - **It doesn't start ingestion.** Stored files are picked up by i2ccc's next ingestion run;
   replaced ones have been made ready for it (§5, the S3 store).
-- **Tested locally:** the handlers run in order against AWS Emulator in
+- **Tested locally:** the handlers run in order against Moto's in-process S3 and DynamoDB in
   `tests/scraper/test_handlers.py`; the same was done with the built image under the Lambda Runtime
   Interface Emulator. The state machine itself is checked by `cdk synth` only.
 
 ## 10. Testing
 
-`tests/` has 492 tests and needs neither network nor credentials. 61 of them use AWS Emulator
-(S3, DynamoDB) and are skipped unless its connection variables are set:
-`( . ~/.aws/emulator/9297.env && pytest )`; the `emulator` fixture refuses any endpoint that
-isn't on this machine.
+`tests/` needs neither network nor credentials. The S3 and DynamoDB tests use Moto's in-process
+mocks through the `aws_backend` fixture, which gives each test fresh state and dummy
+credentials and ignores configured AWS endpoints and profiles.
 
 - **`conftest.py`** provides `Site`, a real HTTP server on `127.0.0.1` where tests register
   routes (including `flaky()` and `etag_route()` builders); `run_cli()` for subprocess CLI tests;

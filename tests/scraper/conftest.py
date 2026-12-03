@@ -150,54 +150,72 @@ def store(tmp_path):
     return LocalStore(tmp_path / 'store')
 
 
-# --- AWS Emulator (S3, DynamoDB) ------------------------------------------------------------------
+# --- In-process AWS (S3, DynamoDB) through Moto -------------------------------------------------
 
-@pytest.fixture(scope='session')
-def emulator():
-    """boto3 clients for AWS Emulator, or skip: run the suite with its connection variables set,
-    `( . ~/.aws/emulator/9297.env && pytest )`. Never real AWS: the endpoint must be local."""
-    endpoint = os.environ.get('AWS_ENDPOINT_URL', '')
-    if not re.match(r'https?://(127\.0\.0\.1|localhost)(:\d+)?/?$', endpoint):
-        pytest.skip('needs AWS Emulator: ( . ~/.aws/emulator/9297.env && pytest )')
-    import boto3
-    return types.SimpleNamespace(s3=boto3.client('s3'), dynamodb=boto3.client('dynamodb'))
+@pytest.fixture
+def isolated_env(tmp_path, monkeypatch):
+    """Dummy credentials, and none of the developer's AWS profiles or endpoints, so a test can
+    never reach real AWS (or a local emulator) by accident."""
+    for name in tuple(os.environ):
+        if name.startswith('AWS_ENDPOINT_URL') or name in (
+                'AWS_PROFILE', 'AWS_DEFAULT_PROFILE', 'AWS_CA_BUNDLE'):
+            monkeypatch.delenv(name)
+    for name, value in {
+        'AWS_ACCESS_KEY_ID': 'testing', 'AWS_SECRET_ACCESS_KEY': 'testing',
+        'AWS_SESSION_TOKEN': 'testing', 'AWS_SECURITY_TOKEN': 'testing',
+        'AWS_DEFAULT_REGION': 'us-east-1', 'AWS_REGION': 'us-east-1',
+        'AWS_CONFIG_FILE': str(tmp_path / 'no-aws-config'),
+        'AWS_SHARED_CREDENTIALS_FILE': str(tmp_path / 'no-aws-credentials'),
+        'AWS_EC2_METADATA_DISABLED': 'true', 'AWS_IGNORE_CONFIGURED_ENDPOINT_URLS': 'true',
+    }.items():
+        monkeypatch.setenv(name, value)
+    return monkeypatch
 
 
 @pytest.fixture
-def progress_store(emulator):
+def aws_backend(isolated_env, monkeypatch):
+    """boto3 clients for Moto's in-process S3 and DynamoDB; fresh state for every test.
+
+    Moto's backends are not thread-safe (a transaction deep-copies a table while another thread
+    may be changing it), while the real services handle each request atomically. So each mocked
+    request runs under one lock: tests that race several clients still interleave their separate
+    calls, which is what they exist to cover."""
+    import boto3
+    from moto import mock_aws
+    from moto.core.botocore_stubber import BotocoreStubber
+    lock = threading.RLock()
+    handle = BotocoreStubber.__call__
+
+    def one_request_at_a_time(self, *args, **kwargs):
+        with lock:
+            return handle(self, *args, **kwargs)
+    monkeypatch.setattr(BotocoreStubber, '__call__', one_request_at_a_time)
+    with mock_aws():
+        yield types.SimpleNamespace(s3=boto3.client('s3'), dynamodb=boto3.client('dynamodb'))
+
+
+@pytest.fixture
+def progress_store(aws_backend):
     from i2cc_scraper.aws.progress import ProgressStore, table_definition
     name = 'i2cc-progress-' + uuid.uuid4().hex[:12]
-    emulator.dynamodb.create_table(**table_definition(name))
-    emulator.dynamodb.get_waiter('table_exists').wait(
-        TableName=name, WaiterConfig={'Delay': 1, 'MaxAttempts': 15})
-    emulator.dynamodb.update_time_to_live(
+    aws_backend.dynamodb.create_table(**table_definition(name))
+    aws_backend.dynamodb.update_time_to_live(
         TableName=name, TimeToLiveSpecification={'Enabled': True, 'AttributeName': 'expires_at'})
-    yield ProgressStore(name)
-    emulator.dynamodb.delete_table(TableName=name)
-
-
-@pytest.fixture(scope='session')
-def bucket(emulator):
-    name = f'i2cc-test-{uuid.uuid4().hex[:12]}'
-    emulator.s3.create_bucket(Bucket=name)
-    yield name
-    empty_bucket(emulator.s3, name)  # the emulator keeps everything in memory, and has a cap
-    emulator.s3.delete_bucket(Bucket=name)
-
-
-def empty_bucket(s3, name):
-    for page in s3.get_paginator('list_objects_v2').paginate(Bucket=name):
-        for obj in page.get('Contents', []):
-            s3.delete_object(Bucket=name, Key=obj['Key'])
-    for upload in s3.list_multipart_uploads(Bucket=name).get('Uploads', []):
-        s3.abort_multipart_upload(Bucket=name, Key=upload['Key'], UploadId=upload['UploadId'])
+    return ProgressStore(name)
 
 
 @pytest.fixture
-def s3_store(emulator, bucket):
-    """An S3Store under a prefix of its own, in the session's emulator bucket."""
+def bucket(aws_backend):
+    name = f'i2cc-test-{uuid.uuid4().hex[:12]}'
+    aws_backend.s3.create_bucket(Bucket=name)
+    return name
+
+
+@pytest.fixture
+def s3_store(aws_backend, bucket):
+    """An S3Store under a prefix of its own, in the test's bucket."""
     from i2cc_scraper.aws import S3Store
-    return S3Store(bucket, f'test-{uuid.uuid4().hex[:12]}/', client=emulator.s3)
+    return S3Store(bucket, f'test-{uuid.uuid4().hex[:12]}/', client=aws_backend.s3)
 
 
 @pytest.fixture(autouse=True)

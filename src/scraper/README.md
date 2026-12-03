@@ -126,7 +126,7 @@ and downloading only: `stored` means content reached S3, not that search ingesti
 No frontend HTTP endpoints are included.
 
 The table has string `pk`/`sk` keys and a `sources` GSI (`catalog_pk`/`catalog_sk`). The schema
-used by emulator tests is `i2cc_scraper.aws.progress.table_definition(name)`:
+used by the mocked AWS tests is `i2cc_scraper.aws.progress.table_definition(name)`:
 
 | pk | sk | Record |
 | --- | --- | --- |
@@ -233,15 +233,14 @@ DISABLE_IAM_POLICY_AUTOPILOT_TELEMETRY=true uvx iam-policy-autopilot@latest gene
 That generated baseline includes optional SDK features and dynamically resolved resources;
 it is not a deployable least-privilege policy. The CDK construct narrows it to the actual
 handlers, encryption settings, table, prefixes, secret, and state machine. Synthesized-policy
-regression tests check those boundaries; AWS Emulator tests check runtime behavior, **not IAM
+regression tests check those boundaries; Moto tests check runtime behavior, **not IAM
 enforcement**. No live permissions are changed by running either test suite.
 
-Locally, against [AWS Emulator](https://github.com/aws/aws-emulator):
-`( . ~/.aws/emulator/9297.env && .venv/bin/python -m pytest )` also runs the S3 store and the
-handlers end to end (`tests/scraper/test_s3store.py`, `tests/scraper/test_handlers.py`), plus
+`.venv/bin/python -m pytest` also runs the S3 store and the handlers end to end against Moto's
+in-process S3 and DynamoDB (`tests/scraper/test_s3store.py`, `tests/scraper/test_handlers.py`), plus
 transaction races, retry ordering, pagination, and retention (`tests/scraper/test_progress.py`).
-These tests create uniquely named tables and remove them afterward. The endpoint fixture
-only accepts loopback addresses. `tests/scraper/test_cdk_scraper.py` synthesizes the construct
+Each test gets fresh mocked state and dummy credentials; configured AWS endpoints and profiles
+are ignored. `tests/scraper/test_cdk_scraper.py` synthesizes the construct
 locally when `aws-cdk-lib` is installed; it does not build images or deploy resources.
 
 ## Configuration
@@ -266,8 +265,7 @@ Google Drive uses a service account if one is configured, else public links:
 ```
 
 Tests use a local HTTP server and fakes for Drive and yt-dlp — no network, no credentials.
-With AWS Emulator's variables set they also run against its S3 and DynamoDB; without, those
-tests are skipped. `tests/scraper/test_store.py` is the contract every `Store` passes.
+S3 and DynamoDB come from Moto's in-process mocks, so every test runs with the default command. `tests/scraper/test_store.py` is the contract every `Store` passes.
 `ingest_utils/scraper/tui.py` is a terminal UI for trying things out (`pip install -e
 'src/scraper[tui]'`, `python ingest_utils/scraper/tui.py --out downloads`); it
 isn't part of the package. It uses the same store, so a run reports what the cache did: each

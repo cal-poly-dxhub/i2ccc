@@ -1,4 +1,4 @@
-"""Database behavior against AWS Emulator, including races, retries, graphs, and expiry."""
+"""Database behavior against Moto's in-process DynamoDB, including races, retries, graphs, and expiry."""
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest

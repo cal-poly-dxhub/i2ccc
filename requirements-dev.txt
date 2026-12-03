@@ -2,6 +2,6 @@
 -r ingest_utils/confluence_processor/requirements.txt
 pytest==9.1.1
 pytest-cov==7.1.0
-moto[s3]==5.2.4
+moto[s3,dynamodb]==5.2.4
 responses==0.26.3
 aws-lambda-powertools[parser]==3.41.0

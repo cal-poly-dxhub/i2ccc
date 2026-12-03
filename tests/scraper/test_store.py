@@ -1,5 +1,5 @@
 """The behaviour every Store must have, parametrized over the implementations: LocalStore, and
-S3Store against AWS Emulator (skipped without it; see conftest.emulator)."""
+S3Store against Moto's in-process S3 (see conftest.aws_backend)."""
 import errno
 import shutil
 import threading

@@ -1,5 +1,5 @@
 """The state machine's Lambda handlers, run in order the way Step Functions runs them, against
-AWS Emulator (S3, DynamoDB) and a local web site."""
+Moto (S3, DynamoDB) and a local web site."""
 import functools
 import json
 import types
@@ -12,7 +12,7 @@ LAMBDA = types.SimpleNamespace(get_remaining_time_in_millis=lambda: 900_000)
 
 
 @pytest.fixture
-def env(emulator, bucket, progress_store, monkeypatch, tmp_path):
+def env(aws_backend, bucket, progress_store, monkeypatch, tmp_path):
     prefix = f'run-{tmp_path.name[-20:]}/'
     for name, value in {'SCRAPER_BUCKET': bucket, 'SCRAPER_PREFIX': prefix,
                         'I2CC_BLOCK_PRIVATE_ADDRESSES': '0', 'I2CC_CRAWL_DELAY': '0',
@@ -24,7 +24,7 @@ def env(emulator, bucket, progress_store, monkeypatch, tmp_path):
         monkeypatch.delenv(name, raising=False)
     handlers._setup.cache_clear()
     handlers._drive_client.cache_clear()
-    yield types.SimpleNamespace(s3=emulator.s3, dynamodb=emulator.dynamodb, bucket=bucket,
+    yield types.SimpleNamespace(s3=aws_backend.s3, dynamodb=aws_backend.dynamodb, bucket=bucket,
                                 prefix=prefix, progress=progress_store)
     handlers._setup.cache_clear()
     handlers._drive_client.cache_clear()

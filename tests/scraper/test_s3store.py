@@ -1,4 +1,4 @@
-"""S3Store specifics, against AWS Emulator: the layout and object metadata i2ccc's ingestion
+"""S3Store specifics, against Moto's in-process S3: the layout and object metadata i2ccc's ingestion
 reads, streaming big downloads, and telling ingestion about replaced files."""
 from dataclasses import replace
 from datetime import timedelta
@@ -247,20 +247,20 @@ class FakeSearch:
         return {'items': [{'delete': {'status': 200}} for _ in body]}
 
 
-def test_the_invalidator_clears_the_processed_entry_and_the_vectors(emulator, monkeypatch):
+def test_the_invalidator_clears_the_processed_entry_and_the_vectors(aws_backend, monkeypatch):
     table = 'processed-files-test'
     try:
-        emulator.dynamodb.create_table(
+        aws_backend.dynamodb.create_table(
             TableName=table, BillingMode='PAY_PER_REQUEST',
             KeySchema=[{'AttributeName': 's3_uri', 'KeyType': 'HASH'}],
             AttributeDefinitions=[{'AttributeName': 's3_uri', 'AttributeType': 'S'}])
-        emulator.dynamodb.get_waiter('table_exists').wait(TableName=table)
-    except emulator.dynamodb.exceptions.ResourceInUseException:
+        aws_backend.dynamodb.get_waiter('table_exists').wait(TableName=table)
+    except aws_backend.dynamodb.exceptions.ResourceInUseException:
         pass
     uri = 's3://bucket/youtube/v/abc/Talk.mp4'
-    emulator.dynamodb.put_item(TableName=table, Item={'s3_uri': {'S': uri}})
+    aws_backend.dynamodb.put_item(TableName=table, Item={'s3_uri': {'S': uri}})
     monkeypatch.setattr('i2cc_scraper.aws.invalidate.PAGE', 2)    # several pages of hits
     search = FakeSearch({f'd{i}': 'F1' for i in range(5)} | {'other': 'F2'})
-    IngestInvalidator(table, search, 'chatbot-vs', dynamodb=emulator.dynamodb).invalidate(uri, 'F1')
-    assert 'Item' not in emulator.dynamodb.get_item(TableName=table, Key={'s3_uri': {'S': uri}})
+    IngestInvalidator(table, search, 'chatbot-vs', dynamodb=aws_backend.dynamodb).invalidate(uri, 'F1')
+    assert 'Item' not in aws_backend.dynamodb.get_item(TableName=table, Key={'s3_uri': {'S': uri}})
     assert search.docs == {'other': 'F2'}

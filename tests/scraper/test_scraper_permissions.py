@@ -1,4 +1,4 @@
-"""IAM regression checks against synthesized policies; no emulator IAM claims or AWS calls."""
+"""IAM regression checks against synthesized policies; no mocked IAM claims or AWS calls."""
 import fnmatch
 import json
 
