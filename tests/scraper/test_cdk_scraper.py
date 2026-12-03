@@ -19,9 +19,11 @@ def test_progress_table_workflow_and_frontend_grants_synthesize(tmp_path):
     bucket = s3.Bucket(stack, 'Input')
     processed = dynamodb.Table(stack, 'Processed', partition_key=dynamodb.Attribute(
         name='s3_uri', type=dynamodb.AttributeType.STRING))
+    documents = dynamodb.Table(stack, 'Documents', partition_key=dynamodb.Attribute(
+        name='item_url', type=dynamodb.AttributeType.STRING))
     frontend = iam.Role(stack, 'AdminFrontend', assumed_by=iam.ServicePrincipal('lambda.amazonaws.com'))
     scraper = ScraperPipeline(
-        stack, 'Scraper', input_assets_bucket=bucket, processed_files_table=processed,
+        stack, 'Scraper', input_assets_bucket=bucket, processed_files_table=processed, documents_table=documents,
         opensearch_endpoint='https://test.us-east-1.aoss.amazonaws.com',
         opensearch_index_name='test',
         opensearch_collection_arn='arn:aws:aoss:us-east-1:000000000000:collection/test',
@@ -93,6 +95,9 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
         env=cdk.Environment(account='000000000000', region='us-east-1'),
     )
     assert stack.scraper is stack.node.find_child('Scraper')
+    # The scraper writes the admin dashboard's own documents table (no second table).
+    admin = stack.node.find_child('AdminApi')
+    documents_ref = stack.resolve(admin.documents_table.table_name)
     ingest = stack.node.find_child('RagIngest')
     content_sync = stack.node.find_child('ContentSync')
     template = Template.from_stack(stack)
@@ -102,6 +107,7 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
             'SCRAPER_BUCKET': stack.resolve(ingest.input_assets_bucket.bucket_name),
             'PROCESSED_FILES_TABLE': stack.resolve(ingest.processed_files_table.table_name),
             'SCRAPER_PROGRESS_TABLE': stack.resolve(stack.scraper.progress_table.table_name),
+            'DOCUMENTS_TABLE': documents_ref,
         }},
     })
     template.has_resource_properties('AWS::Lambda::Function', {

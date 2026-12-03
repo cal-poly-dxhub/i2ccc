@@ -60,6 +60,7 @@ class ScraperPipeline(Construct):
         *,
         input_assets_bucket: s3.Bucket,
         processed_files_table: dynamodb.ITable,
+        documents_table: dynamodb.ITable,
         opensearch_endpoint: str,
         opensearch_index_name: str,
         opensearch_collection_arn: str,
@@ -122,12 +123,14 @@ class ScraperPipeline(Construct):
             "SCRAPER_METADATA_BUCKET": metadata.bucket_name,
             "SCRAPER_PREFIX": key_prefix,
             "SCRAPER_PROGRESS_TABLE": self.progress_table.table_name,
+            "DOCUMENTS_TABLE": documents_table.table_name,
             "I2CC_ALLOWED_START_DOMAINS": ",".join(allowed_start_domains),
         }
         def function(name: str, step: str, memory: int, *, storage=True,
                      **options) -> lambda_.DockerImageFunction:
             environment = (dict(storage_environment) if storage else {
                 "SCRAPER_PROGRESS_TABLE": self.progress_table.table_name,
+                "DOCUMENTS_TABLE": documents_table.table_name,
                 "I2CC_ALLOWED_START_DOMAINS": ",".join(allowed_start_domains),
             })
             if step in ("crawl", "ingest"):
@@ -197,6 +200,27 @@ class ScraperPipeline(Construct):
         progress_access(ingest_fn, checks=True)
         progress_access(report_fn, query=True)
         progress_access(failure_fn, query=True)
+
+        # The admin dashboard's documents table (owned by the admin API construct). Rows are
+        # changed with conditional UpdateItem only; Plan also drops the row of a link that
+        # turned out to be a folder, and the steps that finish a run query its indexes.
+        def documents_access(fn, *, delete=False, indexes=()):
+            fn.add_to_role_policy(iam.PolicyStatement(
+                actions=["dynamodb:GetItem", "dynamodb:UpdateItem"]
+                + (["dynamodb:DeleteItem"] if delete else []),
+                resources=[documents_table.table_arn],
+            ))
+            if indexes:
+                fn.add_to_role_policy(iam.PolicyStatement(
+                    actions=["dynamodb:Query"],
+                    resources=[f"{documents_table.table_arn}/index/{name}" for name in indexes],
+                ))
+
+        documents_access(crawl_fn)
+        documents_access(plan_fn, delete=True)
+        documents_access(ingest_fn)
+        documents_access(report_fn, indexes=["sort_children_within_root"])
+        documents_access(failure_fn, indexes=["sort_children_within_root"])
 
         def objects(fn, actions, patterns, target=bucket):
             fn.add_to_role_policy(iam.PolicyStatement(
@@ -362,6 +386,7 @@ class ScraperPipeline(Construct):
 
         reconcile_fn = function("ReconcileFunction", "execution_status", 512, storage=False)
         progress_access(reconcile_fn, query=True, catalog=True)
+        documents_access(reconcile_fn, indexes=["query_all_roots", "sort_children_within_root"])
         reconcile_fn.add_environment("SCRAPER_STATE_MACHINE_ARN",
                                      self.state_machine.state_machine_arn)
         reconcile_fn.add_to_role_policy(iam.PolicyStatement(

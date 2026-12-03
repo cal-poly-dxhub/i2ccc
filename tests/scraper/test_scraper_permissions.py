@@ -1,5 +1,6 @@
 """IAM regression checks against synthesized policies; no mocked IAM claims or AWS calls."""
 import fnmatch
+import re
 import json
 
 import pytest
@@ -22,10 +23,12 @@ def policies(tmp_path):
     bucket = s3.Bucket(stack, 'Input', bucket_name='scraper-input-bucket')
     cache = dynamodb.Table(stack, 'Processed', partition_key=dynamodb.Attribute(
         name='s3_uri', type=dynamodb.AttributeType.STRING))
+    documents = dynamodb.Table(stack, 'Documents', partition_key=dynamodb.Attribute(
+        name='item_url', type=dynamodb.AttributeType.STRING))
     secret = secretsmanager.Secret(stack, 'Google')
     admin = iam.Role(stack, 'Admin', assumed_by=iam.ServicePrincipal('lambda.amazonaws.com'))
     scraper = ScraperPipeline(
-        stack, 'Scraper', input_assets_bucket=bucket, processed_files_table=cache,
+        stack, 'Scraper', input_assets_bucket=bucket, processed_files_table=cache, documents_table=documents,
         opensearch_endpoint='https://test.us-east-1.aoss.amazonaws.com',
         opensearch_index_name='test-index', opensearch_collection_name='test-collection',
         opensearch_collection_arn='arn:aws:aoss:us-east-1:000000000000:collection/test',
@@ -76,14 +79,15 @@ def test_each_function_has_only_its_required_actions(policies):
                'aoss:APIAccessAll'}
     secret = {'secretsmanager:GetSecretValue'}
     execution = {'states:StartExecution', 'states:DescribeExecution'}
+    documents = {'dynamodb:UpdateItem'}   # with GetItem (above); Plan also deletes folder rows
     expected = {
-        'Crawl': logs | read_write | query | check | objects | cleanup,
-        'Plan': logs | read_write | query | check | objects | secret,
-        'Ingest': logs | read_write | check | objects | cleanup | secret,
-        'Report': logs | read_write | query | objects,
-        'Failure': logs | read_write | query,
+        'Crawl': logs | read_write | documents | query | check | objects | cleanup,
+        'Plan': logs | read_write | documents | {'dynamodb:DeleteItem'} | query | check | objects | secret,
+        'Ingest': logs | read_write | documents | check | objects | cleanup | secret,
+        'Report': logs | read_write | documents | query | objects,
+        'Failure': logs | read_write | documents | query,
         'Start': logs | read_write | execution,
-        'Reconcile': logs | read_write | query | execution,
+        'Reconcile': logs | read_write | documents | query | execution,
     }
     for label, allowed in expected.items():
         role_id, statements = function_role(resources, label)
@@ -126,7 +130,7 @@ def test_transactions_cache_deletion_and_index_access_are_bounded(policies):
                 conditions = statement['Condition']
                 assert conditions['StringEquals']['dynamodb:EnclosingOperation'] == 'TransactWriteItems'
                 assert conditions['Null']['dynamodb:LeadingKeys'] == 'false'
-            if 'dynamodb:DeleteItem' in actions:
+            if 'dynamodb:DeleteItem' in actions and 'Documents' not in json.dumps(statement['Resource']):
                 assert label in ('Crawl', 'Ingest')
                 conditions = statement['Condition']
                 assert conditions['Null']['dynamodb:LeadingKeys'] == 'false'
@@ -136,7 +140,8 @@ def test_transactions_cache_deletion_and_index_access_are_bounded(policies):
                     's3://scraper-input-bucket/i2cc-scraper/files/id/content.pdf', p) for p in patterns)
                 assert not any(fnmatch.fnmatchcase(
                     's3://scraper-input-bucket/files-to-process/private.pdf', p) for p in patterns)
-            if '/index/' in json.dumps(statement['Resource']):
+            if '/index/' in json.dumps(statement['Resource']) and 'ProgressTable' in json.dumps(
+                    statement['Resource']):
                 assert label == 'Reconcile'
                 assert actions == ['dynamodb:Query']
                 assert '/index/sources' in json.dumps(statement['Resource'])
@@ -197,9 +202,11 @@ def test_policy_prefix_cannot_expand_to_other_bucket_keys(tmp_path, prefix):
     bucket = s3.Bucket(stack, 'Input')
     cache = dynamodb.Table(stack, 'Processed', partition_key=dynamodb.Attribute(
         name='s3_uri', type=dynamodb.AttributeType.STRING))
+    documents = dynamodb.Table(stack, 'Documents', partition_key=dynamodb.Attribute(
+        name='item_url', type=dynamodb.AttributeType.STRING))
     with pytest.raises(ValueError, match='literal S3 prefix'):
         ScraperPipeline(
-            stack, 'Scraper', input_assets_bucket=bucket, processed_files_table=cache,
+            stack, 'Scraper', input_assets_bucket=bucket, processed_files_table=cache, documents_table=documents,
             opensearch_endpoint='https://test.us-east-1.aoss.amazonaws.com',
             opensearch_index_name='test-index', opensearch_collection_name='test-collection',
             opensearch_collection_arn='arn:aws:aoss:us-east-1:000000000000:collection/test',
@@ -252,3 +259,34 @@ def test_the_metadata_bucket_is_private_retained_and_expires_run_files(policies)
                   and r['Properties']['Bucket'] == {'Ref': metadata_id})
     assert any(s['Effect'] == 'Deny' and s['Condition'] == {'Bool': {'aws:SecureTransport': 'false'}}
                for s in policy['Properties']['PolicyDocument']['Statement'])
+
+
+def test_documents_table_access_is_conditional_updates_and_index_reads_only(policies):
+    resources, stack, scraper = policies
+    documents_id = next(n for n, r in resources.items() if r['Type'] == 'AWS::DynamoDB::Table'
+                        and n.startswith('Documents'))
+    expected = {
+        'Crawl': ({'dynamodb:GetItem', 'dynamodb:UpdateItem'}, set()),
+        'Plan': ({'dynamodb:GetItem', 'dynamodb:UpdateItem', 'dynamodb:DeleteItem'}, set()),
+        'Ingest': ({'dynamodb:GetItem', 'dynamodb:UpdateItem'}, set()),
+        'Report': ({'dynamodb:GetItem', 'dynamodb:UpdateItem'}, {'sort_children_within_root'}),
+        'Failure': ({'dynamodb:GetItem', 'dynamodb:UpdateItem'}, {'sort_children_within_root'}),
+        'Reconcile': ({'dynamodb:GetItem', 'dynamodb:UpdateItem'},
+                      {'query_all_roots', 'sort_children_within_root'}),
+    }
+    for label, (table_actions, indexes) in expected.items():
+        _, statements = function_role(resources, label)
+        on_table, on_indexes = set(), set()
+        for statement in statements:
+            text = json.dumps(statement['Resource'])
+            if documents_id not in text:
+                continue
+            if '/index/' in text:
+                assert as_list(statement['Action']) == ['dynamodb:Query'], label
+                on_indexes |= set(re.findall(r'/index/(\w+)', text))
+            else:
+                on_table |= set(as_list(statement['Action']))
+        assert (on_table, on_indexes) == (table_actions, indexes), label
+        _, row = next((n, r) for n, r in resources.items() if r['Type'] == 'AWS::Lambda::Function'
+                      and n.startswith(f'Scraper{label}Function'))
+        assert row['Properties']['Environment']['Variables']['DOCUMENTS_TABLE'] == {'Ref': documents_id}

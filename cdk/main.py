@@ -145,7 +145,7 @@ class RagChatbotStack(Stack):
         admin_function_name = f"{self.stack_name}-admin-api"
 
         # Admin UI backend: sources, crawl/ingest status, rerun and delete
-        AdminApi(
+        admin_api = AdminApi(
             self,
             "AdminApi",
             user_pool=auth.user_pool,
@@ -187,6 +187,8 @@ class RagChatbotStack(Stack):
             opensearch_collection_arn=ingest_stack.collection_arn,
             google_credentials_secret=content_sync.google_secret,
             opensearch_collection_name=opensearch_collection_name,
+            # The scraper reports each crawl into the admin dashboard's documents table
+            documents_table=admin_api.documents_table,
         )
 
         # Weekly Excel export of conversations, emailed as a download link so
