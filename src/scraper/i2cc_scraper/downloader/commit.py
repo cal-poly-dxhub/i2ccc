@@ -134,7 +134,9 @@ def _commit(ctx: Context, source: Source, kind: str, key: str, files: list[tuple
             relative_start_time=None)  # Video chunks not yet implemented
         record = ctx.store.put(record, files, expected=prev)  # refused if someone wrote since
         return DownloadResult(url=source.url, type=kind, status=UPDATED if prev else NEW,
-                              key=key, files=record.files, title=title)
+                              key=key, files=record.files, title=title,
+                              content_sha256=record.content_sha256,
+                              source_version=record.source_version)
 
     return _retry_on_conflict(ctx, key, previous, attempt)
 
@@ -247,7 +249,9 @@ def _unchanged(ctx: Context, source: Source, previous: Record, title: str = '',
         if record != prev:
             ctx.store.put_record(record, expected=prev)
         return DownloadResult(url=source.url, type=record.type, status=UNCHANGED, key=prev.key,
-                              files=list(prev.files), title=record.title)
+                              files=list(prev.files), title=record.title,
+                              content_sha256=record.content_sha256,
+                              source_version=record.source_version)
 
     return _retry_on_conflict(ctx, previous.key, previous, attempt)
 
@@ -345,7 +349,9 @@ def add_captions(ctx: Context, source: Source, previous: Record,
         record = _merged_record(prev, source, captions_checked_at=stamp)
         record = ctx.store.put(record, captions, keep_other_files=True, expected=prev)
         return DownloadResult(url=source.url, type=record.type, status=UPDATED, key=record.key,
-                              files=record.files, title=record.title)
+                              files=record.files, title=record.title,
+                              content_sha256=record.content_sha256,
+                              source_version=record.source_version)
 
     return _retry_on_conflict(ctx, previous.key, previous, attempt)
 

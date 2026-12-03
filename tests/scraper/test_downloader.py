@@ -1500,3 +1500,36 @@ def test_page_records_have_empty_folder_metadata(store):
     assert record.parent_folder_name == ''
     assert record.parent_folder_url == ''
     assert record.relative_start_time is None
+
+
+# --- the hash and change marker reported with each result --------------------------------------
+
+def test_results_report_the_content_hash_and_change_marker_they_were_judged_by(site, store):
+    import hashlib
+    seen = []
+    site.routes['/a.pdf'] = etag_route('"v1"', PDF, seen)
+    first = downloader.download(site.url('/a.pdf'), store)
+    expected = hashlib.sha256(PDF).hexdigest()
+    assert (first.status, first.content_sha256, first.source_version) == (NEW, expected, 'etag="v1"')
+    second = downloader.download(site.url('/a.pdf'), store)          # a 304: nothing downloaded
+    assert (second.status, second.content_sha256, second.source_version) == (
+        UNCHANGED, expected, 'etag="v1"')
+    assert seen == [None, '"v1"']
+    site.route('/a.pdf', b'%PDF v2', content_type='application/pdf', headers={'ETag': '"v2"'})
+    third = downloader.download(site.url('/a.pdf'), store)
+    assert (third.status, third.content_sha256, third.source_version) == (
+        UPDATED, hashlib.sha256(b'%PDF v2').hexdigest(), 'etag="v2"')
+
+
+def test_a_page_result_carries_the_hash_of_its_stored_text(store):
+    with Context(store) as ctx:
+        first = downloader.save_page(page(text='Hello'), ctx)
+        again = downloader.save_page(page(text='Hello'), ctx)
+    stored = store.get(first.key)
+    assert first.content_sha256 == again.content_sha256 == stored.content_sha256 != ''
+    assert again.status == UNCHANGED and first.source_version == ''   # pages have no marker
+
+
+def test_a_failure_has_no_hash_or_marker(site, store):
+    result = downloader.download(site.url('/missing.pdf'), store)
+    assert result.status == 'failed' and result.content_sha256 == result.source_version == ''

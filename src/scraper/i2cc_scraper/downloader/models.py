@@ -52,6 +52,10 @@ class DownloadResult:
     error: str = ''                                 # FAILED, or folders with failed items
     reason: str = ''                                # a Reason, when error is set
     children: list['DownloadResult'] = field(default_factory=list)  # folders: their items
+    content_sha256: str = ''                        # stored: SHA-256 of the main file
+    source_version: str = ''                        # stored: the source's cheap change marker
+                                                    # (ETag/Last-Modified, Drive modifiedTime),
+                                                    # '' when the source has none
 
     @property
     def skipped(self) -> bool:
