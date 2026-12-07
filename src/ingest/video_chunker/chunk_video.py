@@ -4,6 +4,7 @@ import os
 import subprocess
 import boto3
 from botocore.exceptions import ClientError
+from ingest_helpers import parse_s3_uri
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -14,16 +15,6 @@ s3_client = boto3.client("s3")
 CHUNK_DURATION_SECONDS = 20 * 60
 # Max chunk size target: 1.8 GB
 MAX_CHUNK_SIZE_GB = 1.8
-
-
-def parse_s3_uri(s3_uri):
-    """Parse S3 URI into bucket and key."""
-    if s3_uri.startswith("s3://"):
-        s3_uri = s3_uri[5:]
-    parts = s3_uri.split("/", 1)
-    bucket = parts[0]
-    key = parts[1] if len(parts) > 1 else ""
-    return bucket, key
 
 
 def get_video_duration(file_path):

@@ -2,6 +2,7 @@ import json
 import logging
 import boto3
 from botocore.exceptions import ClientError
+from ingest_helpers import parse_s3_uri
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -10,16 +11,6 @@ s3_client = boto3.client("s3")
 
 # Size threshold in bytes (1.8 GB to leave buffer before 2GB limit)
 SIZE_THRESHOLD_BYTES = 1.8 * 1024 * 1024 * 1024  # 1,932,735,283 bytes
-
-
-def parse_s3_uri(s3_uri):
-    """Parse S3 URI into bucket and key."""
-    if s3_uri.startswith("s3://"):
-        s3_uri = s3_uri[5:]
-    parts = s3_uri.split("/", 1)
-    bucket = parts[0]
-    key = parts[1] if len(parts) > 1 else ""
-    return bucket, key
 
 
 def lambda_handler(event, context):

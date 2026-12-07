@@ -1,9 +1,9 @@
 import json
 import logging
 import os
-import time
 import boto3
 from botocore.exceptions import ClientError
+from ingest_helpers import mark_file_processed, parse_s3_uri
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -16,37 +16,6 @@ PROCESSED_FILES_TABLE = os.getenv("PROCESSED_FILES_TABLE")
 # Initialize DynamoDB client
 dynamodb = boto3.resource("dynamodb")
 processed_files_table = dynamodb.Table(PROCESSED_FILES_TABLE) if PROCESSED_FILES_TABLE else None
-
-
-def parse_s3_uri(s3_uri):
-    """Parse S3 URI into bucket and key."""
-    if s3_uri.startswith("s3://"):
-        s3_uri = s3_uri[5:]
-    parts = s3_uri.split("/", 1)
-    bucket = parts[0]
-    key = parts[1] if len(parts) > 1 else ""
-    return bucket, key
-
-
-def mark_file_quarantined(s3_uri):
-    """Mark a file as quarantined in DynamoDB to prevent reprocessing."""
-    if not processed_files_table:
-        logger.warning("PROCESSED_FILES_TABLE not configured, skipping DynamoDB update")
-        return
-
-    try:
-        processed_files_table.put_item(
-            Item={
-                "s3_uri": s3_uri,
-                "timestamp": int(time.time()),
-                "processor": "quarantine_lambda"
-            }
-        )
-        logger.info(f"Marked {s3_uri} as quarantined in DynamoDB")
-    except Exception as e:
-        logger.error(f"Error marking file as quarantined in DynamoDB: {str(e)}")
-        # Don't fail the quarantine operation if DynamoDB update fails
-        pass
 
 
 def lambda_handler(event, context):
@@ -105,7 +74,14 @@ def lambda_handler(event, context):
         quarantine_s3_uri = f"s3://{bucket}/{quarantine_key}"
 
         # Mark original file as quarantined in DynamoDB to prevent reprocessing
-        mark_file_quarantined(s3_uri)
+        if processed_files_table:
+            mark_file_processed(
+                processed_files_table, s3_uri, "quarantine_lambda"
+            )
+        else:
+            logger.warning(
+                "PROCESSED_FILES_TABLE not configured, skipping DynamoDB update"
+            )
 
         result = {
             "original_s3_uri": s3_uri,

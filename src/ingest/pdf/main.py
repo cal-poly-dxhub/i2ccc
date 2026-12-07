@@ -1,15 +1,17 @@
 import json
 import os
 import re
-import time
 from typing import Any, Dict, List
 
 import boto3
-from aws_utils import (
-    extract_textract_data,
-    generate_embedding,
-)
+from aws_utils import extract_textract_data
 from botocore.config import Config
+from ingest_helpers import (
+    get_s3_metadata,
+    is_file_processed,
+    mark_file_processed,
+    parse_s3_uri,
+)
 from langchain_aws import BedrockEmbeddings
 from opensearch_utils import bulk_add_to_opensearch, create_document
 from table_tools import extract_table_content, get_table_base64_from_pdf
@@ -33,31 +35,6 @@ embeddings_client = BedrockEmbeddings(
 # Initialize DynamoDB client
 dynamodb = boto3.resource("dynamodb")
 processed_files_table = dynamodb.Table(PROCESSED_FILES_TABLE)
-
-
-def is_file_processed(s3_uri):
-    """Check if a file has already been processed by looking it up in DynamoDB"""
-    try:
-        response = processed_files_table.get_item(Key={"s3_uri": s3_uri})
-        return "Item" in response
-    except Exception as e:
-        print(f"Error checking if file is processed: {str(e)}")
-        return False
-
-
-def mark_file_processed(s3_uri):
-    """Mark a file as processed in DynamoDB"""
-    try:
-        processed_files_table.put_item(
-            Item={
-                "s3_uri": s3_uri,
-                "timestamp": int(time.time()),
-                "processor": "pdf_processor"
-            }
-        )
-        print(f"Marked {s3_uri} as processed in DynamoDB")
-    except Exception as e:
-        print(f"Error marking file as processed: {str(e)}")
 
 
 def strip_newline(cell: Any) -> str:
@@ -618,7 +595,7 @@ def insert_document(doc: dict, metadata: Dict[str, str]):
                 if passage_chunk.strip() or table_base64:
                     try:
                         embedding = (
-                            generate_embedding(embeddings_client, passage_chunk)
+                            embeddings_client.embed_query(passage_chunk)
                             if passage_chunk.strip()
                             else None
                         )
@@ -671,23 +648,6 @@ def insert_document(doc: dict, metadata: Dict[str, str]):
         return False
 
 
-def get_bucket_from_s3_uri(s3_uri):
-    """Extract bucket name from S3 URI."""
-    return s3_uri.replace("s3://", "").split("/")[0]
-
-
-def parse_s3_uri(s3_uri):
-    if not s3_uri.startswith("s3://"):
-        raise ValueError("Invalid S3 URI")
-
-    s3_path = s3_uri[5:]
-
-    bucket_name, *key_parts = s3_path.split("/", 1)
-    file_key = key_parts[0] if key_parts else ""
-
-    return bucket_name, file_key
-
-
 def process_pdf(s3_uri, metadata, bucket_name, s3_file_path):
     print(f"Processing {os.path.basename(s3_file_path)}")
 
@@ -707,7 +667,7 @@ def process_pdf(s3_uri, metadata, bucket_name, s3_file_path):
         )
 
         # Mark file as processed in DynamoDB
-        mark_file_processed(s3_uri)
+        mark_file_processed(processed_files_table, s3_uri, "pdf_processor")
 
         return {
             "statusCode": 200,
@@ -725,27 +685,6 @@ def process_pdf(s3_uri, metadata, bucket_name, s3_file_path):
         }
 
 
-def get_s3_metadata(s3_uri):
-    """Extract metadata from S3 object custom metadata."""
-    s3_client = boto3.client("s3")
-
-    bucket, key = parse_s3_uri(s3_uri)
-
-    try:
-        response = s3_client.head_object(Bucket=bucket, Key=key)
-        # Extract custom metadata (x-amz-meta-* headers)
-        custom_metadata = {
-            k.replace("x-amz-meta-", ""): v.replace("=", "-").replace("?", "")
-            if isinstance(v, str)
-            else v
-            for k, v in response.get("Metadata", {}).items()
-        }
-        return custom_metadata
-    except Exception as e:
-        print(f"Error fetching S3 metadata for {s3_uri}: {str(e)}")
-        return {}
-
-
 def lambda_handler(event, context):
     """Lambda handler for PDF processing"""
     try:
@@ -755,7 +694,7 @@ def lambda_handler(event, context):
         s3_uri = event["s3_uri"]
         
         # Check if file has already been processed
-        if is_file_processed(s3_uri):
+        if is_file_processed(processed_files_table, s3_uri):
             print(f"File {s3_uri} has already been processed. Skipping.")
             return {
                 "statusCode": 200,

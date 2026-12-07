@@ -1,17 +1,9 @@
 import os
-from typing import List
 
 from textractor import Textractor
 from textractor.data.constants import TextractFeatures
 
 REGION_NAME = os.getenv("AWS_REGION")
-
-
-def generate_embedding(embeddings_client, passage: str) -> List[float]:
-    """Get embedding for a given passage."""
-    # Invoke the model
-    embedding = embeddings_client.embed_query(passage)
-    return embedding
 
 
 def extract_textract_data(s3, s3_file, bucket_name):

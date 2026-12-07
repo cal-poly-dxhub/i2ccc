@@ -1,7 +1,6 @@
 import json
 
 from aws_cdk import (
-    BundlingOptions,
     CfnOutput,
     Duration,
     Fn,
@@ -49,6 +48,24 @@ from constructs import Construct
 from .paths import PROJECT_ROOT
 
 LOCK_KEY = "ingest-lock"
+
+# Every ingest image is built with src/ingest as the Docker context so its
+# Dockerfile can COPY the shared helpers from shared_utils/. CDK hashes the whole
+# context, so each image excludes the other components to avoid needless rebuilds.
+INGEST_DIR = str(PROJECT_ROOT / "src/ingest")
+INGEST_COMPONENTS = ["audio", "pdf", "routing", "text", "video", "video_chunker"]
+SHARED_UTILS_FILES = ["ingest_helpers.py", "opensearch_utils.py"]
+
+
+def _ingest_exclude(
+    component: str, shared: list[str], extra: tuple[str, ...] = ()
+) -> list[str]:
+    """Docker context excludes for one image: other components, unused shared files."""
+    return (
+        [c for c in INGEST_COMPONENTS if c != component]
+        + [f"shared_utils/{f}" for f in SHARED_UTILS_FILES if f not in shared]
+        + list(extra)
+    )
 
 
 class RagIngest(Construct):
@@ -354,21 +371,15 @@ class RagIngest(Construct):
             },
         )
 
-        text_lambda = lambda_.Function(
+        text_lambda = lambda_.DockerImageFunction(
             self,
             "TextLambda",
-            runtime=lambda_.Runtime.PYTHON_3_13,
-            handler="text_lambda.lambda_handler",
-            code=lambda_.Code.from_asset(
-                str(PROJECT_ROOT / "src/ingest/text"),
-                bundling=BundlingOptions(
-                    image=lambda_.Runtime.PYTHON_3_13.bundling_image,
-                    command=[
-                        "bash",
-                        "-c",
-                        "pip install -r requirements.txt -t /asset-output && cp -au . /asset-output",
-                    ],
-                ),
+            code=lambda_.DockerImageCode.from_image_asset(
+                directory=INGEST_DIR,
+                file="text/Dockerfile",
+                asset_name="text-service",
+                platform=ecr_assets.Platform.LINUX_AMD64,
+                exclude=_ingest_exclude("text", SHARED_UTILS_FILES),
             ),
             timeout=Duration.minutes(1),
             memory_size=128,
@@ -387,9 +398,11 @@ class RagIngest(Construct):
             self,
             "PDFProcessingLambda",
             code=lambda_.DockerImageCode.from_image_asset(
-                directory=str(PROJECT_ROOT / "src/ingest/pdf"),
+                directory=INGEST_DIR,
+                file="pdf/Dockerfile",
                 asset_name="pdf-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
+                exclude=_ingest_exclude("pdf", SHARED_UTILS_FILES),
             ),
             memory_size=2048,  # 2GB memory
             timeout=Duration.minutes(15),
@@ -434,13 +447,35 @@ class RagIngest(Construct):
             )
         )
 
+        # check_file_size and quarantine share one small image (no ffmpeg); each
+        # function sets its own handler with a CMD override.
+        _light_exclude = _ingest_exclude(
+            "video_chunker",
+            ["ingest_helpers.py"],
+            extra=["video_chunker/chunk_video.py", "video_chunker/Dockerfile"],
+        )
+        _chunk_exclude = _ingest_exclude(
+            "video_chunker",
+            ["ingest_helpers.py"],
+            extra=[
+                "video_chunker/check_file_size.py",
+                "video_chunker/quarantine_failed_file.py",
+                "video_chunker/Dockerfile.light",
+            ],
+        )
+
         # Create file size checker Lambda
-        check_file_size_lambda = lambda_.Function(
+        check_file_size_lambda = lambda_.DockerImageFunction(
             self,
             "CheckFileSizeLambda",
-            runtime=lambda_.Runtime.PYTHON_3_13,
-            handler="check_file_size.lambda_handler",
-            code=lambda_.Code.from_asset(str(PROJECT_ROOT / "src/ingest/video_chunker")),
+            code=lambda_.DockerImageCode.from_image_asset(
+                directory=INGEST_DIR,
+                file="video_chunker/Dockerfile.light",
+                cmd=["check_file_size.lambda_handler"],
+                asset_name="ingest-light-service",
+                platform=ecr_assets.Platform.LINUX_AMD64,
+                exclude=_light_exclude,
+            ),
             timeout=Duration.minutes(1),
             memory_size=256,
         )
@@ -463,9 +498,11 @@ class RagIngest(Construct):
             self,
             "ChunkVideoLambda",
             code=lambda_.DockerImageCode.from_image_asset(
-                directory=str(PROJECT_ROOT / "src/ingest/video_chunker"),
+                directory=INGEST_DIR,
+                file="video_chunker/Dockerfile",
                 asset_name="video-chunker-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
+                exclude=_chunk_exclude,
             ),
             memory_size=10240,  # 10GB memory for large video processing
             timeout=Duration.minutes(15),
@@ -492,12 +529,17 @@ class RagIngest(Construct):
         )
 
         # Create quarantine Lambda for failed files
-        quarantine_lambda = lambda_.Function(
+        quarantine_lambda = lambda_.DockerImageFunction(
             self,
             "QuarantineFailedFileLambda",
-            runtime=lambda_.Runtime.PYTHON_3_13,
-            handler="quarantine_failed_file.lambda_handler",
-            code=lambda_.Code.from_asset(str(PROJECT_ROOT / "src/ingest/video_chunker")),
+            code=lambda_.DockerImageCode.from_image_asset(
+                directory=INGEST_DIR,
+                file="video_chunker/Dockerfile.light",
+                cmd=["quarantine_failed_file.lambda_handler"],
+                asset_name="ingest-light-service",
+                platform=ecr_assets.Platform.LINUX_AMD64,
+                exclude=_light_exclude,
+            ),
             timeout=Duration.minutes(1),
             memory_size=256,
             environment={
@@ -534,9 +576,11 @@ class RagIngest(Construct):
         video_container = video_task_definition.add_container(
             "VideoContainer",
             image=ecs.ContainerImage.from_asset(
-                directory=str(PROJECT_ROOT / "src/ingest/video"),
+                directory=INGEST_DIR,
+                file="video/Dockerfile",
                 asset_name="video-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
+                exclude=_ingest_exclude("video", SHARED_UTILS_FILES),
             ),
             logging=ecs.LogDriver.aws_logs(
                 stream_prefix="video-service",
@@ -564,9 +608,11 @@ class RagIngest(Construct):
         audio_container = audio_task_definition.add_container(
             "AudioContainer",
             image=ecs.ContainerImage.from_asset(
-                directory=str(PROJECT_ROOT / "src/ingest/audio"),
+                directory=INGEST_DIR,
+                file="audio/Dockerfile",
                 asset_name="audio-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
+                exclude=_ingest_exclude("audio", SHARED_UTILS_FILES),
             ),
             logging=ecs.LogDriver.aws_logs(
                 stream_prefix="audio-service",

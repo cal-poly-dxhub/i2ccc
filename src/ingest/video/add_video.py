@@ -13,11 +13,6 @@ REGION = os.getenv("AWS_REGION")
 EMBEDDINGS_MODEL_ID = os.getenv("EMBEDDINGS_MODEL_ID")
 
 
-def get_emb(embeddings_client, passage):
-    embedding = embeddings_client.embed_query(passage)
-    return embedding
-
-
 def process_video_data_and_add_to_opensearch(
     json_file: str,
     is_video: bool,
@@ -75,7 +70,7 @@ def process_video_data_and_add_to_opensearch(
             # If the scene has text process it
             if scene.get("ocr_text"):
                 ocr_passage = f"OCR OUTPUT:\n{scene.get('ocr_text')}"
-                ocr_embedding = get_emb(embeddings_client, ocr_passage)
+                ocr_embedding = embeddings_client.embed_query(ocr_passage)
 
                 ocr_metadata = combined_metadata.copy()
                 ocr_metadata["sequence_number"] = 0
@@ -95,7 +90,7 @@ def process_video_data_and_add_to_opensearch(
                 for chunk_index, chunk in enumerate(
                     transcription_chunks, start=1
                 ):
-                    embedding = get_emb(embeddings_client, chunk)
+                    embedding = embeddings_client.embed_query(chunk)
 
                     chunk_metadata = combined_metadata.copy()
                     chunk_metadata["sequence_number"] = chunk_index
