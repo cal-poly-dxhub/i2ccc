@@ -40,6 +40,14 @@ class Target:
     processed: set[str]
 
 
+@dataclass
+class PreparedDeletion:
+    row: dict
+    target: Target | None
+    acknowledged: set[str]
+    first_empty: bool
+
+
 def _collect(store: S3Store, invalidator: IngestInvalidator, key: str, *,
              check: Callable[[], None]) -> Target:
     check()
@@ -116,17 +124,23 @@ def _legacy_source_filter(url: str, record: Record | None, paths: dict[str, str]
     return {'bool': {'should': criteria, 'minimum_should_match': 1}}
 
 
-def _check_legacy(invalidator: IngestInvalidator, row: dict, target: Target | None, *,
-                  paths: dict[str, str], check: Callable[[], None]) -> None:
+def _tracked_since_creation(row: dict, target: Target | None) -> bool:
     # Both creation markers are required: a legacy row can outlive the loss of its Record.
-    if row.get('tracked_with_ingest_ids') and target is not None and (
+    return bool(row.get('tracked_with_ingest_ids') and target is not None and (
         (target.record and target.record.ingest_identity_since_creation)
         or (target.key == row.get('store_key') and row.get('ingest_identity_since_creation'))
-    ):
+    ))
+
+
+def _check_legacy(invalidator: IngestInvalidator, row: dict, target: Target | None, *,
+                  paths: dict[str, str], check: Callable[[], None], allow_unpublished: bool = False) -> None:
+    if _tracked_since_creation(row, target):
         return
     if not store_keys_for_url(row['item_url']):
         return
     if 'type' not in paths:
+        if allow_unpublished:
+            return
         if invalidator.search_ids({'match_all': {}}):
             raise RuntimeError('Cannot verify legacy entries without a searchable search document type')
         return
@@ -156,33 +170,53 @@ def _check_legacy(invalidator: IngestInvalidator, row: dict, target: Target | No
             raise error('Legacy search entries may belong to this document and require reconciliation')
 
 
-def delete_document(store: S3Store, invalidator: IngestInvalidator, row: dict, *,
-                    other_rows: Iterable[dict], check: Callable[[], None],
-                    settle_seconds: float = VISIBILITY_DELAY,
-                    clock: Callable[[], float] = time.monotonic,
-                    sleep: Callable[[float], None] = time.sleep) -> str | None:
-    """Delete the owned artifacts, leaving the dashboard row for the caller to finalize.
-
-    The caller excludes scraper and ingestion writes from before it reads `row` until it
-    finalizes the row. `other_rows` is a strongly consistent scan under those locks; `check`
-    raises if time or ownership has run out. Repeating the operation after a failure is safe.
-    """
-    if not store.prefix or not invalidator.table or invalidator.opensearch is None or not invalidator.index:
-        raise ValueError('Document deletion requires a scraper prefix, processed table and search index')
-
-    # An ingestion that just released its lock may still have unpublished writes.
-    wait_for_visibility(settle_seconds, check=check, clock=clock, sleep=sleep)
-    paths = invalidator.exact_paths(('type', *SOURCE_FIELDS), require_identity=True)
+def _lookup(store: S3Store, invalidator: IngestInvalidator, row: dict, *, other_rows: Iterable[dict],
+            check: Callable[[], None], allow_unpublished: bool) -> tuple[Target | None, dict[str, str]]:
+    check()
+    paths = invalidator.exact_paths(('type', *SOURCE_FIELDS), require_identity=True, allow_unpublished=allow_unpublished)
     target = _resolve(store, invalidator, row, paths=paths, check=check)
     if target is not None:
         _check_alias(target, row, other_rows, check=check)
-    _check_legacy(invalidator, row, target, paths=paths, check=check)
+    _check_legacy(invalidator, row, target, paths=paths, check=check, allow_unpublished=allow_unpublished)
+    return target, paths
+
+
+def prepare_document(store: S3Store, invalidator: IngestInvalidator, row: dict, *,
+                     other_rows: Iterable[dict], check: Callable[[], None]) -> PreparedDeletion:
+    """Discover a fenced document and submit one window of known-safe deletes without waiting."""
+    if not store.prefix or not invalidator.table or invalidator.opensearch is None or not invalidator.index:
+        raise ValueError('Document deletion requires a scraper prefix, processed table and search index')
+    target, paths = _lookup(store, invalidator, row, other_rows=other_rows, check=check, allow_unpublished=True)
+    if target is None:
+        return PreparedDeletion(row, None, set(), True)
+
+    query = identity_query((file_id(name) for name in target.names), store_key=target.key, paths=paths)
+    if _tracked_since_creation(row, target) and len(store_keys_for_url(row['item_url'])) == 1:
+        acknowledged = invalidator.submit_visible(query, check=check)
+        return PreparedDeletion(row, target, acknowledged, not acknowledged)
+
+    # Legacy ownership or evidence for an extensionless URL's alternate key may be unpublished.
+    # Observe what is visible now and defer mutation until strict discovery can run.
+    check()
+    return PreparedDeletion(row, target, set(), not invalidator.search_ids(query))
+
+
+def finish_document(store: S3Store, invalidator: IngestInvalidator, prepared: PreparedDeletion, *,
+                    other_rows: Iterable[dict], check: Callable[[], None],
+                    sleep: Callable[[float], None] = time.sleep) -> str | None:
+    """Re-resolve, verify and clean a prepared document after the fence's visibility deadline."""
+    refreshed, paths = _lookup(store, invalidator, prepared.row, other_rows=other_rows, check=check,
+                               allow_unpublished=False)
+    if prepared.target and refreshed:
+        if prepared.target.key != refreshed.key:
+            raise DeletionConflict('Both a page and a file match this document')
+        refreshed.names.update(prepared.target.names)
+    target = refreshed or prepared.target
     if target is None:
         return None
 
     query = identity_query((file_id(name) for name in target.names), store_key=target.key, paths=paths)
-    acknowledged = invalidator.delete_verified(query, check=check, sleep=sleep)
-
+    invalidator.delete_verified(query, check=check, sleep=sleep, acknowledged=prepared.acknowledged)
     # Keep every file identity discoverable through the final search. For some old files,
     # the object itself is the only record of its exact identity.
     deferred = []
@@ -192,7 +226,7 @@ def delete_document(store: S3Store, invalidator: IngestInvalidator, row: dict, *
             continue
         check()
         store.client.delete_object(Bucket=store.bucket, Key=key)
-    invalidator.delete_verified(query, check=check, sleep=sleep, acknowledged=acknowledged)
+    invalidator.delete_verified(query, check=check, sleep=sleep, acknowledged=prepared.acknowledged)
     for key in deferred:
         check()
         store.client.delete_object(Bucket=store.bucket, Key=key)
@@ -210,3 +244,32 @@ def delete_document(store: S3Store, invalidator: IngestInvalidator, row: dict, *
     if store.get(target.key) is not None:
         raise RuntimeError('The scraper record remains after deletion')
     return target.key
+
+
+def delete_document(store: S3Store, invalidator: IngestInvalidator, row: dict, *,
+                    other_rows: Iterable[dict], check: Callable[[], None],
+                    settle_seconds: float = VISIBILITY_DELAY, visibility_deadline: float | None = None,
+                    on_recheck: Callable[[bool], None] = lambda waiting: None,
+                    on_empty_confirmed: Callable[[], None] = lambda: None,
+                    clock: Callable[[], float] = time.monotonic,
+                    sleep: Callable[[float], None] = time.sleep) -> str | None:
+    """Delete one document under the caller's writer fence, leaving the dashboard row to finalize.
+
+    The caller holds the fence through both passes, supplies a strongly consistent `other_rows`
+    scan, and checks lease ownership and time with `check`. A supplied monotonic deadline starts
+    when the fence is acquired and may be shared by multiple documents.
+    """
+    if visibility_deadline is None:
+        visibility_deadline = clock() + settle_seconds
+    other_rows = tuple(other_rows)
+    prepared = prepare_document(store, invalidator, row, other_rows=other_rows, check=check)
+    if prepared.first_empty:
+        check()
+        on_recheck(True)
+    wait_for_visibility(max(0, visibility_deadline - clock()), check=check, clock=clock, sleep=sleep)
+    if prepared.first_empty:
+        on_recheck(False)
+    result = finish_document(store, invalidator, prepared, other_rows=other_rows, check=check, sleep=sleep)
+    if prepared.first_empty and not prepared.acknowledged:
+        on_empty_confirmed()
+    return result

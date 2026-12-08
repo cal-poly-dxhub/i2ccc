@@ -76,7 +76,8 @@ class IngestInvalidator:
                 log.info('Removed %d indexed chunks of %s', removed, s3_uri)
         self.clear_processed((s3_uri,), check=self.check)
 
-    def exact_paths(self, extra: Iterable[str] = (), *, require_identity: bool = False) -> dict[str, str]:
+    def exact_paths(self, extra: Iterable[str] = (), *, require_identity: bool = False,
+                    allow_unpublished: bool = False) -> dict[str, str]:
         """Get the usable exact-match fields in this index, including direct keywords."""
         wanted = (*IDENTITY_FIELDS, *extra)
         fields = [name for raw in wanted for name in (raw, raw + '.keyword')]
@@ -97,7 +98,7 @@ class IngestInvalidator:
                 set(capabilities.get(name, ())) - {'object', 'nested'} for name in (field, field + '.keyword')
             ):
                 raise RuntimeError(f'OpenSearch field {field} cannot be matched exactly')
-        if (require_identity and not set(IDENTITY_FIELDS).intersection(paths)
+        if (require_identity and not allow_unpublished and not set(IDENTITY_FIELDS).intersection(paths)
                 and self.search_ids({'match_all': {}})):
             raise RuntimeError('The populated index has no searchable scraper identity fields')
         return paths
@@ -115,6 +116,11 @@ class IngestInvalidator:
         """Delete up to one bounded window of matching hits and return its size."""
         removed, _ = self._delete_window(query, check=check)
         return len(removed)
+
+    def submit_visible(self, query: dict, *, check: Callable[[], None]) -> set[str]:
+        """Acknowledge one window of deletes without waiting for search visibility."""
+        removed, _ = self._delete_window(query, check=check)
+        return set(removed)
 
     def delete_verified(self, query: dict, *, check: Callable[[], None],
                         sleep: Callable[[float], None] = time.sleep,

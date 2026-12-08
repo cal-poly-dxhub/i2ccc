@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from i2cc_scraper.aws import delete_worker, handlers
-from i2cc_scraper.aws.delete_worker import DeleteWorker
+from i2cc_scraper.aws.delete_worker import DeleteWorker, EMPTY_SEARCH_MESSAGE, VERIFIED_EMPTY_MESSAGE
 from i2cc_scraper.aws.deletion import delete_document
 from i2cc_scraper.aws.invalidate import IngestInvalidator
 from i2cc_scraper.aws.s3store import file_id
@@ -71,9 +71,18 @@ def workflow(aws_backend, documents, split_s3_store, monkeypatch):
     documents.finish(ROOT, 'crawl')
 
     invalidator = IngestInvalidator('processed', EmptySearch(), 'index', dynamodb=ddb)
+    now = time.time()
+
+    def clock():
+        return now
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
     worker = DeleteWorker(ddb, documents=documents.table.name, operations='deletions', locks='locks',
-                          store=split_s3_store, invalidator=invalidator)
-    monkeypatch.setattr(delete_worker, 'delete_document', partial(delete_document, settle_seconds=0))
+                          store=split_s3_store, invalidator=invalidator, clock=clock, monotonic=clock)
+    monkeypatch.setattr(delete_worker, 'delete_document', partial(delete_document, sleep=sleep))
     return worker, documents, ddb, request
 
 
@@ -200,6 +209,71 @@ def test_writer_admissions_are_fenced_until_the_delete_lease_expires(workflow, m
         pass
 
 
+def test_visibility_deadline_starts_after_the_post_fence_writer_scan(workflow, monkeypatch):
+    worker, _, ddb, request = workflow
+    now = 0.0
+    worker.monotonic = lambda: now
+    scan_writers, scan_documents = worker.active_writers, worker.rows
+    waits = []
+
+    def active_writers(check):
+        nonlocal now
+        if ddb.get_item(TableName='locks', Key={'PK': {'S': 'ingest-lock'}}).get('Item'):
+            now += 10
+        return scan_writers(check)
+
+    def rows(check):
+        nonlocal now
+        now += 25
+        yield from scan_documents(check)
+
+    def sleep(seconds):
+        nonlocal now
+        waits.append(seconds)
+        now += seconds
+
+    monkeypatch.setattr(worker, 'active_writers', active_writers)
+    monkeypatch.setattr(worker, 'rows', rows)
+    monkeypatch.setattr(delete_worker, 'delete_document', partial(delete_document, sleep=sleep))
+    job = submit(request, CHILD, root_url=ROOT)
+    worker.run(job, CTX)
+    assert status(request, job)['status'] == 'deleted'
+    assert sum(waits) == 50
+    assert now == 85
+
+
+@pytest.mark.parametrize('lose_lock', [False, True])
+def test_empty_search_in_progress_message_is_persisted_and_cleared_at_completion(workflow, monkeypatch, lose_lock):
+    worker, documents, ddb, request = workflow
+    now = worker.clock()
+    worker.clock = lambda: now
+    worker.monotonic = lambda: now
+    job = submit(request, CHILD, root_url=ROOT)
+    reads = []
+
+    def sleep(seconds):
+        nonlocal now
+        reads.append(status(request, job))
+        code, page = request('GET', '/sources/children', params={'url': ROOT})
+        child = next(row for row in page['items'] if row['item_url'] == {'S': CHILD})
+        assert code == 200 and child['delete_message'] == {'S': EMPTY_SEARCH_MESSAGE}
+        assert child['delete_status'] == {'S': 'deleting'}
+        now += seconds
+        if lose_lock:
+            ddb.delete_item(TableName='locks', Key={'PK': {'S': 'ingest-lock'}})
+
+    monkeypatch.setattr(delete_worker, 'delete_document', partial(delete_document, sleep=sleep))
+    worker.run(job, CTX)
+    assert len(reads) == (1 if lose_lock else 15)
+    assert all(read['status'] == 'deleting' and read['message'] == EMPTY_SEARCH_MESSAGE for read in reads)
+    if lose_lock:
+        assert status(request, job)['status'] == 'delete_failed' and documents.get(CHILD)
+    else:
+        outcome = status(request, job)
+        assert outcome['status'] == 'deleted' and outcome['message'] == VERIFIED_EMPTY_MESSAGE
+        assert documents.get(CHILD) is None
+
+
 def test_children_continue_past_the_first_page_with_their_saved_parent(workflow):
     _, _, _, request = workflow
     code, first = request('GET', '/sources/children', params={'url': ROOT, 'limit': '1'})
@@ -237,14 +311,14 @@ def test_deleted_media_can_be_crawled_again_without_touching_same_name_neighbor(
     search = Search({})
     worker.invalidator.opensearch = search
     now = 0.0
+    worker.monotonic = lambda: now
 
     def settle(seconds):
         nonlocal now
         now += seconds
         search.refresh()
 
-    monkeypatch.setattr(delete_worker, 'delete_document', partial(delete_document, settle_seconds=1,
-                                                                 clock=lambda: now, sleep=settle))
+    monkeypatch.setattr(delete_worker, 'delete_document', partial(delete_document, sleep=settle))
 
     def collect(url, progress):
         key, = store_keys_for_url(url)
@@ -273,7 +347,8 @@ def test_deleted_media_can_be_crawled_again_without_touching_same_name_neighbor(
 
     job = submit(request, target, root_url=ROOT, crawl_ts=documents.get(target)['crawl_ts'])
     worker.run(job, CTX)
-    assert status(request, job)['status'] == 'deleted'
+    outcome = status(request, job)
+    assert outcome['status'] == 'deleted' and 'message' not in outcome
     assert documents.get(target) is None and documents.get(neighbor) and documents.get(ROOT)
     assert store.get(key) is None and not store._objects_under(key)
     assert len(search.docs) == 2 and all(doc['metadata.scraper-key'] == neighbor_key for doc in search.docs.values())

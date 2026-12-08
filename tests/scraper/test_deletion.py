@@ -4,7 +4,8 @@ from datetime import timedelta
 
 import pytest
 
-from i2cc_scraper.aws.deletion import DeletionConflict, LegacyVideoUnresolved, delete_document
+from i2cc_scraper.aws.deletion import (DeletionConflict, LegacyContentUnresolved, LegacyVideoUnresolved,
+                                      delete_document, finish_document, prepare_document)
 from i2cc_scraper.aws.invalidate import IngestInvalidator
 from i2cc_scraper.aws.s3store import file_id
 from i2cc_scraper.downloader.commit import store_keys_for_url
@@ -100,9 +101,11 @@ def deletion(split_s3_store, aws_backend):
         search.sleeps.append(seconds)
         search.refresh()
 
-    def run(row, other_rows=(), *, check=lambda: None, settle_seconds=1):
+    def run(row, other_rows=(), *, check=lambda: None, settle_seconds=1,
+            on_recheck=lambda waiting: None, on_empty_confirmed=lambda: None):
         return delete_document(store, index, row, other_rows=other_rows, check=check,
-                               settle_seconds=settle_seconds, clock=lambda: now, sleep=sleep)
+                               settle_seconds=settle_seconds, clock=lambda: now, sleep=sleep,
+                               on_recheck=on_recheck, on_empty_confirmed=on_empty_confirmed)
 
     return store, search, index, cached, run
 
@@ -149,22 +152,139 @@ def test_delete_clears_legacy_audio_matches_old_inputs_and_delayed_visibility(de
         f's3://{store.bucket}/{neighbor}'}
 
 
-def test_prompt_search_visibility_preserves_only_the_initial_quiet_period(deletion, monkeypatch):
+def test_visible_hits_are_deleted_immediately_and_late_hits_during_the_quiet_window_are_found(deletion, monkeypatch):
     store, search, _, _, run = deletion
     url = 'https://example.org/Talk.pdf'
-    key, _ = saved(store, url, name='Talk.pdf')
+    key, _ = saved(store, url, name='Talk.pdf', marker=True)
+    search.docs['visible'] = {'type': 'pdf', 'metadata.scraper-key': key}
     search.published['recent'] = {'type': 'pdf', 'metadata.scraper-key': key}
     bulk = search.bulk
+    delete_times = []
 
     def delete_and_publish(body):
+        delete_times.append(sum(search.sleeps))
         response = bulk(body)
-        search.refresh()
+        for ident in search.pending:
+            search.docs.pop(ident, None)
+        search.pending.clear()
         return response
 
     monkeypatch.setattr(search, 'bulk', delete_and_publish)
-    assert run({'item_url': url, 'item_type': 'pdf'}, settle_seconds=75) == key
-    assert search.batches == [['recent']]
+    assert run({'item_url': url, 'item_type': 'pdf', 'tracked_with_ingest_ids': True}, settle_seconds=75) == key
+    assert search.batches == [['visible'], ['recent']]
+    assert delete_times == [0, 75]
     assert sum(search.sleeps) == 75
+
+
+def test_an_initially_empty_document_is_rechecked_before_reporting_no_passages(deletion):
+    _, search, _, _, run = deletion
+    states = []
+    assert run({'item_url': 'https://example.org/empty', 'item_type': 'page'},
+               on_recheck=states.append, on_empty_confirmed=lambda: states.append('confirmed')) is None
+    assert states == [True, False, 'confirmed']
+    assert search.sleeps == [1] and not search.batches
+
+
+@pytest.mark.parametrize('keep_collector', [False, True])
+def test_recheck_resolves_newly_published_file_identity_and_field_mapping(deletion, monkeypatch, keep_collector):
+    _, search, _, _, run = deletion
+    url = 'https://example.org/download'
+    _, file_key = store_keys_for_url(url)
+    capabilities = search.capabilities.copy()
+    search.capabilities = {}
+    if keep_collector:
+        search.capabilities = {field: capabilities[field] for field in ('type', 'metadata.source-url.keyword')}
+        search.docs['collector'] = {'type': 'video', 'metadata.source-url': 'https://other.example.org/recording'}
+    search.published['late'] = {'type': 'video', 'metadata.scraper-key': file_key}
+    refresh = search.refresh
+    states = []
+
+    def publish_mapping_and_hits():
+        search.capabilities = capabilities
+        refresh()
+
+    monkeypatch.setattr(search, 'refresh', publish_mapping_and_hits)
+    assert run({'item_url': url, 'item_type': 'video'}, settle_seconds=10, on_recheck=states.append,
+               on_empty_confirmed=lambda: states.append('confirmed')) == file_key
+    assert states == [True, False]
+    assert search.batches == [['late']] and list(search.docs) == (['collector'] if keep_collector else [])
+
+
+def test_a_passage_seen_only_by_the_initial_read_does_not_report_no_passages(deletion, monkeypatch):
+    store, search, _, _, run = deletion
+    url = 'https://example.org/Talk.pdf'
+    key, _ = saved(store, url, name='Talk.pdf')
+    search.docs['first'] = {'type': 'pdf', 'metadata.scraper-key': key}
+    states = []
+    monkeypatch.setattr(search, 'refresh', search.docs.clear)
+
+    assert run({'item_url': url, 'item_type': 'pdf'}, on_recheck=states.append,
+               on_empty_confirmed=lambda: states.append('confirmed')) == key
+    assert not states and not search.batches
+
+
+def test_preparing_multiple_documents_submits_visible_deletes_without_wait(deletion):
+    store, search, index, _, _ = deletion
+    rows = []
+    keys = []
+    for label in ('first', 'second'):
+        url = f'https://example.org/{label}.pdf'
+        key, _ = saved(store, url, name=f'{label}.pdf', marker=True)
+        keys.append(key)
+        search.docs[label] = {'type': 'pdf', 'metadata.scraper-key': key}
+        rows.append({'item_url': url, 'item_type': 'pdf', 'tracked_with_ingest_ids': True})
+
+    prepared = [prepare_document(store, index, row, other_rows=rows, check=lambda: None) for row in rows]
+    assert search.batches == [['first'], ['second']] and not search.sleeps
+    assert all(store.get(key) for key in keys)
+
+    search.refresh()  # both documents pass the same visibility deadline
+    assert [finish_document(store, index, item, other_rows=rows, check=lambda: None)
+            for item in prepared] == keys
+    assert not search.docs and all(store.get(key) is None for key in keys)
+
+
+def test_early_lookup_never_mutates_legacy_entries_without_a_searchable_type(deletion):
+    store, search, _, _, run = deletion
+    url = 'https://example.org/Talk.pdf'
+    key, name = saved(store, url, name='Talk.pdf')
+    put(store, name)
+    search.capabilities.pop('type')
+    search.docs['pdf'] = {'type': 'pdf', 'metadata.scraper-key': key}
+
+    with pytest.raises(RuntimeError, match='searchable search document type'):
+        run({'item_url': url, 'item_type': 'pdf'})
+    assert not search.batches and store.get(key) and store._objects_under(key)
+
+
+def test_early_lookup_keeps_visible_legacy_data_if_unattributed_entries_appear(deletion):
+    store, search, _, _, run = deletion
+    url = 'https://example.org/Talk.pdf'
+    key, name = saved(store, url, name='Talk.pdf')
+    put(store, name)
+    search.docs['known'] = {'type': 'pdf', 'metadata.scraper-key': key}
+    search.published['late'] = {'type': 'pdf'}
+
+    with pytest.raises(LegacyContentUnresolved, match='reconciliation'):
+        run({'item_url': url, 'item_type': 'pdf'})
+    assert not search.batches and store.get(key) and store._objects_under(key)
+    assert set(search.docs) == {'known', 'late'}
+
+
+def test_early_lookup_keeps_both_extensionless_identities_if_the_other_key_appears(deletion):
+    store, search, _, _, run = deletion
+    url = 'https://example.org/resource'
+    page_key, file_key = store_keys_for_url(url)
+    _, name = saved(store, url, key=page_key, name='resource.txt', marker=True)
+    put(store, name)
+    search.docs['page'] = {'type': 'text', 'metadata.scraper-key': page_key}
+    search.published['file'] = {'type': 'pdf', 'metadata.scraper-key': file_key}
+    row = {'item_url': url, 'item_type': 'page', 'store_key': page_key, 'tracked_with_ingest_ids': True}
+
+    with pytest.raises(DeletionConflict, match='Both a page and a file'):
+        run(row)
+    assert not search.batches and store.get(page_key) and store._objects_under(page_key)
+    assert set(search.docs) == {'page', 'file'}
 
 
 def test_each_window_awaits_visibility_without_deleting_stale_hits_again(deletion, monkeypatch):
@@ -323,6 +443,7 @@ def test_failed_post_delete_search_keeps_storage_available_for_retry(deletion, m
     assert index.processed_uris([f's3://{store.bucket}/{store.prefix}'], check=lambda: None) == {
         f's3://{store.bucket}/{name}'}
     monkeypatch.setattr(search, 'search', search_ids)
+    search.refresh()
     assert run(row) == key
     assert search.batches == [['pdf']]
 

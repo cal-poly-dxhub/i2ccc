@@ -8,7 +8,7 @@ import boto3
 from boto3.dynamodb.types import TypeDeserializer
 
 from .deletion import DeletionConflict, delete_document
-from .invalidate import IngestInvalidator, opensearch_client
+from .invalidate import VISIBILITY_DELAY, IngestInvalidator, opensearch_client
 from .s3store import S3Store
 
 log = logging.getLogger(__name__)
@@ -16,6 +16,8 @@ GENERATION = ('run_id', 'crawl_ts', 'updated_at', 'list_key', 'root_url', 'item_
 LOCK_KEY = 'ingest-lock'
 LEASE_GRACE = 120
 MIN_REMAINING_MS = 20_000
+EMPTY_SEARCH_MESSAGE = 'No passages found for this document yet. We’ll check again shortly.'
+VERIFIED_EMPTY_MESSAGE = 'Deleted. No indexed passages were found.'
 
 
 def number(value):
@@ -45,10 +47,12 @@ def conditions(generation):
 
 
 class DeleteWorker:
-    def __init__(self, ddb, *, documents, operations, locks, store, invalidator, clock=time.time):
+    def __init__(self, ddb, *, documents, operations, locks, store, invalidator,
+                 clock=time.time, monotonic=time.monotonic):
         self.ddb = ddb
         self.documents, self.operations, self.locks = documents, operations, locks
         self.store, self.invalidator, self.clock = store, invalidator, clock
+        self.monotonic = monotonic
 
     def read(self, table, key):
         return self.ddb.get_item(TableName=table, Key=key, ConsistentRead=True).get('Item', {})
@@ -115,6 +119,7 @@ class DeleteWorker:
             check()
             if self.active_writers(check):
                 raise DeletionConflict('A crawl or ingestion is still writing. Try again when it finishes.')
+            visibility_deadline = self.monotonic() + VISIBILITY_DELAY
 
             # The existing child index is eventually consistent. This scan is authoritative
             # while the writer fence is held, including recently discovered children.
@@ -125,9 +130,22 @@ class DeleteWorker:
             before = native(before)
             if 'root_url' not in job and any(item.get('root_url') == before['item_url'] for item in rows):
                 raise DeletionConflict('Delete this crawl’s documents before deleting its root.')
-            delete_document(self.store, self.invalidator, before, other_rows=rows, check=check)
+
+            def on_recheck(waiting):
+                check(force=True)
+                self.set_recheck_message(op_key, doc_key, lock_key, owner, waiting)
+
+            empty_confirmed = False
+
+            def on_empty_confirmed():
+                nonlocal empty_confirmed
+                empty_confirmed = True
+
+            delete_document(self.store, self.invalidator, before, other_rows=rows, check=check,
+                            visibility_deadline=visibility_deadline, clock=self.monotonic, on_recheck=on_recheck,
+                            on_empty_confirmed=on_empty_confirmed)
             check(force=True)
-            self.complete(op_key, doc_key, lock_key, owner, job['generation']['M'])
+            self.complete(op_key, doc_key, lock_key, owner, job['generation']['M'], empty_confirmed)
         except DeletionConflict as exc:
             self.fail(op_key, doc_key, owner, str(exc))
         except Exception:
@@ -163,6 +181,29 @@ class DeleteWorker:
                 return True
         return False
 
+    def lock_condition(self, lock_key, owner):
+        return {'ConditionCheck': {'TableName': self.locks, 'Key': lock_key,
+                                   'ConditionExpression': 'delete_owner = :owner AND expires_at > :now',
+                                   'ExpressionAttributeValues': {':owner': string(owner), ':now': number(self.clock())}}}
+
+    def set_recheck_message(self, op_key, doc_key, lock_key, owner, waiting):
+        values = {':active': string('deleting')}
+        if waiting:
+            values[':message'] = string(EMPTY_SEARCH_MESSAGE)
+        update = 'SET {} = :message' if waiting else 'REMOVE {}'
+        self.ddb.transact_write_items(TransactItems=[
+            self.lock_condition(lock_key, owner),
+            {'Update': {'TableName': self.operations, 'Key': op_key,
+                        'UpdateExpression': update.format('message'),
+                        'ConditionExpression': 'lease_owner = :owner AND #status = :active',
+                        'ExpressionAttributeNames': {'#status': 'status'},
+                        'ExpressionAttributeValues': {**values, ':owner': string(owner)}}},
+            {'Update': {'TableName': self.documents, 'Key': doc_key,
+                        'UpdateExpression': update.format('delete_message'),
+                        'ConditionExpression': 'delete_operation_id = :operation AND delete_status = :active',
+                        'ExpressionAttributeValues': {**values, ':operation': op_key['operation_id']}}},
+        ])
+
     def claim(self, op_key, doc_key, owner, deadline):
         active = {':queued': string('queued'), ':active': string('deleting'), ':deadline': deadline}
         self.ddb.transact_write_items(TransactItems=[
@@ -178,22 +219,23 @@ class DeleteWorker:
         ])
         return True
 
-    def complete(self, op_key, doc_key, lock_key, owner, generation):
+    def complete(self, op_key, doc_key, lock_key, owner, generation, empty_confirmed=False):
         names, values, where = conditions(generation)
+        completion = {':done': string('deleted'), ':owner': string(owner), ':active': string('deleting')}
+        if empty_confirmed:
+            completion[':message'] = string(VERIFIED_EMPTY_MESSAGE)
         self.ddb.transact_write_items(TransactItems=[
-            {'ConditionCheck': {'TableName': self.locks, 'Key': lock_key,
-                                'ConditionExpression': 'delete_owner = :owner AND expires_at > :now',
-                                'ExpressionAttributeValues': {':owner': string(owner), ':now': number(self.clock())}}},
+            self.lock_condition(lock_key, owner),
             {'Delete': {'TableName': self.documents, 'Key': doc_key,
                         'ConditionExpression': 'delete_operation_id = :operation AND ' + where,
                         'ExpressionAttributeNames': names,
                         'ExpressionAttributeValues': {**values, ':operation': op_key['operation_id']}}},
             {'Update': {'TableName': self.operations, 'Key': op_key,
-                        'UpdateExpression': 'SET #status = :done',
+                        'UpdateExpression': 'SET #status = :done, message = :message' if empty_confirmed else
+                                            'SET #status = :done REMOVE message',
                         'ConditionExpression': 'lease_owner = :owner AND #status = :active',
                         'ExpressionAttributeNames': {'#status': 'status'},
-                        'ExpressionAttributeValues': {':done': string('deleted'), ':owner': string(owner),
-                                                      ':active': string('deleting')}}},
+                        'ExpressionAttributeValues': completion}},
         ])
 
     def fail(self, op_key, doc_key, owner, message):
