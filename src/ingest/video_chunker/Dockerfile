@@ -1,3 +1,4 @@
+# Build context is src/ingest (see cdk/ingest.py), so shared_utils can be copied in.
 FROM public.ecr.aws/lambda/python:3.13
 
 # Install ffmpeg and ffprobe
@@ -15,7 +16,7 @@ COPY video_chunker/requirements.txt ${LAMBDA_TASK_ROOT}/
 RUN pip install --no-cache-dir -r ${LAMBDA_TASK_ROOT}/requirements.txt
 
 # Copy function code
-COPY video_chunker/chunk_video.py writer_gate.py ${LAMBDA_TASK_ROOT}/
+COPY video_chunker/chunk_video.py shared_utils/ingest_helpers.py writer_gate.py ${LAMBDA_TASK_ROOT}/
 
 # Set the CMD to your handler
 CMD [ "chunk_video.lambda_handler" ]

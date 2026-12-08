@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import boto3
+from ingest_helpers import parse_s3_uri, validate_scraper_metadata
 from writer_gate import lambda_writer
 
 logger = logging.getLogger(__name__)
@@ -16,17 +17,6 @@ s3_client = boto3.client("s3")
 CHUNK_DURATION_SECONDS = 20 * 60
 # Max chunk size target: 1.8 GB
 MAX_CHUNK_SIZE_GB = 1.8
-SCRAPER_PREFIX = (os.getenv("SCRAPER_PREFIX") or "i2cc-scraper").rstrip("/") + "/"
-
-
-def parse_s3_uri(s3_uri):
-    """Parse S3 URI into bucket and key."""
-    if s3_uri.startswith("s3://"):
-        s3_uri = s3_uri[5:]
-    parts = s3_uri.split("/", 1)
-    bucket = parts[0]
-    key = parts[1] if len(parts) > 1 else ""
-    return bucket, key
 
 
 def get_video_duration(file_path):
@@ -161,13 +151,10 @@ def lambda_handler(event, context):
 
         original = s3_client.head_object(Bucket=bucket, Key=key)
         source_metadata = original.get("Metadata", {})
+        validate_scraper_metadata(s3_uri, source_metadata)
         scraper_key = source_metadata.get("scraper-key")
         source_file_id = source_metadata.get("scraper-file-id")
         parent_file_id = source_metadata.get("scraper-parent-file-id") or source_file_id
-        if (key.startswith(SCRAPER_PREFIX) or scraper_key or parent_file_id) and not (
-            scraper_key and source_file_id
-        ):
-            raise ValueError(f"Missing scraper identifiers for {s3_uri}")
         source_offset = float(source_metadata.get("relative-start-time") or 0)
 
         # Download video from S3

@@ -1,2 +1,2 @@
 boto3
-opensearch_py
+opensearch_py==2.6.0

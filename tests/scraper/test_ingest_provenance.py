@@ -31,6 +31,7 @@ def s3(aws_backend, monkeypatch):
     monkeypatch.delenv("SCRAPER_PREFIX", raising=False)
     monkeypatch.delenv("LOCK_TABLE", raising=False)
     monkeypatch.syspath_prepend(str(INGEST_DIR))
+    monkeypatch.syspath_prepend(str(INGEST_DIR / "shared_utils"))
     aws_backend.s3.create_bucket(Bucket=BUCKET)
     return aws_backend.s3
 

@@ -2,11 +2,15 @@ import json
 import os
 import re
 import sys
-import time
 from typing import Any, Dict
 
 import boto3
-from botocore.exceptions import BotoCoreError, ClientError
+from ingest_helpers import (
+    get_s3_metadata,
+    is_file_processed,
+    mark_file_processed,
+    validate_scraper_metadata,
+)
 from langchain_aws import BedrockEmbeddings
 from llm_interface import generate_response
 from opensearch_utils import bulk_add_to_opensearch, create_document
@@ -16,70 +20,10 @@ INDEX_NAME = os.getenv("INDEX_NAME")
 REGION = os.getenv("AWS_REGION")
 EMBEDDINGS_MODEL_ID = os.getenv("EMBEDDINGS_MODEL_ID")
 PROCESSED_FILES_TABLE = os.getenv("PROCESSED_FILES_TABLE")
-SCRAPER_PREFIX = (os.getenv("SCRAPER_PREFIX") or "i2cc-scraper").rstrip("/") + "/"
 
 # Initialize DynamoDB client
 dynamodb = boto3.resource("dynamodb")
 processed_files_table = dynamodb.Table(PROCESSED_FILES_TABLE)
-
-
-def get_s3_metadata(s3_uri: str) -> dict[str, str]:
-    bucket, _, key = s3_uri.removeprefix("s3://").partition("/")
-    s3_client = boto3.client("s3")
-    try:
-        metadata = s3_client.head_object(Bucket=bucket, Key=key).get("Metadata", {})
-    except (BotoCoreError, ClientError) as exc:
-        if key.startswith(SCRAPER_PREFIX):
-            raise
-        print(f"Error fetching S3 metadata for {s3_uri}: {exc}")
-        return {}
-    validate_scraper_metadata(s3_uri, metadata)
-    return metadata
-
-
-def validate_scraper_metadata(s3_uri: str, metadata: dict[str, str]) -> None:
-    _, _, key = s3_uri.removeprefix("s3://").partition("/")
-    scraper_key = metadata.get("scraper-key")
-    file_id = metadata.get("scraper-file-id")
-    if (key.startswith(SCRAPER_PREFIX) or scraper_key or file_id) and not (scraper_key and file_id):
-        raise ValueError(f"Missing scraper identifiers for {s3_uri}")
-
-
-def is_file_processed(s3_uri):
-    """Check if a file has already been processed by looking it up in DynamoDB"""
-    try:
-        response = processed_files_table.get_item(Key={"s3_uri": s3_uri})
-        return "Item" in response
-    except Exception as e:
-        print(f"Error checking if file is processed: {str(e)}")
-        return False
-
-def mark_file_processed(s3_uri):
-    """Mark a file as processed in DynamoDB"""
-    try:
-        processed_files_table.put_item(
-            Item={
-                "s3_uri": s3_uri,
-                "timestamp": int(time.time()),
-                "processor": "audio_processor"
-            }
-        )
-        print(f"Marked {s3_uri} as processed in DynamoDB")
-    except Exception as e:
-        print(f"Error marking file as processed: {str(e)}")
-
-
-def _get_emb_(passage):
-    """
-    This function takes a passage of text and a model name as input, and returns the corresponding text embedding.
-    The function first checks the provided model name and then invokes the appropriate model or API to generate the text embedding.
-    After invoking the appropriate model or API, the function extracts the text embedding from the response and returns it.
-    """
-    embeddings_client = BedrockEmbeddings(model_id=EMBEDDINGS_MODEL_ID)
-
-    # Invoke the model
-    embedding = embeddings_client.embed_query(passage)
-    return embedding
 
 
 def add_speaker_labels(transcribe_json: str) -> tuple:
@@ -254,6 +198,8 @@ def process_transcript_and_add_to_opensearch(
             )[0]
             podcast_id = podcast_id.replace("-", "")
 
+            embeddings_client = BedrockEmbeddings(model_id=EMBEDDINGS_MODEL_ID)
+
             # Prepare documents for bulk upload
             documents = []
 
@@ -269,7 +215,7 @@ def process_transcript_and_add_to_opensearch(
                 passage = f"Podcast_id: {podcast_id}\nSpeaker: {segment['speaker']['fullName']}\nBio: {segment['speaker']['bio']}\nTranscript: {segment['text']}"
 
                 # Generate embedding
-                embedding = _get_emb_(passage)
+                embedding = embeddings_client.embed_query(passage)
 
                 # Create metadata dictionary with all additional fields
                 metadata = {
@@ -333,7 +279,7 @@ if __name__ == "__main__":
     source_url = sys.argv[3]
     
     # Check if file has already been processed
-    if is_file_processed(s3_uri):
+    if is_file_processed(processed_files_table, s3_uri):
         print(f"File {s3_uri} has already been processed. Skipping.")
         sys.exit(0)
 
@@ -344,7 +290,7 @@ if __name__ == "__main__":
     
     if success:
         # Mark file as processed in DynamoDB
-        mark_file_processed(s3_uri)
+        mark_file_processed(processed_files_table, s3_uri, "audio_processor")
         print("Transcript processing and OpenSearch indexing completed.")
     else:
         print("Failed to process transcript or add to OpenSearch.")

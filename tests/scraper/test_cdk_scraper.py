@@ -139,10 +139,16 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
         'KeySchema': [{'AttributeName': 'operation_id', 'KeyType': 'HASH'}],
         'StreamSpecification': {'StreamViewType': 'KEYS_ONLY'},
     })
+    lock_table_name = stack.resolve(ingest.lock_table.table_name)
+    text_lambda = next(resource['Properties'] for name, resource in resources.items()
+                       if name.startswith('RagIngestTextLambda') and resource['Type'] == 'AWS::Lambda::Function')
+    assert text_lambda['PackageType'] == 'Image'
+    assert text_lambda['Environment']['Variables']['SCRAPER_PREFIX'] == 'custom/scraper/'
+    assert text_lambda['Environment']['Variables']['LOCK_TABLE'] == lock_table_name
     template.has_resource_properties('AWS::Lambda::Function', {
-        'Handler': 'text_lambda.lambda_handler', 'Environment': {'Variables': {
-            'SCRAPER_PREFIX': 'custom/scraper/', 'LOCK_TABLE': stack.resolve(ingest.lock_table.table_name),
-        }},
+        'PackageType': 'Image',
+        'ImageConfig': {'Command': ['quarantine_failed_file.lambda_handler']},
+        'Environment': {'Variables': {'LOCK_TABLE': lock_table_name}},
     })
     routes = {key: resource['Properties']['PathPart'] for key, resource in resources.items()
               if resource['Type'] == 'AWS::ApiGateway::Resource'}

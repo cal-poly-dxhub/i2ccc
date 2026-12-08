@@ -1,11 +1,11 @@
 import json
 import os
 import sys
-import time
 
 import boto3
 import requests
-from process_podcast import get_s3_metadata, process_transcript_and_add_to_opensearch
+from ingest_helpers import get_s3_metadata, is_file_processed, mark_file_processed
+from process_podcast import process_transcript_and_add_to_opensearch
 from writer_gate import media_writer
 
 # Get DynamoDB table name from environment variable
@@ -16,34 +16,9 @@ dynamodb = boto3.resource("dynamodb")
 processed_files_table = dynamodb.Table(PROCESSED_FILES_TABLE)
 
 
-def is_file_processed(s3_uri):
-    """Check if a file has already been processed by looking it up in DynamoDB"""
-    try:
-        response = processed_files_table.get_item(Key={"s3_uri": s3_uri})
-        return "Item" in response
-    except Exception as e:
-        print(f"Error checking if file is processed: {str(e)}")
-        return False
-
-
-def mark_file_processed(s3_uri):
-    """Mark a file as processed in DynamoDB"""
-    try:
-        processed_files_table.put_item(
-            Item={
-                "s3_uri": s3_uri,
-                "timestamp": int(time.time()),
-                "processor": "audio_main"
-            }
-        )
-        print(f"Marked {s3_uri} as processed in DynamoDB")
-    except Exception as e:
-        print(f"Error marking file as processed: {str(e)}")
-
-
 def main(transcript_uri, media_file_uri, job_name, metadata):
     # Check if file has already been processed
-    if is_file_processed(media_file_uri):
+    if is_file_processed(processed_files_table, media_file_uri):
         print(f"File {media_file_uri} has already been processed. Skipping.")
         return {
             "statusCode": 200,
@@ -67,7 +42,7 @@ def main(transcript_uri, media_file_uri, job_name, metadata):
     
     if success:
         # Mark file as processed in DynamoDB
-        mark_file_processed(media_file_uri)
+        mark_file_processed(processed_files_table, media_file_uri, "audio_main")
         print(
             f"Processed and added {os.path.basename(media_file_uri)} to OpenSearch successfully."
         )
