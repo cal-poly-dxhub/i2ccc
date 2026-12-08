@@ -56,6 +56,7 @@ class DownloadResult:
     source_version: str = ''                        # stored: the source's cheap change marker
                                                     # (ETag/Last-Modified, Drive modifiedTime),
                                                     # '' when the source has none
+    ingest_identity_since_creation: bool = False
 
     @property
     def skipped(self) -> bool:

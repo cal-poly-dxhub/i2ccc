@@ -38,6 +38,7 @@ import logging
 import os
 import re
 from collections import Counter
+from copy import copy
 from dataclasses import asdict
 from typing import Optional
 
@@ -120,6 +121,15 @@ def _reporter(root_url: str, run_id: str):
 def _context(lambda_context, drive: bool = False, progress=NULL_PROGRESS) -> Context:
     store, config = _setup()
     budget = lambda_context.get_remaining_time_in_millis() / 1000 - MARGIN
+    if store.invalidator is not None:
+        store = copy(store)
+        store.invalidator = copy(store.invalidator)
+
+        def check() -> None:
+            if lambda_context.get_remaining_time_in_millis() <= MARGIN * 1000:
+                raise DeadlineExceeded('Too little time to finish invalidating replaced content')
+
+        store.invalidator.check = check
     return Context(store, config=config, drive=_drive_client() if drive else None, budget=budget,
                    progress=progress,
                    reserve=min(60.0, budget * 0.1))

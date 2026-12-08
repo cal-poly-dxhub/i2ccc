@@ -748,6 +748,11 @@ one of `crawl_into_store`, `expand`, `ingest`, returning `asdict(...)`.
   metadata and need reconciliation before their vectors can be identified by scraper ID. Vectors
   indexed before a metadata-only change (e.g. a newly known parent folder) keep the old values.
   OpenSearch Serverless search lags indexing, which can delay visibility during invalidation.
+- **Legacy search reconciliation.** Some older ingestion paths could index passages without
+  scraper identifiers. Verified deletion reports an unresolved result when these passages could
+  belong to the target. Reconcile them using trusted source records or rebuild the affected index
+  from attributable inputs with the current processors. A video title alone is insufficient
+  because different inputs can produce identical part names.
 - **Captions after the window.** A recording still without captions 14 days after download
   is no longer checked (`--force` re-fetches it).
 - **Pages are always re-fetched** (internet2.edu offers no cheap change check); only the

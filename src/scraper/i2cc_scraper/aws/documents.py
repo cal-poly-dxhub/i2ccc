@@ -4,8 +4,8 @@
     child  item_url, title, crawl_ts, item_status, item_type, level, root_url, parent_url
 
 Every row also carries what the scraper needs to stay correct and to skip unchanged work:
-run_id (the crawl that last owned it), content_sha256 and source_version (the stored file's
-hash and the source's cheap change marker), error_reason/error_message when it failed, and
+run_id (the crawl that last owned it), store_key (its storage identity), content_sha256 and
+source_version (the stored file's hash and the source's cheap change marker), error details, and
 updated_at. All users share one dashboard, so nothing here is per user.
 
 Ownership. item_url is the only key, so a URL has one row and one root. A root's crawl owns the
@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 import boto3
 from botocore.exceptions import ClientError
 
+from ..downloader.commit import store_keys_for_url
 from ..url_classifier import (FILE, GOOGLE_DRIVE, PANOPTO, YOUTUBE, classify_url,
                               file_extension)
 
@@ -39,6 +40,7 @@ PAGE_KINDS = ('page', 'page_text')
 VIDEO_EXTENSIONS = {'mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi'}
 AUDIO_EXTENSIONS = {'mp3', 'm4a', 'wav', 'flac', 'aac', 'ogg'}
 CHANGED = ('new', 'updated')
+STORED = (*CHANGED, 'unchanged')
 MESSAGE_LIMIT = 500
 
 
@@ -129,7 +131,8 @@ class DocumentsStore:
         return self.table.get_item(Key={'item_url': url}, ConsistentRead=True).get('Item')
 
     def _update(self, url: str, sets: dict, *, condition: str, values: dict | None = None,
-                remove: tuple[str, ...] = (), names: dict | None = None) -> bool:
+                remove: tuple[str, ...] = (), names: dict | None = None,
+                track_new: bool = False) -> bool:
         """One conditional UpdateItem. False when the condition didn't hold."""
         names = dict(names or {})
         assignments = []
@@ -147,14 +150,19 @@ class DocumentsStore:
                 names[f'#r{j}'] = attribute
             expression += ' REMOVE ' + ', '.join(f'#r{j}' for j in range(len(remove)))
         try:
-            self.table.update_item(Key={'item_url': url}, UpdateExpression=expression,
-                                   ConditionExpression=condition, ExpressionAttributeNames=names,
-                                   ExpressionAttributeValues=values or {})
-            return True
+            response = self.table.update_item(
+                Key={'item_url': url}, UpdateExpression=expression, ConditionExpression=condition,
+                ExpressionAttributeNames=names, ExpressionAttributeValues=values or {},
+                ReturnValues='ALL_OLD' if track_new else 'NONE',
+            )
         except ClientError as exc:
             if _failed_check(exc):
                 return False
             raise
+        if track_new and not response.get('Attributes'):
+            self._update(url, {'tracked_with_ingest_ids': True}, condition='run_id = :owner',
+                         values={':owner': sets['run_id']})
+        return True
 
     # --- a crawl's root ------------------------------------------------------------------------
 
@@ -180,7 +188,7 @@ class DocumentsStore:
             url, sets,
             remove=('root_url', 'parent_url', 'error_reason', 'error_message', 'finished_at'),
             condition='attribute_not_exists(item_url) OR item_status <> :busy OR run_id = :run',
-            values={':busy': IN_PROGRESS, ':run': run_id})
+            values={':busy': IN_PROGRESS, ':run': run_id}, track_new=True)
         if not claimed:
             raise CrawlInProgress(url, (self.get(url) or {}).get('run_id', ''))
         return self.get(url)
@@ -286,7 +294,7 @@ class DocumentsProgress:
             remove=('error_reason', 'error_message'),
             # New to the table, or this root's own row from an earlier crawl.
             condition='attribute_not_exists(item_url) OR (root_url = :root AND run_id <> :run)',
-            values={':root': self.root, ':run': self.run})
+            values={':root': self.root, ':run': self.run}, track_new=True)
         if not created and title:
             self._own(url, {'title': title})   # already this crawl's: just a better title
 
@@ -346,6 +354,11 @@ class DocumentsProgress:
             sets['title'] = result['title']
         if result.get('files') or result.get('type'):
             sets['item_type'] = item_type(result.get('type', ''), url, result.get('files'))
+        store_key = result.get('key')
+        if (not failed and result.get('status') in STORED and store_key
+                and store_key in store_keys_for_url(url)):
+            sets['store_key'] = store_key
+            sets['ingest_identity_since_creation'] = result.get('ingest_identity_since_creation') is True
         if result.get('content_sha256'):           # what is stored now, and its marker (if any)
             sets['content_sha256'] = result['content_sha256']
             if result.get('source_version'):
@@ -372,6 +385,10 @@ class DocumentsProgress:
         # Another root's row: only a real change (or a failure) is worth recording on it.
         if failed or result.get('status') in CHANGED:
             self._foreign(url, sets, remove=tuple(remove))
+        elif 'store_key' in sets:
+            self.store._update(url, {k: sets[k] for k in ('store_key', 'ingest_identity_since_creation')},
+                               condition='attribute_exists(item_url) AND attribute_not_exists(store_key) '
+                                         'AND item_status <> :busy', values={':busy': IN_PROGRESS})
 
     def _own(self, url, sets, *, remove=()) -> bool:
         condition = ('run_id = :run' if url == self.root
@@ -383,14 +400,15 @@ class DocumentsProgress:
         """Status, hash and change marker only, and never while its own crawl is running. A root's
         status has its own vocabulary, so a root found by another crawl gets its hash updated only."""
         keep = {k: v for k, v in sets.items() if k in (
-            'item_status', 'content_sha256', 'source_version', 'error_reason', 'error_message',
+            'item_status', 'store_key', 'ingest_identity_since_creation', 'content_sha256', 'source_version',
+            'error_reason', 'error_message',
             'updated_at')}
         if self.store._update(url, keep, remove=remove,
                               condition='attribute_exists(item_url) AND attribute_not_exists(list_key) '
                                         'AND item_status <> :busy',
                               values={':busy': IN_PROGRESS}):
             return
-        hashes = {k: v for k, v in keep.items() if k in ('content_sha256', 'source_version',
-                                                          'updated_at')}
+        hashes = {k: v for k, v in keep.items() if k in ('store_key', 'ingest_identity_since_creation',
+                                                       'content_sha256', 'source_version', 'updated_at')}
         self.store._update(url, hashes, condition='list_key = :root_list AND item_status <> :busy',
                            values={':root_list': ROOT, ':busy': IN_PROGRESS})

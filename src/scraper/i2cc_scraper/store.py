@@ -89,6 +89,7 @@ class Record:
     parent_folder_url: str = ''       # Link to parent folder (e.g. Drive folder URL)
     relative_start_time: Optional[int] = None  # Video chunks: offset in seconds from original
                                                # video start; None for non-chunked content
+    ingest_identity_since_creation: bool = False  # first stored with the current ingest ID contract
     schema_version: int = SCHEMA_VERSION
     # Not part of the Record's content and never written to it: which stored version of the
     # Record this object is (set by Store.get/put/put_record; '' for one not read from a store).

@@ -89,6 +89,16 @@ def _predict_key(kind: str, url: str) -> str:
         return ''
 
 
+def store_keys_for_url(url: str) -> tuple[str, ...]:
+    """Storage identities a crawl can assign without fetching the URL.
+
+    An unclassified URL can be a page or a file recognized from its HTTP Content-Type.
+    """
+    kind = classify_url(url)
+    kinds = (kind,) if kind else (PAGE, FILE)
+    return tuple(key for candidate in kinds if (key := _predict_key(candidate, url)))
+
+
 def _commit(ctx: Context, source: Source, kind: str, key: str, files: list[tuple[str, Content]],
             title: str, content_type: str, source_version: str,
             previous: Optional[Record], links: Optional[list[str]] = None) -> DownloadResult:
@@ -136,7 +146,8 @@ def _commit(ctx: Context, source: Source, kind: str, key: str, files: list[tuple
         return DownloadResult(url=source.url, type=kind, status=UPDATED if prev else NEW,
                               key=key, files=record.files, title=title,
                               content_sha256=record.content_sha256,
-                              source_version=record.source_version)
+                              source_version=record.source_version,
+                              ingest_identity_since_creation=record.ingest_identity_since_creation)
 
     return _retry_on_conflict(ctx, key, previous, attempt)
 
@@ -251,7 +262,8 @@ def _unchanged(ctx: Context, source: Source, previous: Record, title: str = '',
         return DownloadResult(url=source.url, type=record.type, status=UNCHANGED, key=prev.key,
                               files=list(prev.files), title=record.title,
                               content_sha256=record.content_sha256,
-                              source_version=record.source_version)
+                              source_version=record.source_version,
+                              ingest_identity_since_creation=record.ingest_identity_since_creation)
 
     return _retry_on_conflict(ctx, previous.key, previous, attempt)
 
@@ -351,7 +363,8 @@ def add_captions(ctx: Context, source: Source, previous: Record,
         return DownloadResult(url=source.url, type=record.type, status=UPDATED, key=record.key,
                               files=record.files, title=record.title,
                               content_sha256=record.content_sha256,
-                              source_version=record.source_version)
+                              source_version=record.source_version,
+                              ingest_identity_since_creation=record.ingest_identity_since_creation)
 
     return _retry_on_conflict(ctx, previous.key, previous, attempt)
 

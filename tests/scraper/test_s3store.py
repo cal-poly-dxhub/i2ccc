@@ -235,11 +235,17 @@ class FakeSearch:
     def __init__(self, docs):
         self.docs = dict(docs)   # _id -> scraper-file-id
 
+    def field_caps(self, index, params):
+        return {'fields': {'metadata.scraper-file-id.keyword': {'keyword': {'searchable': True}}}}
+
     def search(self, index, body):
-        fid = body['query']['term']['metadata.scraper-file-id.keyword']
-        ids = sorted(i for i, f in self.docs.items() if f == fid)
-        after = body.get('search_after', [''])[0]
-        hits = [{'_id': i, 'sort': [i]} for i in ids if i > after][:body['size']]
+        query = body['query']['bool']
+        excluded = query.get('must_not', [{}])[0].get('ids', {}).get('values', [])
+        if 'filter' in query:
+            query = query['filter'][0]['bool']
+        fids = query['should'][0]['terms']['metadata.scraper-file-id.keyword']
+        ids = sorted(i for i, f in self.docs.items() if f in fids and i not in excluded)
+        hits = [{'_id': i} for i in ids][:body['size']]
         return {'hits': {'hits': hits}}
 
     def bulk(self, body):

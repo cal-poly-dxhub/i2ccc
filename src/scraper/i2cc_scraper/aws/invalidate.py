@@ -6,53 +6,160 @@ file is: delete its table entry, and delete the vectors with its scraper-file-id
 Serverless has no delete-by-query: the vectors are found by search, then deleted in bulk.)
 """
 import logging
-from typing import Optional
+import time
+from typing import Callable, Iterable, Optional
 
 log = logging.getLogger('i2cc_scraper.aws')
 
-FILE_ID_FIELD = 'metadata.scraper-file-id.keyword'   # dynamic mapping: text + .keyword
-PAGE = 1000
+FILE_ID_FIELDS = ('metadata.scraper-file-id', 'metadata.scraper-parent-file-id',
+                  'metadata.url.scraper-file-id', 'metadata.url.scraper-parent-file-id')
+STORE_KEY_FIELDS = ('metadata.scraper-key', 'metadata.url.scraper-key')
+IDENTITY_FIELDS = (*FILE_ID_FIELDS, *STORE_KEY_FIELDS)
+PAGE = 500
+DELETE_WINDOW = 5000
+VISIBILITY_DELAY = 75.0  # the classic Serverless vector collection refreshes about once a minute
+
+
+def identity_query(file_ids: Iterable[str] = (), *, store_key: str = '', paths: dict[str, str]) -> dict:
+    """Match exact scraper identifiers, including the older audio metadata shape."""
+    criteria = [{'term': {paths[field]: store_key}} for field in STORE_KEY_FIELDS
+                if store_key and field in paths]
+    ids = sorted(set(file_ids))
+    for start in range(0, len(ids), DELETE_WINDOW):
+        criteria += [{'terms': {paths[field]: ids[start:start + DELETE_WINDOW]}}
+                     for field in FILE_ID_FIELDS if field in paths]
+    if not criteria:
+        return {'match_none': {}}
+    return {'bool': {'should': criteria, 'minimum_should_match': 1}}
+
+
+def wait_for_visibility(delay: float, *, check: Callable[[], None],
+                        clock: Callable[[], float] = time.monotonic,
+                        sleep: Callable[[float], None] = time.sleep) -> None:
+    until = clock() + delay
+    while (remaining := until - clock()) > 0:
+        check()
+        sleep(min(5, remaining))
+    check()
 
 
 class IngestInvalidator:
     def __init__(self, table: Optional[str] = None, opensearch=None, index: str = '',
-                 dynamodb=None):
+                 dynamodb=None, *, check: Callable[[], None] = lambda: None):
         """table: the processed-files table. opensearch: an opensearchpy.OpenSearch client for
         the collection holding `index` (see opensearch_client()). Either may be left out."""
         import boto3
         self.table = table
         self.dynamodb = dynamodb or (boto3.client('dynamodb') if table else None)
         self.opensearch, self.index = opensearch, index
+        self.check = check
 
     def invalidate(self, s3_uri: str, file_id: str) -> None:
-        if self.table:
-            self.dynamodb.delete_item(TableName=self.table, Key={'s3_uri': {'S': s3_uri}})
         if self.opensearch is not None:
-            removed = self._delete_vectors(file_id)
+            deadline = time.monotonic() + 300
+
+            def check() -> None:
+                self.check()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Timed out while clearing indexed chunks')
+
+            check()
+            paths = self.exact_paths()
+            query = identity_query((file_id,), paths=paths)
+            removed = 0
+            while (batch := self.delete_visible(query, check=check)) == DELETE_WINDOW:
+                removed += batch
+                wait_for_visibility(VISIBILITY_DELAY, check=check)
+            removed += batch
             if removed:
                 log.info('Removed %d indexed chunks of %s', removed, s3_uri)
+        self.clear_processed((s3_uri,), check=self.check)
 
-    def _delete_vectors(self, file_id: str) -> int:
-        ids, after = [], None
-        while True:
-            body = {'query': {'term': {FILE_ID_FIELD: file_id}}, 'size': PAGE,
-                    'sort': [{'_id': 'asc'}], '_source': False}
-            if after is not None:
-                body['search_after'] = after
-            hits = self.opensearch.search(index=self.index, body=body)['hits']['hits']
-            ids += [hit['_id'] for hit in hits]
-            if len(hits) < PAGE:
+    def exact_paths(self, extra: Iterable[str] = (), *, require_identity: bool = False) -> dict[str, str]:
+        """Get the usable exact-match fields in this index, including direct keywords."""
+        wanted = (*IDENTITY_FIELDS, *extra)
+        fields = [name for raw in wanted for name in (raw, raw + '.keyword')]
+        response = self.opensearch.field_caps(index=self.index, params={'fields': ','.join(fields)})
+        if response.get('_shards', {}).get('failed', 0) or response.get('failures'):
+            raise RuntimeError('OpenSearch returned incomplete field capabilities')
+        capabilities = response['fields']
+        paths = {}
+        for field in wanted:
+            for name in (field, field + '.keyword'):
+                types = capabilities.get(name, {})
+                if any(kind in ('keyword', 'constant_keyword') and definition.get('searchable')
+                       and not definition.get('non_searchable_indices')
+                       for kind, definition in types.items()):
+                    paths[field] = name
+                    break
+            if require_identity and field not in paths and any(
+                set(capabilities.get(name, ())) - {'object', 'nested'} for name in (field, field + '.keyword')
+            ):
+                raise RuntimeError(f'OpenSearch field {field} cannot be matched exactly')
+        if (require_identity and not set(IDENTITY_FIELDS).intersection(paths)
+                and self.search_ids({'match_all': {}})):
+            raise RuntimeError('The populated index has no searchable scraper identity fields')
+        return paths
+
+    def search_ids(self, query: dict, *, size: int = 1) -> list[str]:
+        response = self.opensearch.search(index=self.index, body={
+            'query': query, 'size': size, '_source': False,
+        })
+        if (response.get('timed_out') or response.get('terminated_early')
+                or response.get('_shards', {}).get('failed', 0)):
+            raise RuntimeError('OpenSearch returned incomplete search results')
+        return list(dict.fromkeys(hit['_id'] for hit in response['hits']['hits']))
+
+    def delete_visible(self, query: dict, *, check: Callable[[], None] = lambda: None) -> int:
+        """Delete up to one bounded window of matching hits, without relying on sorting by _id.
+
+        Exclude acknowledged IDs while the deletes are waiting for the next index refresh.
+        A caller requiring verification must repeat the search after that refresh.
+        """
+        removed: list[str] = []
+        while len(removed) < DELETE_WINDOW:
+            check()
+            unseen = {'bool': {'filter': [query], 'must_not': [{'ids': {'values': removed}}]}} if removed else query
+            batch = self.search_ids(unseen, size=min(PAGE, DELETE_WINDOW - len(removed)))
+            if not batch:
                 break
-            after = hits[-1]['sort']
-        if ids:
-            response = self.opensearch.bulk(
-                body=[{'delete': {'_index': self.index, '_id': i}} for i in ids])
-            failed = [item for item in response.get('items', [])
-                      if item.get('delete', {}).get('status') not in (200, 404)]
-            if failed:
-                raise RuntimeError(f'OpenSearch refused to delete {len(failed)} chunk(s): '
-                                   f'{failed[0]}')
-        return len(ids)
+            if set(batch).intersection(removed):
+                raise RuntimeError('OpenSearch returned a document excluded from the deletion query')
+            check()
+            response = self.opensearch.bulk(body=[{'delete': {'_index': self.index, '_id': i}} for i in batch])
+            items = response.get('items', [])
+            if len(items) != len(batch):
+                raise RuntimeError('OpenSearch returned an incomplete bulk deletion result')
+            for vector_id, item in zip(batch, items):
+                result = item.get('delete', {})
+                if (result.get('status') not in (200, 404) or result.get('error')
+                        or result.get('_id', vector_id) != vector_id):
+                    raise RuntimeError(f'OpenSearch refused to delete a matching chunk: {result}')
+            removed.extend(batch)
+        return len(removed)
+
+    def processed_uris(self, prefixes: Iterable[str], *, check: Callable[[], None]) -> set[str]:
+        """Find processed records even when the corresponding S3 objects are already gone."""
+        prefixes = tuple(prefixes)
+        if not prefixes:
+            return set()
+        names = {':p' + str(i): {'S': prefix} for i, prefix in enumerate(prefixes)}
+        begins_with = ' OR '.join(f'begins_with(s3_uri, {name})' for name in names)
+        pages = self.dynamodb.get_paginator('scan').paginate(
+            TableName=self.table, ConsistentRead=True, ProjectionExpression='s3_uri',
+            FilterExpression=begins_with, ExpressionAttributeValues=names,
+        )
+        uris = set()
+        for page in pages:
+            check()
+            uris.update(item['s3_uri']['S'] for item in page.get('Items', []))
+        return uris
+
+    def clear_processed(self, uris: Iterable[str], *, check: Callable[[], None] = lambda: None) -> None:
+        if self.table:
+            for uri in uris:
+                check()
+                self.dynamodb.delete_item(TableName=self.table, Key={'s3_uri': {'S': uri}})
 
 
 def opensearch_client(endpoint: str, region: str):

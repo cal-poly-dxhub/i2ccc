@@ -31,7 +31,8 @@ import re
 import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Optional, Protocol
+from pathlib import PurePosixPath
+from typing import Callable, Iterable, Optional, Protocol
 
 from botocore.exceptions import ClientError
 from requests.utils import requote_uri
@@ -46,6 +47,7 @@ PART_SIZE = 8 << 20                  # multipart upload part size (S3's minimum 
 LEFTOVER_AGE = timedelta(minutes=30)  # an unlisted object younger than this may be another
                                       # writer's, placed but not yet listed in its Record
 MEDIA_SUFFIXES = ('.mp4', '.webm', '.m4a', '.mp3', '.wav', '.flac')
+VIDEO_SUFFIXES = ('.mp4', '.webm')  # videos routed through the downstream video chunker
 _CONFLICT_CODES = {'PreconditionFailed', 'ConditionalRequestConflict', 'NoSuchKey', '412', '409'}
 
 
@@ -57,6 +59,17 @@ class Invalidator(Protocol):
 def file_id(object_key: str) -> str:
     """The scraper-file-id of the object at object_key: how its vectors are found again."""
     return hashlib.sha1(object_key.encode()).hexdigest()[:20]
+
+
+def split_video_parts(names: Iterable[str], originals: Iterable[str]) -> set[str]:
+    """Parts the ingest chunker places alongside an original, including older untagged parts."""
+    patterns = []
+    for name in originals:
+        suffix = PurePosixPath(name).suffix
+        if suffix.lower() in VIDEO_SUFFIXES:
+            stem = name[:-len(suffix)]
+            patterns.append(re.compile(re.escape(stem) + r'(?:_chunk_[0-9]{3,})+' + re.escape(suffix)))
+    return {name for name in names if any(pattern.fullmatch(name) for pattern in patterns)}
 
 
 def file_title(title: str, key: str) -> str:
@@ -190,10 +203,15 @@ class S3Store:
         check_key(record.key)
         current = self.get(record.key)
         check_expected(record.key, current, expected)   # before anything is placed
+        record.ingest_identity_since_creation = (current.ingest_identity_since_creation
+                                                 if current else expected is None)
         names = [self.file_name(record, suffix) for suffix, _ in files]
         old = list(current.files) if current else []
         listed = old + [n for n in names if n not in old] if keep_other_files else names
         dropped = [n for n in old if n not in listed]
+        if any(n.lower().endswith(VIDEO_SUFFIXES) for n in dropped):
+            candidates = (obj['Key'][len(self.prefix):] for obj in self._objects_under(record.key))
+            dropped.extend(sorted(split_video_parts(candidates, dropped) - set(listed)))
         # Same name means same content for the main file (its hash is in the name), not for
         # the others (e.g. captions fetched again).
         rewritten = [n for i, n in enumerate(names)
@@ -225,6 +243,7 @@ class S3Store:
         check_key(record.key)
         current = self.get(record.key)
         check_expected(record.key, current, expected)
+        record.ingest_identity_since_creation = bool(current and current.ingest_identity_since_creation)
         self._write_record(record, expected)
         if current is not None and current.files == record.files:
             self._refresh_metadata(current, record)
@@ -278,17 +297,38 @@ class S3Store:
             new = object_metadata(after, key)
             if new == object_metadata(before, key):
                 continue
-            head = self.client.head_object(Bucket=self.bucket, Key=key)
-            self.client.copy({'Bucket': self.bucket, 'Key': key}, self.bucket, key,
-                             ExtraArgs={'Metadata': new, 'MetadataDirective': 'REPLACE',
-                                        'ContentType': head.get('ContentType',
-                                                                'application/octet-stream')})
+            if not key.lower().endswith(VIDEO_SUFFIXES):
+                self._copy_metadata(key, new)
+                continue
+            present = {obj['Key'] for obj in self._objects_under(after.key)}
+            if key in present:  # the original is removed by ingestion after a successful split
+                self._copy_metadata(key, new)
+            for part in split_video_parts(present, (key,)):
+                head = self.client.head_object(Bucket=self.bucket, Key=part)
+                prior = head.get('Metadata', {})
+                if (prior.get('scraper-parent-file-id') == file_id(key) and prior.get('scraper-file-id')
+                        and 'relative-start-time' in prior):
+                    metadata = {**prior, **new, 'scraper-file-id': prior['scraper-file-id'],
+                                'relative-start-time': prior['relative-start-time']}
+                    self._copy_metadata(part, metadata, head=head)
 
-    def _objects_under(self, key: str) -> list[dict]:
+    def _copy_metadata(self, key: str, metadata: dict, *, head: Optional[dict] = None) -> None:
+        head = head or self.client.head_object(Bucket=self.bucket, Key=key)
+        self.client.copy({'Bucket': self.bucket, 'Key': key}, self.bucket, key,
+                         ExtraArgs={'Metadata': metadata, 'MetadataDirective': 'REPLACE',
+                                    'ContentType': head.get('ContentType', 'application/octet-stream')})
+
+    def document_prefix(self, key: str, *, quarantine: bool = False) -> str:
+        folder = f'{self.prefix}{check_key(key)}/'
+        return f'quarantine/{folder}' if quarantine else folder
+
+    def _objects_under(self, key: str, *, quarantine: bool = False,
+                       check: Callable[[], None] = lambda: None) -> list[dict]:
         objects = []
         paginator = self.client.get_paginator('list_objects_v2')
-        for page in paginator.paginate(Bucket=self.bucket,
-                                       Prefix=f'{self.prefix}{check_key(key)}/'):
+        prefix = self.document_prefix(key, quarantine=quarantine)
+        for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix):
+            check()
             objects += page.get('Contents', [])
         return objects
 
@@ -297,8 +337,9 @@ class S3Store:
         another writer's work in progress: what a write killed partway leaves behind."""
         cutoff = datetime.now(timezone.utc) - LEFTOVER_AGE
         listed = set(record.files)
-        stale = [obj['Key'][len(self.prefix):] for obj in self._objects_under(record.key)
-                 if obj['Key'][len(self.prefix):] not in listed and obj['LastModified'] < cutoff]
+        aged = {obj['Key'][len(self.prefix):] for obj in self._objects_under(record.key)
+                if obj['LastModified'] < cutoff}
+        stale = sorted(aged - listed - split_video_parts(aged, listed))
         if stale:
             self._invalidate(stale, strict=False)
             self._delete(stale)
