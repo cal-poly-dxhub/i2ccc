@@ -11,11 +11,11 @@ RUN dnf install -y tar gzip xz && \
     dnf clean all
 
 # Copy requirements and install Python dependencies
-COPY requirements.txt ${LAMBDA_TASK_ROOT}/
+COPY video_chunker/requirements.txt ${LAMBDA_TASK_ROOT}/
 RUN pip install --no-cache-dir -r ${LAMBDA_TASK_ROOT}/requirements.txt
 
 # Copy function code
-COPY chunk_video.py ${LAMBDA_TASK_ROOT}/
+COPY video_chunker/chunk_video.py writer_gate.py ${LAMBDA_TASK_ROOT}/
 
 # Set the CMD to your handler
 CMD [ "chunk_video.lambda_handler" ]

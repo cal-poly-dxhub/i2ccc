@@ -1,10 +1,12 @@
 """Admin API for the admin frontend: sources, their documents, rerun, delete and ingest."""
 
+import base64
+import binascii
 import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 import logging
-from time import sleep
+from time import sleep, time
 from typing import Any, Annotated
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
@@ -35,6 +37,7 @@ SCRAPER_MACHINE_ARN = os.environ["SCRAPER_MACHINE_ARN"]
 DOCUMENTS_TABLE = os.environ["DOCUMENTS_TABLE"]
 LOCK_TABLE = os.environ["LOCK_TABLE"]
 RUN_TABLE = os.environ["RUN_TABLE"]
+DELETIONS_TABLE = os.environ.get("DELETIONS_TABLE")
 ROOT_QUERY_GSI_NAME = os.environ["ROOT_QUERY_GSI_NAME"]
 # Children of a root, keyed on root_url and sorted by crawl_ts (docs/admin-table-design.md)
 CHILDREN_GSI_NAME = os.environ.get("CHILDREN_GSI_NAME", "sort_children_within_root")
@@ -51,6 +54,11 @@ BATCH_GET_LIMIT = 100
 DEFAULT_CRAWL_DEPTH = 1
 # Same key the ingestion state machine writes and the unlock lambda deletes
 LOCK_KEY = os.environ.get("LOCK_KEY", "ingest-lock")
+DELETE_QUEUE_SECONDS = 3600
+DELETE_RETENTION_SECONDS = 7 * 86400
+DELETE_ACTIVE = ("queued", "deleting")
+DELETE_FIELDS = ("delete_operation_id", "delete_status", "delete_message", "delete_deadline")
+DELETE_GENERATION = ("run_id", "crawl_ts", "updated_at", "list_key", "root_url", "item_status")
 
 # TODO: build from the ALLOWED_ORIGINS environment variable
 cors_config = CORSConfig(allow_origin="*")
@@ -82,12 +90,22 @@ def ingest_lock_held():
         Key={"PK": {"S": LOCK_KEY}},
         ConsistentRead=True,
     ).get("Item")
-    return True if lock else False
+    return bool(lock and "delete_owner" not in lock)
+
+
+def deletion_lock_held():
+    if not DELETIONS_TABLE:
+        return False
+    lock = ddb.get_item(TableName=LOCK_TABLE, Key={"PK": {"S": LOCK_KEY}}, ConsistentRead=True).get("Item", {})
+    return "delete_owner" in lock and int(lock.get("expires_at", {}).get("N", "0")) > int(time())
 
 
 @app.post("/ingest")
 def start_ingest():
     """Starts ingestion of all pending documents."""
+    if deletion_lock_held():
+        audit("start_ingest", "deletion_running")
+        return {"message": "Document deletion is in progress. Try again when it finishes."}, 409
     if ingest_lock_held():
         audit("start_ingest", "already_running")
         return {"message": "Ingestion already running, try again later"}, 409
@@ -149,6 +167,9 @@ def crawl_in_progress(url: str) -> bool:
 
 @app.post("/crawl")
 def start_crawl(request: Annotated[CrawlRequest, Body()]):
+    if deletion_lock_held():
+        audit("start_crawl", "deletion_running", url=request.url)
+        return {"message": "Document deletion is in progress. Try again when it finishes."}, 409
     if crawl_in_progress(request.url):
         audit("start_crawl", "already_running", url=request.url, depth=request.depth)
         return {"message": "A crawl of this URL is already running"}, 409
@@ -186,6 +207,9 @@ def retry_source(request: Annotated[RetryRequest, Body()]):
     if not root or root.get("list_key", {}).get("S") != "ROOT":
         audit("retry_source", "not_found", **asked)
         return {"message": "No source with this URL"}, 404
+    if deletion_lock_held() or deletion_active(root):
+        audit("retry_source", "deletion_running", **asked)
+        return {"message": "Document deletion is in progress. Try again when it finishes."}, 409
     if root.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS:
         audit("retry_source", "already_running", **asked)
         return {"message": "This source is already being crawled"}, 409
@@ -243,12 +267,16 @@ def claim_for_run(url: str, run_id: str) -> bool:
             TableName=DOCUMENTS_TABLE,
             Key={"item_url": {"S": url}},
             UpdateExpression="SET item_status = :busy, run_id = :run, updated_at = :now",
-            ConditionExpression="list_key = :root AND item_status <> :busy",
+            ConditionExpression=("list_key = :root AND item_status <> :busy" if not DELETIONS_TABLE else
+                                 "list_key = :root AND item_status <> :busy AND "
+                                 "(attribute_not_exists(delete_deadline) OR delete_deadline <= :epoch "
+                                 "OR delete_status = :failed)"),
             ExpressionAttributeValues={
                 ":busy": {"S": CRAWL_IN_PROGRESS},
                 ":run": {"S": run_id},
                 ":now": {"S": now_iso()},
                 ":root": {"S": "ROOT"},
+                **({":epoch": {"N": str(int(time()))}, ":failed": {"S": "delete_failed"}} if DELETIONS_TABLE else {}),
             },
         )
         return True
@@ -351,7 +379,7 @@ def ingest_progress():
         Key={"PK": {"S": LOCK_KEY}},
         ConsistentRead=True,
     ).get("Item")
-    if not lock:
+    if not lock or "delete_owner" in lock:
         return {"running": False, "progress": None}
 
     row = ddb.get_item(
@@ -374,6 +402,102 @@ def ingest_progress():
             "failed": count("failed"),
         },
     }
+
+
+class DeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    url: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_URL_LENGTH)]
+    root_url: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_URL_LENGTH)] | None = None
+    crawl_ts: Annotated[str, StringConstraints(min_length=1, max_length=64)] | None = None
+
+    @field_validator("url", "root_url")
+    @classmethod
+    def http_url(cls, url: str | None) -> str | None:
+        return CrawlRequest.http_url(url) if url is not None else None
+
+
+def deletion_active(row: dict) -> bool:
+    return (row.get("delete_status", {}).get("S") in DELETE_ACTIVE
+            and int(row.get("delete_deadline", {}).get("N", "0")) > int(time()))
+
+
+def operation_get(operation_id: str) -> dict:
+    return ddb.get_item(TableName=DELETIONS_TABLE, Key={"operation_id": {"S": operation_id}},
+                        ConsistentRead=True).get("Item", {})
+
+
+def operation_response(operation: dict) -> dict:
+    result = {field: operation[field]["S"] for field in ("operation_id", "url", "root_url", "status", "message")
+              if field in operation}
+    if result["status"] in DELETE_ACTIVE and int(operation["deadline"]["N"]) <= int(time()):
+        result.update(status="delete_failed", message="Deletion stopped before it could be verified. Try again.")
+    return result
+
+
+@app.post("/sources/delete")
+def request_delete(request: Annotated[DeleteRequest, Body()]):
+    """Reserve the current document and queue a cleanup atomically with its operation record."""
+    key = {"item_url": {"S": request.url}}
+    row = ddb.get_item(TableName=DOCUMENTS_TABLE, Key=key, ConsistentRead=True).get("Item")
+    is_root = request.root_url is None
+    if not row or (is_root and row.get("list_key", {}).get("S") != "ROOT") or (
+        not is_root and row.get("root_url", {}).get("S") != request.root_url
+    ):
+        return {"message": "This crawl document was not found."}, 404
+    if request.crawl_ts is not None and row.get("crawl_ts") != {"S": request.crawl_ts}:
+        return {"message": "The document changed since it was displayed. Refresh and try again."}, 409
+    if deletion_active(row):
+        operation_id = row["delete_operation_id"]["S"]
+        return {"operation_id": operation_id, "status": row["delete_status"]["S"]}, 202
+    if row.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS or ingest_lock_held() or deletion_lock_held():
+        audit("delete_document", "busy", url=request.url, root_url=request.root_url)
+        return {"message": "A crawl, ingestion, or deletion is active. Try again when it finishes."}, 409
+
+    operation_id = str(uuid.uuid4())
+    now = int(time())
+    deadline = {"N": str(now + DELETE_QUEUE_SECONDS)}
+    generation = {field: row[field] for field in DELETE_GENERATION if field in row}
+    operation = {"operation_id": {"S": operation_id}, "url": {"S": request.url}, "status": {"S": "queued"},
+                 "generation": {"M": generation}, "deadline": deadline,
+                 "expires_at": {"N": str(now + DELETE_RETENTION_SECONDS)}}
+    if not is_root:
+        operation["root_url"] = {"S": request.root_url}
+
+    names = {f"#g{i}": field for i, field in enumerate((*DELETE_GENERATION, "delete_operation_id"))}
+    values = {":operation": operation["operation_id"], ":queued": operation["status"], ":deadline": deadline}
+    checks = ["attribute_exists(item_url)"]
+    for i, (name, field) in enumerate(names.items()):
+        if field in row:
+            values[f":g{i}"] = row[field]
+            checks.append(f"{name} = :g{i}")
+        else:
+            checks.append(f"attribute_not_exists({name})")
+    try:
+        ddb.transact_write_items(TransactItems=[
+            {"Update": {"TableName": DOCUMENTS_TABLE, "Key": key,
+                        "UpdateExpression": "SET delete_operation_id = :operation, delete_status = :queued, "
+                                            "delete_deadline = :deadline REMOVE delete_message",
+                        "ConditionExpression": " AND ".join(checks), "ExpressionAttributeNames": names,
+                        "ExpressionAttributeValues": values}},
+            {"Put": {"TableName": DELETIONS_TABLE, "Item": operation,
+                     "ConditionExpression": "attribute_not_exists(operation_id)"}},
+        ])
+    except ddb.exceptions.TransactionCanceledException:
+        latest = ddb.get_item(TableName=DOCUMENTS_TABLE, Key=key, ConsistentRead=True).get("Item", {})
+        if deletion_active(latest) and latest.get("root_url") == row.get("root_url"):
+            return {"operation_id": latest["delete_operation_id"]["S"], "status": latest["delete_status"]["S"]}, 202
+        return {"message": "The document changed before deletion started. Refresh and try again."}, 409
+    audit("delete_document", "queued", url=request.url, root_url=request.root_url, operation_id=operation_id)
+    return {"operation_id": operation_id, "status": "queued"}, 202
+
+
+@app.get("/sources/delete/status")
+def deletion_status(operation_id: Annotated[str, Query(pattern=r"^[0-9a-f-]{36}$")]):
+    operation = operation_get(operation_id)
+    if not operation:
+        return {"message": "This deletion operation was not found."}, 404
+    return operation_response(operation)
 
 @app.get("/sources")
 def list_sources(
@@ -415,15 +539,21 @@ def list_sources(
     roots = result["Items"]
     # The root index orders runs by time. The configured depth lives on the base item.
     run_details = document_items([root["item_url"]["S"] for root in roots],
-                                 "item_url, list_key, crawl_ts, crawl_depth")
+                                 "item_url, list_key, crawl_ts, crawl_depth, " + ", ".join(DELETE_FIELDS),
+                                 consistent=bool(DELETIONS_TABLE))
+    if DELETIONS_TABLE:
+        roots = [root for root in roots if run_details.get(root["item_url"]["S"], {}).get("list_key") == {"S": "ROOT"}]
     with ThreadPoolExecutor(max_workers=CHILD_QUERY_WORKERS) as pool:
-        for root, (children, truncated) in zip(roots, pool.map(root_children, roots)):
+        for root, (children, truncated, continuation) in zip(roots, pool.map(root_children, roots)):
             details = run_details.get(root["item_url"]["S"], {})
-            if ("crawl_depth" in details and details.get("list_key") == root.get("list_key")
-                    and details.get("crawl_ts") == root.get("crawl_ts")):
-                root["crawl_depth"] = details["crawl_depth"]
+            if details.get("list_key") == root.get("list_key") and details.get("crawl_ts") == root.get("crawl_ts"):
+                if "crawl_depth" in details:
+                    root["crawl_depth"] = details["crawl_depth"]
+                add_delete_fields(root, details)
             root["children"] = children
             root["children_truncated"] = truncated
+            if continuation:
+                root["children_next_token"] = continuation
 
     return {
         "items": roots,
@@ -431,39 +561,96 @@ def list_sources(
     }
 
 
-def root_children(root: dict) -> tuple[list[dict], bool]:
+def root_children(root: dict) -> tuple[list[dict], bool, str | None]:
     """A root's children in discovery order, at most MAX_CHILDREN, and whether there were more.
 
     Every child that names this root as its root_url, including ones an earlier crawl found and
     the latest did not: their content is still stored and ingested.
     """
+    return children_page(root["item_url"]["S"], MAX_CHILDREN)
+
+
+CHILD_CURSOR_FIELDS = ("item_url", "root_url", "crawl_ts")
+
+
+def child_cursor(row: dict) -> str | None:
+    if not all(field in row for field in CHILD_CURSOR_FIELDS):
+        return None
+    cursor = {field: row[field]["S"] for field in CHILD_CURSOR_FIELDS}
+    encoded = json.dumps(cursor, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(encoded).decode().rstrip("=")
+
+
+def decode_child_cursor(token: str, url: str) -> dict:
+    try:
+        decoded = base64.b64decode(token + "=" * (-len(token) % 4), altchars=b"-_", validate=True)
+        data = json.loads(decoded)
+        if (not isinstance(data, dict) or set(data) != set(CHILD_CURSOR_FIELDS) or data.get("root_url") != url
+                or not all(isinstance(value, str) and value for value in data.values())):
+            raise ValueError("Invalid page token")
+        return {field: {"S": value} for field, value in data.items()}
+    except (binascii.Error, UnicodeError, ValueError) as exc:
+        raise ValueError("Invalid page token") from exc
+
+
+def add_delete_fields(row: dict, details: dict) -> None:
+    row.update({field: details[field] for field in DELETE_FIELDS if field in details})
+    if row.get("delete_status", {}).get("S") in DELETE_ACTIVE and not deletion_active(row):
+        row["delete_status"] = {"S": "delete_failed"}
+        row["delete_message"] = {"S": "Deletion stopped before it could be verified. Try again."}
+
+
+def children_page(url: str, limit: int, cursor: dict | None = None) -> tuple[list[dict], bool, str | None]:
     kwargs = {
         "TableName": DOCUMENTS_TABLE,
         "IndexName": CHILDREN_GSI_NAME,
         "KeyConditionExpression": "root_url = :root",
-        "ExpressionAttributeValues": {":root": root["item_url"]},
+        "ExpressionAttributeValues": {":root": {"S": url}},
         "ScanIndexForward": True,
     }
+    if cursor:
+        kwargs["ExclusiveStartKey"] = cursor
     children: list[dict] = []
     while True:
         # One extra item tells whether the list was cut short
-        page = ddb.query(**kwargs, Limit=MAX_CHILDREN + 1 - len(children))
+        page = ddb.query(**kwargs, Limit=limit + 1 - len(children))
         children += page["Items"]
-        if len(children) > MAX_CHILDREN or "LastEvaluatedKey" not in page:
+        if len(children) > limit or "LastEvaluatedKey" not in page:
             break
         kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
-    truncated = len(children) > MAX_CHILDREN
-    children = children[:MAX_CHILDREN]
-    # The existing GSI gives order and depth. Read parent links from the base table.
-    deeper = {child["item_url"]["S"]: child for child in children
-              if int(child.get("level", {}).get("N", "1")) > 1}
-    for url, item in document_items(list(deeper), "item_url, root_url, crawl_ts, parent_url").items():
-        child = deeper[url]
+    truncated = len(children) > limit
+    children = children[:limit]
+    continuation = child_cursor(children[-1]) if truncated else None
+    needs_base = {child["item_url"]["S"]: child for child in children
+                  if DELETIONS_TABLE or int(child.get("level", {}).get("N", "1")) > 1}
+    details = document_items(list(needs_base), "item_url, root_url, crawl_ts, parent_url, " + ", ".join(DELETE_FIELDS),
+                             consistent=bool(DELETIONS_TABLE))
+    for child_url, item in details.items():
+        child = needs_base[child_url]
         # The GSI can lag a recrawl or promotion to a new root.
-        if ("parent_url" in item and item.get("root_url") == child.get("root_url")
-                and item.get("crawl_ts") == child.get("crawl_ts")):
-            child["parent_url"] = item["parent_url"]
-    return children, truncated
+        if item.get("root_url") == child.get("root_url") and item.get("crawl_ts") == child.get("crawl_ts"):
+            if "parent_url" in item:
+                child["parent_url"] = item["parent_url"]
+            add_delete_fields(child, item)
+    if DELETIONS_TABLE:
+        children = [child for child in children
+                    if details.get(child["item_url"]["S"], {}).get("root_url") == {"S": url}]
+    return children, truncated, continuation
+
+
+@app.get("/sources/children")
+def list_children(url: Annotated[str, Query(min_length=1, max_length=MAX_URL_LENGTH)],
+                  limit: Annotated[int, Query(ge=1, le=MAX_CHILDREN)] = MAX_CHILDREN,
+                  page_token: Annotated[str, Query(max_length=12_000)] | None = None):
+    try:
+        cursor = decode_child_cursor(page_token, url) if page_token else None
+    except ValueError:
+        return {"message": "Invalid page_token"}, 400
+    root = ddb.get_item(TableName=DOCUMENTS_TABLE, Key={"item_url": {"S": url}}, ConsistentRead=True).get("Item", {})
+    if root.get("list_key") != {"S": "ROOT"}:
+        return {"message": "This crawl root was not found."}, 404
+    children, _, continuation = children_page(url, limit, cursor)
+    return {"items": children, "next_token": continuation}
 
 
 def lambda_handler(event: dict[str, Any], context: LambdaContext) -> dict[str, Any]:

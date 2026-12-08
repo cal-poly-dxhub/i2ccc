@@ -4,6 +4,7 @@ import os
 import time
 import boto3
 from botocore.exceptions import ClientError
+from writer_gate import lambda_writer
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -49,6 +50,7 @@ def mark_file_quarantined(s3_uri):
         pass
 
 
+@lambda_writer
 def lambda_handler(event, context):
     """
     Move a failed file to quarantine folder in S3.

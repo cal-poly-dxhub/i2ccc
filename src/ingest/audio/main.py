@@ -6,6 +6,7 @@ import time
 import boto3
 import requests
 from process_podcast import get_s3_metadata, process_transcript_and_add_to_opensearch
+from writer_gate import media_writer
 
 # Get DynamoDB table name from environment variable
 PROCESSED_FILES_TABLE = os.getenv("PROCESSED_FILES_TABLE")
@@ -87,7 +88,7 @@ def main(transcript_uri, media_file_uri, job_name, metadata):
         }
 
 
-if __name__ == "__main__":
+def run():
     step_function_input = os.environ.get("STEP_FUNCTION_INPUT")
 
     # Test event
@@ -122,3 +123,8 @@ if __name__ == "__main__":
     print(result)
 
     sys.exit(0 if result.get("statusCode") == 200 else 1)
+
+
+if __name__ == "__main__":
+    with media_writer():
+        run()

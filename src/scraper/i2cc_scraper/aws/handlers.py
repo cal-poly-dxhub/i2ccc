@@ -55,6 +55,7 @@ from ..url_classifier import classify_url
 from .documents import IN_PROGRESS, CrawlInProgress, DocumentsStore
 from .invalidate import IngestInvalidator, opensearch_client
 from .s3store import S3Store, read_json, write_json
+from .writer_gate import scraper_run_finished, scraper_writer
 
 log = logging.getLogger('i2cc_scraper.aws')
 
@@ -190,17 +191,20 @@ def _step(phase):
         @functools.wraps(fn)
         def invoke(event, lambda_context):
             run_id = _run_id(event)
-            try:
-                return fn(event, lambda_context)
-            except CrawlInProgress:
-                raise              # another run owns the root: nothing of ours to close
-            except Exception as exc:
-                documents = _documents()
-                url = (event.get('input') or {}).get('url') if phase == 'crawling' else event.get('url')
-                if documents and isinstance(url, str) and url.strip():
-                    documents.finish(url.strip(), run_id, failed=True, reason=phase,
-                                     error=str(exc))
-                raise
+            with scraper_writer(lambda_context, run_id, start=phase == 'crawling'):
+                try:
+                    result = fn(event, lambda_context)
+                except CrawlInProgress:
+                    raise          # another run owns the root: nothing of ours to close
+                except Exception as exc:
+                    documents = _documents()
+                    url = (event.get('input') or {}).get('url') if phase == 'crawling' else event.get('url')
+                    if documents and isinstance(url, str) and url.strip():
+                        documents.finish(url.strip(), run_id, failed=True, reason=phase, error=str(exc))
+                    raise
+                if phase == 'reporting':
+                    scraper_run_finished(run_id)
+                return result
         return invoke
     return decorate
 
@@ -317,6 +321,11 @@ def ingest(event: dict, lambda_context) -> dict:
     """One planned item: {"run_id", "url" (the crawl's root), "item"}. An item whose source
     reports it unchanged (same change marker, or the same SHA-256 once fetched) isn't stored again."""
     run_id = _run_id(event)
+    with scraper_writer(lambda_context, run_id):
+        return _ingest(event, lambda_context, run_id)
+
+
+def _ingest(event: dict, lambda_context, run_id: str) -> dict:
     store = _setup()[0]
     item = Source.of(event['item'])
     with _context(lambda_context, drive=True, progress=_reporter(_root_url(event), run_id)) as ctx:
@@ -367,6 +376,11 @@ def report(event: dict, lambda_context) -> dict:
 TERMINAL = ('SUCCEEDED', 'FAILED', 'TIMED_OUT', 'ABORTED')
 
 
+def delete(event: dict, lambda_context) -> None:
+    from .delete_worker import handler
+    handler(event, lambda_context)
+
+
 def execution_status(event: dict, lambda_context) -> None:
     """Close crawls whose execution ended without reporting it, including tasks killed mid-way.
 
@@ -375,6 +389,11 @@ def execution_status(event: dict, lambda_context) -> None:
     execution stopped from the console). An execution that succeeded has already finished its
     root in Report; finishing it again changes nothing.
     """
+    with scraper_writer(lambda_context):
+        _execution_status(event)
+
+
+def _execution_status(event: dict) -> None:
     documents = _documents()
     if documents is None:
         return
@@ -383,6 +402,7 @@ def execution_status(event: dict, lambda_context) -> None:
         documents.finish(_root_url(event), _run_id(event), failed=True,
                          reason=failure.get('Error', 'workflow_error'),
                          error=failure.get('Cause', ''))
+        scraper_run_finished(_run_id(event))
         return
     import boto3
     client = boto3.client('stepfunctions')
@@ -390,6 +410,8 @@ def execution_status(event: dict, lambda_context) -> None:
     if detail:
         _close(documents, detail['name'], detail['status'], detail.get('input'),
                detail.get('cause', ''), client, detail.get('executionArn', ''))
+        if detail['status'] in TERMINAL:
+            scraper_run_finished(detail['name'])
         return
     machine = os.environ['SCRAPER_STATE_MACHINE_ARN']
     for root in list(documents.roots(status=IN_PROGRESS)):
@@ -402,11 +424,13 @@ def execution_status(event: dict, lambda_context) -> None:
         except client.exceptions.ExecutionDoesNotExist:
             documents.finish(row['item_url'], row['run_id'], failed=True, reason='not_found',
                              error='The crawl\'s execution no longer exists.')
+            scraper_run_finished(row['run_id'])
             continue
         if state['status'] in TERMINAL:
             documents.finish(row['item_url'], row['run_id'],
                              failed=state['status'] != 'SUCCEEDED',
                              reason=state['status'].lower(), error=state.get('cause', ''))
+            scraper_run_finished(row['run_id'])
 
 
 def _close(documents, run_id, status, raw_input, cause, client, arn):

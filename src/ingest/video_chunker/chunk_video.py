@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import boto3
+from writer_gate import lambda_writer
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -110,6 +111,7 @@ def create_video_chunk(input_file, output_file, start_time, duration):
         raise
 
 
+@lambda_writer
 def lambda_handler(event, context):
     """
     Split a large video file into chunks and upload to S3.

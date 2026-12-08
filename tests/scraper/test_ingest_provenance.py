@@ -29,6 +29,8 @@ def load_processor(path):
 def s3(aws_backend, monkeypatch):
     monkeypatch.setenv("PROCESSED_FILES_TABLE", "processed")
     monkeypatch.delenv("SCRAPER_PREFIX", raising=False)
+    monkeypatch.delenv("LOCK_TABLE", raising=False)
+    monkeypatch.syspath_prepend(str(INGEST_DIR))
     aws_backend.s3.create_bucket(Bucket=BUCKET)
     return aws_backend.s3
 

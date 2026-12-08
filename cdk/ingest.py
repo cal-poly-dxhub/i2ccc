@@ -65,9 +65,11 @@ class RagIngest(Construct):
         step_function_timeout_hours: int,
         chunk_size: str,
         overlap: str,
+        scraper_prefix: str = "i2cc-scraper/",
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
+        ingest_code = str(PROJECT_ROOT / "src" / "ingest")
 
         #################################################################################
         # CDK FOR THE OPENSEARCH VECTOR DATABASE
@@ -344,8 +346,8 @@ class RagIngest(Construct):
             self,
             "RoutingLambda",
             runtime=lambda_.Runtime.PYTHON_3_13,
-            handler="routing_lambda.lambda_handler",
-            code=lambda_.Code.from_asset(str(PROJECT_ROOT / "src/ingest/routing")),
+            handler="routing.routing_lambda.lambda_handler",
+            code=lambda_.Code.from_asset(ingest_code),
             timeout=Duration.minutes(1),
             memory_size=1024,
             environment={
@@ -360,13 +362,14 @@ class RagIngest(Construct):
             runtime=lambda_.Runtime.PYTHON_3_13,
             handler="text_lambda.lambda_handler",
             code=lambda_.Code.from_asset(
-                str(PROJECT_ROOT / "src/ingest/text"),
+                ingest_code,
                 bundling=BundlingOptions(
                     image=lambda_.Runtime.PYTHON_3_13.bundling_image,
                     command=[
                         "bash",
                         "-c",
-                        "pip install -r requirements.txt -t /asset-output && cp -au . /asset-output",
+                        "pip install -r text/requirements.txt -t /asset-output "
+                        "&& cp text/*.py writer_gate.py /asset-output",
                     ],
                 ),
             ),
@@ -387,7 +390,8 @@ class RagIngest(Construct):
             self,
             "PDFProcessingLambda",
             code=lambda_.DockerImageCode.from_image_asset(
-                directory=str(PROJECT_ROOT / "src/ingest/pdf"),
+                directory=ingest_code,
+                file="pdf/Dockerfile",
                 asset_name="pdf-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
             ),
@@ -463,7 +467,8 @@ class RagIngest(Construct):
             self,
             "ChunkVideoLambda",
             code=lambda_.DockerImageCode.from_image_asset(
-                directory=str(PROJECT_ROOT / "src/ingest/video_chunker"),
+                directory=ingest_code,
+                file="video_chunker/Dockerfile",
                 asset_name="video-chunker-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
             ),
@@ -496,8 +501,8 @@ class RagIngest(Construct):
             self,
             "QuarantineFailedFileLambda",
             runtime=lambda_.Runtime.PYTHON_3_13,
-            handler="quarantine_failed_file.lambda_handler",
-            code=lambda_.Code.from_asset(str(PROJECT_ROOT / "src/ingest/video_chunker")),
+            handler="video_chunker.quarantine_failed_file.lambda_handler",
+            code=lambda_.Code.from_asset(ingest_code),
             timeout=Duration.minutes(1),
             memory_size=256,
             environment={
@@ -534,7 +539,8 @@ class RagIngest(Construct):
         video_container = video_task_definition.add_container(
             "VideoContainer",
             image=ecs.ContainerImage.from_asset(
-                directory=str(PROJECT_ROOT / "src/ingest/video"),
+                directory=ingest_code,
+                file="video/Dockerfile",
                 asset_name="video-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
             ),
@@ -564,7 +570,8 @@ class RagIngest(Construct):
         audio_container = audio_task_definition.add_container(
             "AudioContainer",
             image=ecs.ContainerImage.from_asset(
-                directory=str(PROJECT_ROOT / "src/ingest/audio"),
+                directory=ingest_code,
+                file="audio/Dockerfile",
                 asset_name="audio-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
             ),
@@ -593,8 +600,32 @@ class RagIngest(Construct):
                 name="PK", type=dynamodb.AttributeType.STRING
             ),
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            time_to_live_attribute="expires_at",
             removal_policy=RemovalPolicy.DESTROY,
         )
+
+        def writer_permissions(principal):
+            principal.add_to_policy(iam.PolicyStatement(
+                actions=["dynamodb:ConditionCheckItem"], resources=[lock_table.table_arn],
+                conditions={"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": [LOCK_KEY]},
+                            "Null": {"dynamodb:LeadingKeys": "false"}},
+            ))
+            principal.add_to_policy(iam.PolicyStatement(
+                actions=["dynamodb:PutItem", "dynamodb:DeleteItem"], resources=[lock_table.table_arn],
+                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["writer#ingest#*"]},
+                            "Null": {"dynamodb:LeadingKeys": "false"}},
+            ))
+
+        for fn in (routing_lambda, text_lambda, pdf_lambda, chunk_video_lambda, quarantine_lambda):
+            fn.add_environment("LOCK_TABLE", lock_table.table_name)
+            writer_permissions(fn.role)
+        for fn in (text_lambda, pdf_lambda, chunk_video_lambda):
+            fn.add_environment("SCRAPER_PREFIX", scraper_prefix)
+        for container in (audio_container, video_container):
+            container.add_environment("LOCK_TABLE", lock_table.table_name)
+            container.add_environment("SCRAPER_PREFIX", scraper_prefix)
+            container.add_environment("MEDIA_RUNTIME_SECONDS", str(step_function_timeout_hours * 3600))
+        writer_permissions(task_role)
 
         # One row per execution with its progress counters (total, completed, failed).
         # The unlock function sets expires_at when the execution ends.
@@ -673,7 +704,11 @@ class RagIngest(Construct):
                     sfn.JsonPath.string_at("$$.Execution.Id")
                 ),
             },
-            condition_expression="attribute_not_exists(PK)",
+            condition_expression="attribute_not_exists(PK) OR "
+                                 "(attribute_exists(delete_owner) AND delete_deadline <= :start)",
+            expression_attribute_values={
+                ":start": tasks.DynamoAttributeValue.from_string(sfn.JsonPath.string_at("$$.Execution.StartTime")),
+            },
             result_path=sfn.JsonPath.DISCARD,
         )
 

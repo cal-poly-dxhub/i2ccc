@@ -26,6 +26,7 @@ from aws_cdk import aws_events as events
 from aws_cdk import aws_events_targets as event_targets
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
+from aws_cdk import aws_lambda_event_sources as lambda_events
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_opensearchserverless as aoss
 from aws_cdk import aws_s3 as s3
@@ -67,6 +68,8 @@ class ScraperPipeline(Construct):
         opensearch_index_name: str,
         opensearch_collection_arn: str,
         opensearch_collection_name: str,
+        lock_table: dynamodb.ITable | None = None,
+        deletions_table: dynamodb.ITable | None = None,
         code_directory: str = "src/scraper",   # the Lambda image's build context
         google_credentials_secret: secretsmanager.ISecret | None = None,
         key_prefix: str = "i2cc-scraper/",
@@ -116,7 +119,9 @@ class ScraperPipeline(Construct):
                 "DOCUMENTS_TABLE": documents_table.table_name,
                 "I2CC_ALLOWED_START_DOMAINS": ",".join(allowed_start_domains),
             })
-            if step in ("crawl", "ingest"):
+            if lock_table is not None:
+                environment["LOCK_TABLE"] = lock_table.table_name
+            if step in ("crawl", "ingest", "delete"):
                 environment.update(PROCESSED_FILES_TABLE=processed_files_table.table_name,
                                    OPENSEARCH_ENDPOINT=opensearch_endpoint,
                                    INDEX_NAME=opensearch_index_name)
@@ -155,6 +160,24 @@ class ScraperPipeline(Construct):
                              ephemeral_storage_size=Size.gibibytes(10))
         report_fn = function("ReportFunction", "report", 512)
         failure_fn = function("FailureFunction", "execution_status", 512, storage=False)
+
+        def writer_permissions(fn):
+            if lock_table is None:
+                return
+            fn.add_to_role_policy(iam.PolicyStatement(
+                actions=["dynamodb:ConditionCheckItem"], resources=[lock_table.table_arn],
+                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["ingest-lock", "scraper-run#*"]},
+                            "Null": {"dynamodb:LeadingKeys": "false"}},
+            ))
+            fn.add_to_role_policy(iam.PolicyStatement(
+                actions=["dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"],
+                resources=[lock_table.table_arn],
+                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["writer#scraper#*", "scraper-run#*"]},
+                            "Null": {"dynamodb:LeadingKeys": "false"}},
+            ))
+
+        for fn in (crawl_fn, plan_fn, ingest_fn, report_fn, failure_fn):
+            writer_permissions(fn)
 
         # Runtime policy baseline: IAM Policy Autopilot; resources and optional API
         # permissions narrowed per handler (see the README's permissions section).
@@ -240,6 +263,50 @@ class ScraperPipeline(Construct):
                 if google_credentials_secret.encryption_key is not None:
                     google_credentials_secret.encryption_key.grant_decrypt(fn)
 
+        search_principals = [crawl_fn.role.role_arn, ingest_fn.role.role_arn]
+        if deletions_table is not None:
+            if lock_table is None:
+                raise ValueError("Document deletion requires the shared writer lock table")
+            worker = function("DocumentDeletionWorker", "delete", 1024, reserved_concurrent_executions=1)
+            worker.add_environment("DELETIONS_TABLE", deletions_table.table_name)
+            worker.add_event_source(lambda_events.DynamoEventSource(
+                deletions_table, starting_position=lambda_.StartingPosition.TRIM_HORIZON,
+                batch_size=1, retry_attempts=2, max_record_age=Duration.hours(1),
+                filters=[lambda_.FilterCriteria.filter({"eventName": ["INSERT"]})],
+            ))
+            worker.add_to_role_policy(iam.PolicyStatement(
+                actions=["dynamodb:GetItem", "dynamodb:UpdateItem"], resources=[deletions_table.table_arn],
+            ))
+            worker.add_to_role_policy(iam.PolicyStatement(
+                actions=["dynamodb:GetItem", "dynamodb:Scan", "dynamodb:UpdateItem", "dynamodb:DeleteItem"],
+                resources=[documents_table.table_arn],
+            ))
+            worker.add_to_role_policy(iam.PolicyStatement(actions=["dynamodb:Scan"], resources=[lock_table.table_arn]))
+            worker.add_to_role_policy(iam.PolicyStatement(
+                actions=["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:ConditionCheckItem"],
+                resources=[lock_table.table_arn],
+                conditions={"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["ingest-lock"]},
+                            "Null": {"dynamodb:LeadingKeys": "false"}},
+            ))
+
+            removable = [*content, *("quarantine/" + pattern for pattern in content)]
+            objects(worker, ["s3:DeleteObject"], removable)
+            list_prefixes(worker, removable)
+            records = [pattern + ".metadata.json" for pattern in content]
+            objects(worker, ["s3:GetObject", "s3:DeleteObject"], records, metadata)
+            list_prefixes(worker, records, metadata)
+            worker.add_to_role_policy(iam.PolicyStatement(actions=["dynamodb:Scan"],
+                                                           resources=[processed_files_table.table_arn]))
+            worker.add_to_role_policy(iam.PolicyStatement(
+                actions=["dynamodb:DeleteItem"], resources=[processed_files_table.table_arn],
+                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": [
+                    f"s3://{bucket.bucket_name}/{pattern}" for pattern in removable]},
+                    "Null": {"dynamodb:LeadingKeys": "false"}},
+            ))
+            worker.add_to_role_policy(iam.PolicyStatement(actions=["aoss:APIAccessAll"],
+                                                           resources=[opensearch_collection_arn]))
+            search_principals.append(worker.role.role_arn)
+
         # IAM APIAccessAll is a required collection gate, not an index permission.
         # The separate data policy grants only search + document cleanup on this index.
         aoss.CfnAccessPolicy(
@@ -248,7 +315,7 @@ class ScraperPipeline(Construct):
                 "Rules": [{"ResourceType": "index",
                            "Resource": [f"index/{opensearch_collection_name}/{opensearch_index_name}"],
                            "Permission": ["aoss:ReadDocument", "aoss:WriteDocument"]}],
-                "Principal": [crawl_fn.role.role_arn, ingest_fn.role.role_arn],
+                "Principal": search_principals,
             }]),
         )
 
@@ -338,6 +405,7 @@ class ScraperPipeline(Construct):
         # Closes crawls whose execution ended without Report running (a timeout, an abort, a task
         # killed mid-way), from execution events and a schedule that catches lost events.
         reconcile_fn = function("ReconcileFunction", "execution_status", 512, storage=False)
+        writer_permissions(reconcile_fn)
         documents_access(reconcile_fn, indexes=["query_all_roots", "sort_children_within_root"])
         reconcile_fn.add_environment("SCRAPER_STATE_MACHINE_ARN",
                                      self.state_machine.state_machine_arn)

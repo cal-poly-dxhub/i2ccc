@@ -753,6 +753,10 @@ one of `crawl_into_store`, `expand`, `ingest`, returning `asdict(...)`.
   belong to the target. Reconcile them using trusted source records or rebuild the affected index
   from attributable inputs with the current processors. A video title alone is insufficient
   because different inputs can produce identical part names.
+- **Deletion rollout.** Let running crawls and ingestion executions finish and confirm their
+  media tasks have stopped before rolling out the deletion worker. The updated workflows use
+  shared writer reservations. A stopped workflow can still have an in-flight Lambda or media
+  task, so deletion also checks actual writer reservations before it touches storage.
 - **Captions after the window.** A recording still without captions 14 days after download
   is no longer checked (`--force` re-fetches it).
 - **Pages are always re-fetched** (internet2.edu offers no cheap change check); only the

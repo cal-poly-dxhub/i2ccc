@@ -15,6 +15,7 @@ from langchain_aws import BedrockEmbeddings
 from opensearch_utils import bulk_add_to_opensearch, create_document
 from table_tools import extract_table_content, get_table_base64_from_pdf
 from textractor.data.text_linearization_config import TextLinearizationConfig
+from writer_gate import lambda_writer
 
 config = Config(read_timeout=600, retries=dict(max_attempts=5))
 
@@ -745,6 +746,7 @@ def get_s3_metadata(s3_uri):
     return metadata
 
 
+@lambda_writer
 def lambda_handler(event, context):
     """Lambda handler for PDF processing"""
     try:

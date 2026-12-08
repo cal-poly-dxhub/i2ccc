@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 from opensearch_utils import bulk_add_to_opensearch, create_document
+from writer_gate import lambda_writer
 
 REGION = os.getenv("AWS_REGION")
 OPENSEARCH_ENDPOINT = os.getenv("OPENSEARCH_ENDPOINT")
@@ -201,6 +202,7 @@ def mark_file_processed(s3_uri):
         print(f"Error marking file as processed: {str(e)}")
 
 
+@lambda_writer
 def lambda_handler(event, context):
     try:
         s3_uri = event["s3_uri"]

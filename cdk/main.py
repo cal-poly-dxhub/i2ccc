@@ -61,6 +61,7 @@ class RagChatbotStack(Stack):
         export_retention_days: int = None,
         # Email(s) for Bedrock model lifecycle alerts - one address or a list
         model_lifecycle_notification_email: str | list[str] = None,
+        scraper_prefix: str = "i2cc-scraper/",
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -77,6 +78,7 @@ class RagChatbotStack(Stack):
             step_function_timeout_hours=step_function_timeout_hours,
             chunk_size=chunk_size,
             overlap=overlap,
+            scraper_prefix=scraper_prefix,
         )
 
         # Create WAF WebACL before CloudFront (must be in us-east-1 for CloudFront scope)
@@ -157,15 +159,10 @@ class RagChatbotStack(Stack):
             "AdminApi",
             user_pool=auth.user_pool,
             allowed_origins=[f"https://{admin_stack.public_domain_name}"],
-            input_assets_bucket=ingest_stack.input_assets_bucket,
-            processed_files_table=ingest_stack.processed_files_table,
             lock_table=ingest_stack.lock_table,
             run_table=ingest_stack.run_table,
             ingestion_state_machine=ingest_stack.state_machine,
             scraper_state_machine=scraper_state_machine,
-            opensearch_endpoint=ingest_stack.opensearch_endpoint,
-            opensearch_index_name=opensearch_index_name,
-            opensearch_collection_arn=ingest_stack.collection_arn,
             function_name=admin_function_name,
         )
 
@@ -197,7 +194,10 @@ class RagChatbotStack(Stack):
             opensearch_collection_name=opensearch_collection_name,
             # The scraper reports each crawl into the admin dashboard's documents table
             documents_table=admin_api.documents_table,
+            deletions_table=admin_api.deletions_table,
+            lock_table=ingest_stack.lock_table,
             state_machine_name=scraper_state_machine_name,
+            key_prefix=scraper_prefix,
         )
 
         # Weekly Excel export of conversations, emailed as a download link so

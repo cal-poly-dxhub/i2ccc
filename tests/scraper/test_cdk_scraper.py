@@ -84,6 +84,7 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
         platform_classifier_prompt='Test prompt', document_filter_prompt='Test prompt',
         config_path='config.yaml.example', max_concurrency=3, step_function_timeout_hours=24,
         chunk_size='20000', overlap='0.1', docs_retrieved=20, docs_after_falloff=20,
+        scraper_prefix='custom/scraper/',
         cognito_domain_prefix='i2ccc-synth-test', dev_user_email='synth@example.invalid',
         env=cdk.Environment(account='000000000000', region='us-east-1'),
     )
@@ -121,6 +122,39 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
         }},
     })
     resources = template.to_json()['Resources']
+    template.has_resource_properties('AWS::Lambda::Function', {
+        'ImageConfig': {'Command': ['i2cc_scraper.aws.handlers.delete']},
+        'ReservedConcurrentExecutions': 1,
+        'Environment': {'Variables': {
+            'SCRAPER_PREFIX': 'custom/scraper/',
+            'LOCK_TABLE': stack.resolve(ingest.lock_table.table_name),
+            'DELETIONS_TABLE': stack.resolve(admin.deletions_table.table_name),
+        }},
+    })
+    template.has_resource_properties('AWS::Lambda::EventSourceMapping', {
+        'BatchSize': 1, 'StartingPosition': 'TRIM_HORIZON',
+        'FilterCriteria': {'Filters': [{'Pattern': '{"eventName":["INSERT"]}'}]},
+    })
+    template.has_resource_properties('AWS::DynamoDB::Table', {
+        'KeySchema': [{'AttributeName': 'operation_id', 'KeyType': 'HASH'}],
+        'StreamSpecification': {'StreamViewType': 'KEYS_ONLY'},
+    })
+    template.has_resource_properties('AWS::Lambda::Function', {
+        'Handler': 'text_lambda.lambda_handler', 'Environment': {'Variables': {
+            'SCRAPER_PREFIX': 'custom/scraper/', 'LOCK_TABLE': stack.resolve(ingest.lock_table.table_name),
+        }},
+    })
+    routes = {key: resource['Properties']['PathPart'] for key, resource in resources.items()
+              if resource['Type'] == 'AWS::ApiGateway::Resource'}
+    for name, method in (('delete', 'POST'), ('status', 'GET'), ('children', 'GET')):
+        assert any(resource['Properties'].get('AuthorizationType') == 'COGNITO_USER_POOLS'
+                   and resource['Properties'].get('HttpMethod') == method
+                   and routes.get(resource['Properties'].get('ResourceId', {}).get('Ref')) == name
+                   for resource in resources.values() if resource['Type'] == 'AWS::ApiGateway::Method')
+    worker_policies = json.dumps({key: resource['Properties'] for key, resource in resources.items()
+                                  if resource['Type'] == 'AWS::IAM::Policy' and 'DocumentDeletionWorker' in key})
+    assert 'quarantine/custom/scraper/' in worker_policies and '/data/' not in worker_policies
+    assert 'custom/scraper/pages/*.metadata.json' in worker_policies
     for name, resource in resources.items():
         if resource['Type'] == 'AWS::IAM::Policy' and not name.startswith('Scraper'):
             assert 'ScraperMetadataBucket' not in json.dumps(resource['Properties'])

@@ -4,7 +4,7 @@ import pytest
 from botocore.exceptions import ClientError, ConnectTimeoutError, ParamValidationError
 import json
 
-import handler  # env vars and sys.path are set in conftest.py
+import handler  # loaded with isolated settings by conftest.py
 
 
 def post_ingest():
