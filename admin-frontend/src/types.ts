@@ -28,6 +28,8 @@ export interface Child {
   addedAt: string; // crawl_ts, ISO timestamp
   /** Links from the root: 1 = linked directly from it. */
   level: number;
+  /** The page that discovered this URL, if recorded. */
+  parentUrl?: string;
 }
 
 /** A root item from GET /sources: a URL a crawl was started from. */

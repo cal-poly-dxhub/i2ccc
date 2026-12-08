@@ -268,6 +268,24 @@ def test_sources_include_each_roots_children():
     assert body["items"] == [with_children("a", a_kids), with_children("b")]
 
 
+def test_sources_add_saved_parents_to_deep_children_without_reordering_them():
+    direct = child("a/1", "a")
+    deep = {**child("a/2", "a"), "level": {"N": "2"}, "crawl_ts": {"S": "now"}}
+    legacy = {**deep, "item_url": {"S": "a/legacy"}}
+    stale = {**deep, "item_url": {"S": "a/stale"}}
+    kids = [direct, deep, legacy, stale]
+    linked = {**deep, "parent_url": direct["item_url"]}
+    updated = {**stale, "crawl_ts": {"S": "later"}, "parent_url": direct["item_url"]}
+    fake = FakeChildren({"a": [row.copy() for row in kids]})
+    fake.batch_get_item = MagicMock(return_value={"Responses": {handler.DOCUMENTS_TABLE: [updated, legacy, linked]}})
+    with patch.object(handler, "paginator", FakePaginator([item("a")])):
+        body = json.loads(get_sources(children=fake)["body"])
+
+    assert body["items"] == [with_children("a", [direct, linked, legacy, stale])]
+    request = fake.batch_get_item.call_args.kwargs["RequestItems"][handler.DOCUMENTS_TABLE]
+    assert request["Keys"] == [{"item_url": row["item_url"]} for row in kids[1:]]
+
+
 def test_children_query_uses_the_root_url_index_in_discovery_order():
     fake = FakeChildren()
     with patch.object(handler, "paginator", FakePaginator([item("a")])):

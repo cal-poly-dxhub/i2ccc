@@ -31,6 +31,31 @@ function childSummary(source: Source) {
   return `${n} document${count === 1 && !source.childrenTruncated ? '' : 's'} found${crawling ? ' so far' : ''}`;
 }
 
+function groupChildren(source: Source) {
+  const byUrl = new Map(source.children.map((child) => [child.url, child]));
+  const byParent = new Map<string, Child[]>();
+  const depthGroups = new Map<number, string>();
+  for (const child of source.children) {
+    const parent = child.parentUrl ? byUrl.get(child.parentUrl) : undefined;
+    let parentId = source.id;
+    if (parent && parent.level === child.level - 1) {
+      parentId = parent.id;
+    } else if (child.level > 1) {
+      // Older or truncated results can still be collapsed by their recorded depth.
+      parentId = `depth:${source.id}:${child.level}`;
+      depthGroups.set(child.level, parentId);
+    }
+    const siblings = byParent.get(parentId);
+    if (siblings) siblings.push(child);
+    else byParent.set(parentId, [child]);
+  }
+  return { byParent, depthGroups: [...depthGroups].sort(([a], [b]) => a - b) };
+}
+
+function documentToggleText(count: number, open: boolean) {
+  return `${open ? 'Hide' : 'Show'} ${count} document${count === 1 ? '' : 's'}`;
+}
+
 export default function SourcesTable({
   sources,
   page,
@@ -51,7 +76,7 @@ export default function SourcesTable({
       setSending(null);
     }
   };
-  // Roots start collapsed; keyed by URL, so polling and paging keep what is open
+  // Rows start collapsed. Keyed by URL, so polling and paging keep what is open.
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const toggle = (id: string) =>
     setExpanded((prev) => {
@@ -71,7 +96,7 @@ export default function SourcesTable({
         <table className="w-full border-collapse text-sm">
           <thead>
             <tr className="border-b border-[var(--color-border)] text-left text-[0.7rem] uppercase tracking-wider text-[var(--color-text-muted)]">
-              <th className="w-[52%] px-5 py-3 font-semibold">Source</th>
+              <th scope="col" className="w-[52%] min-w-64 px-5 py-3 font-semibold">Source</th>
               <th className="w-[14%] px-5 py-3 font-semibold">Type</th>
               <th className="w-[14%] px-5 py-3 font-semibold">Added</th>
               <th className="w-[20%] px-5 py-3 font-semibold">Status</th>
@@ -86,24 +111,45 @@ export default function SourcesTable({
               const retryable = source.children.filter((c) => c.status === 'crawl_failed').length;
               // No retries while it crawls, or while a retry of it is starting
               const locked = source.status === 'crawl_in_progress' || sending?.source === source.id;
+              const tree = open ? groupChildren(source) : undefined;
+              const renderChildren = (parentId: string, ancestorLines: boolean[] = []): ReactNode =>
+                tree?.byParent.get(parentId)?.map((child, i, siblings) => {
+                  const last = i === siblings.length - 1;
+                  const childCount = tree.byParent.get(child.id)?.length ?? 0;
+                  const childOpen = childCount > 0 && expanded.has(child.id);
+                  const key = `${source.id} ${child.id}`;
+                  return (
+                    <Fragment key={child.id}>
+                      <ChildRow
+                        child={child}
+                        ancestorLines={ancestorLines}
+                        last={last}
+                        childCount={childCount}
+                        open={childOpen}
+                        onToggle={() => toggle(child.id)}
+                        retry={
+                          <RetryButton
+                            label={FAILED_CHILD.includes(child.status) ? `Retry ${child.title}` : `Fetch ${child.title} again`}
+                            disabled={locked}
+                            busy={sending?.key === key}
+                            onClick={() => send(key, source, { items: [child.url] })}
+                          />
+                        }
+                      />
+                      {childOpen && renderChildren(child.id, [...ancestorLines, !last])}
+                    </Fragment>
+                  );
+                });
               return (
                 <Fragment key={source.id}>
                   <tr className="border-b border-[var(--color-border-soft)]">
                     <td className="px-5 py-3.5">
                       <div className="flex items-start gap-1.5">
-                        {hasChildren ? (
-                          <button
-                            type="button"
-                            className="row-toggle"
-                            aria-expanded={open}
-                            aria-label={`${open ? 'Hide' : 'Show'} documents found under ${source.title}`}
-                            onClick={() => toggle(source.id)}
-                          >
-                            <ChevronRight size={14} aria-hidden="true" className={open ? 'rotate-90' : ''} />
-                          </button>
-                        ) : (
-                          <span className="row-toggle-spacer" aria-hidden="true" />
-                        )}
+                        <RowToggle
+                          label={`${open ? 'Hide' : 'Show'} documents found under ${source.title}`}
+                          open={open}
+                          onToggle={hasChildren ? () => toggle(source.id) : undefined}
+                        />
                         <div className="min-w-0">
                           <span className="font-semibold">{source.title}</span>
                           {summary && (
@@ -141,22 +187,36 @@ export default function SourcesTable({
                       </div>
                     </td>
                   </tr>
-                  {open && source.children.map((child, i) => (
-                    <ChildRow
-                      key={child.id}
-                      child={child}
-                      last={i === source.children.length - 1}
-                      retry={
-                        // Any child can be fetched again on its own, failed or not
-                        <RetryButton
-                          label={FAILED_CHILD.includes(child.status) ? `Retry ${child.title}` : `Fetch ${child.title} again`}
-                          disabled={locked}
-                          busy={sending?.key === `${source.id} ${child.id}`}
-                          onClick={() => send(`${source.id} ${child.id}`, source, { items: [child.url] })}
-                        />
-                      }
-                    />
-                  ))}
+                  {renderChildren(source.id)}
+                  {tree?.depthGroups.map(([depth, id]) => {
+                    const groupOpen = expanded.has(id);
+                    const action = documentToggleText(tree.byParent.get(id)?.length ?? 0, groupOpen);
+                    return (
+                      <Fragment key={id}>
+                        <tr className="border-b border-[var(--color-border-soft)]">
+                          <td className="px-5 py-2.5">
+                            <div className="child-indent">
+                              <span className="tree" aria-hidden="true" />
+                              <div className="min-w-0">
+                                <RowToggle
+                                  label={`${action} at depth ${depth} with no parent shown for ${source.title}`}
+                                  open={groupOpen}
+                                  onToggle={() => toggle(id)}
+                                >
+                                  <span className="min-w-0">
+                                    Depth {depth} · Parent unavailable
+                                    <span className="ml-2 inline-block text-xs text-[var(--color-text-secondary)]">{action}</span>
+                                  </span>
+                                </RowToggle>
+                              </div>
+                            </div>
+                          </td>
+                          <td colSpan={3} />
+                        </tr>
+                        {groupOpen && renderChildren(id, [false])}
+                      </Fragment>
+                    );
+                  })}
                   {open && source.childrenTruncated && (
                     <tr className="border-b border-[var(--color-border-soft)]">
                       <td colSpan={4} className="py-2.5 pl-16 pr-5 text-xs text-[var(--color-text-secondary)]">
@@ -360,15 +420,59 @@ function RetryButton({
   return <Tooltip text={disabled || busy ? undefined : tooltip} className="ml-auto" centered>{renderButton}</Tooltip>;
 }
 
-function ChildRow({ child, last, retry }: { child: Child; last: boolean; retry: ReactNode }) {
+function RowToggle({ label, open, onToggle, children }: {
+  label: string;
+  open: boolean;
+  onToggle?: () => void;
+  children?: ReactNode;
+}) {
+  if (!onToggle) return <span className="row-toggle-spacer" aria-hidden="true" />;
+  return (
+    <button
+      type="button"
+      className={children ? 'row-toggle row-toggle-labeled' : 'row-toggle'}
+      aria-expanded={open}
+      aria-label={label}
+      onClick={onToggle}
+    >
+      <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center" aria-hidden="true">
+        <ChevronRight size={14} className={open ? 'rotate-90' : ''} />
+      </span>
+      {children}
+    </button>
+  );
+}
+
+function ChildRow({ child, ancestorLines, last, childCount, open, onToggle, retry }: {
+  child: Child;
+  ancestorLines: boolean[];
+  last: boolean;
+  childCount: number;
+  open: boolean;
+  onToggle: () => void;
+  retry: ReactNode;
+}) {
+  const action = documentToggleText(childCount, open);
   return (
     <tr className={`child-row ${last ? 'border-b border-[var(--color-border)]' : 'border-b border-[var(--color-border-soft)]'}`}>
       <td className="py-2.5 pl-5 pr-5">
         <div className="child-indent">
-          <span className={`tree${last ? ' tree-last' : ''}`} aria-hidden="true" />
+          {ancestorLines.map((continues, depth) => (
+            <span key={depth} className={continues ? 'tree tree-guide' : 'tree'} aria-hidden="true" />
+          ))}
+          <span className={`tree tree-branch${last ? ' tree-last' : ''}`} aria-hidden="true" />
           <div className="min-w-0">
-            <span>{child.title}</span>
-            <div className="mt-0.5 break-all font-mono text-xs text-[var(--color-text-secondary)]">{child.url}</div>
+            {childCount > 0 ? (
+              <RowToggle label={`${action} found under ${child.title}`} open={open} onToggle={onToggle}>
+                <span className="min-w-0">
+                  <span>{child.title}</span>
+                  <span className="ml-2 text-xs text-[var(--color-text-secondary)]">{action}</span>
+                </span>
+              </RowToggle>
+            ) : (
+              <div className="ml-[1.625rem]">{child.title}</div>
+            )}
+            <div className="mt-0.5 ml-[1.625rem] break-all font-mono text-xs text-[var(--color-text-secondary)]">{child.url}</div>
           </div>
         </div>
       </td>

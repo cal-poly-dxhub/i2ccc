@@ -1,7 +1,7 @@
 """The admin dashboard's documents table (docs/admin-table-design.md): one row per URL.
 
     root   item_url, title, crawl_ts, item_status, item_type, level=0, list_key="ROOT"
-    child  item_url, title, crawl_ts, item_status, item_type, level, root_url
+    child  item_url, title, crawl_ts, item_status, item_type, level, root_url, parent_url
 
 Every row also carries what the scraper needs to stay correct and to skip unchanged work:
 run_id (the crawl that last owned it), content_sha256 and source_version (the stored file's
@@ -178,7 +178,7 @@ class DocumentsStore:
             sets['crawl_depth'] = depth
         claimed = self._update(
             url, sets,
-            remove=('root_url', 'error_reason', 'error_message', 'finished_at'),
+            remove=('root_url', 'parent_url', 'error_reason', 'error_message', 'finished_at'),
             condition='attribute_not_exists(item_url) OR item_status <> :busy OR run_id = :run',
             values={':busy': IN_PROGRESS, ':run': run_id})
         if not claimed:
@@ -247,13 +247,16 @@ class DocumentsProgress:
     def __init__(self, store: DocumentsStore, root_url: str, run_id: str):
         self.store, self.root, self.run = store, root_url, run_id
         self.levels: dict[str, int] = {root_url: 0}
+        self.parents: dict[str, str] = {}
         self.folders: set[str] = set()
         # Added to the depths the crawler reports, which count from where that crawl started:
         # a retry crawls from a child, whose level under the root this is
         self.depth_offset = 0
 
-    def note_level(self, url: str, level: int) -> None:
+    def note_level(self, url: str, level: int, *, parent: str = '') -> None:
         self.levels.setdefault(url, int(level))
+        if parent:
+            self.parents.setdefault(url, parent)
 
     # --- discovery -----------------------------------------------------------------------------
 
@@ -263,17 +266,23 @@ class DocumentsProgress:
                 self._own(url, {'item_type': item_type(kind, url), **({'title': title} if title else {})})
             return
         level = self._level(url, parent, depth)
+        # Folders have no rows, so their files attach to the page that linked the folder.
+        if parent in self.folders:
+            parent = self.parents.get(parent, '')
+        self.note_level(url, level, parent=parent)
         if kind == 'folder' or is_folder_url(url):
             self.folders.add(url)
-            self.levels.setdefault(url, level)
             self._forget_folder(url)
             return
-        self.levels.setdefault(url, level)
         now = self.store.now()
+        sets = {'root_url': self.root, 'level': self.levels[url], 'crawl_ts': now,
+                'item_status': IN_PROGRESS, 'item_type': item_type(kind, url),
+                'run_id': self.run, 'updated_at': now, 'title': title or url}
+        # A retry starts at the child without a referrer. Keep its saved parent in that case.
+        if url in self.parents:
+            sets['parent_url'] = self.parents[url]
         created = self.store._update(
-            url, {'root_url': self.root, 'level': self.levels[url], 'crawl_ts': now,
-                  'item_status': IN_PROGRESS, 'item_type': item_type(kind, url),
-                  'run_id': self.run, 'updated_at': now, 'title': title or url},
+            url, sets,
             remove=('error_reason', 'error_message'),
             # New to the table, or this root's own row from an earlier crawl.
             condition='attribute_not_exists(item_url) OR (root_url = :root AND run_id <> :run)',

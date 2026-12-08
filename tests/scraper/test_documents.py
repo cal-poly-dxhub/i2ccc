@@ -147,8 +147,8 @@ def test_children_record_root_level_type_title_and_outcome(documents, clock):
     progress.discovered(PAGE, 'page', parent=ROOT, title='Day 2', depth=1)
     progress.discovered(PDF, 'file', parent=PAGE, title='Agenda', depth=2)
     pdf = documents.get(PDF)
-    assert {k: pdf[k] for k in ('root_url', 'level', 'item_status', 'item_type', 'title')} == {
-        'root_url': ROOT, 'level': 2, 'item_status': 'crawl_in_progress', 'item_type': 'pdf',
+    assert {k: pdf[k] for k in ('root_url', 'parent_url', 'level', 'item_status', 'item_type', 'title')} == {
+        'root_url': ROOT, 'parent_url': PAGE, 'level': 2, 'item_status': 'crawl_in_progress', 'item_type': 'pdf',
         'title': 'Agenda'}
     assert 'list_key' not in pdf and ISO_MS.fullmatch(pdf['crawl_ts'])
     progress.content(PDF, 'checking')                            # still in progress
@@ -200,13 +200,14 @@ def test_folders_have_no_rows_and_their_files_sit_one_level_below_the_linking_pa
     crawl.discovered(FOLDER, 'google_drive', parent=PAGE, title='Slides', depth=2)
     assert documents.get(FOLDER) is None                        # a folder by its address
     plan = documents.reporter(ROOT, 'r')                        # a separate Lambda
-    plan.note_level(FOLDER, 2)
+    plan.note_level(FOLDER, 2, parent=PAGE)
     plan.discovered(FOLDER, 'folder', title='Slides')
     plan.discovered(IN_FOLDER, 'google_drive', parent=FOLDER, title='Deck')
     plan.discovered(SUB, 'folder', parent=FOLDER, title='Day 2')
     plan.discovered(IN_SUB, 'google_drive', parent=SUB, title='Notes')
     assert documents.get(SUB) is None
     assert documents.get(IN_FOLDER)['level'] == documents.get(IN_SUB)['level'] == 2
+    assert documents.get(IN_FOLDER)['parent_url'] == documents.get(IN_SUB)['parent_url'] == PAGE
     plan.content(FOLDER, 'failed', reason='listing_error')      # nothing to write for a folder
     assert documents.get(FOLDER) is None
 
@@ -279,7 +280,7 @@ def test_a_changed_shared_url_updates_its_status_and_hash_but_not_its_owner(docu
     after = documents.get(PDF)
     assert (after['content_sha256'], after['source_version'], after['item_status']) == (
         '2' * 64, 'etag="v2"', 'crawl_success')
-    for field in ('root_url', 'level', 'crawl_ts', 'run_id', 'title'):
+    for field in ('root_url', 'parent_url', 'level', 'crawl_ts', 'run_id', 'title'):
         assert after[field] == before[field], field
     other.content(PDF, 'failed', error='gone', reason='not_found')
     assert documents.get(PDF)['item_status'] == 'crawl_failed'

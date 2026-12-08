@@ -423,6 +423,11 @@ def test_a_retried_page_is_crawled_as_deep_as_before_and_its_finds_get_their_lev
     assert (children[sub]['item_status'], children[sub]['level']) == ('crawl_success', 1)
     assert (children[deep]['item_status'], children[deep]['level']) == ('crawl_success', 2)
     assert children[deep]['root_url'] == root_url
+    assert children[sub]['parent_url'] == root_url
+    assert children[deep]['parent_url'] == sub
+
+    run_input({'url': root_url, 'retry': [deep]}, 'run-3')
+    assert env.documents.get(deep)['parent_url'] == sub
 
 
 def test_a_retry_that_fails_again_leaves_the_item_failed(env, site, fake_yt_dlp):

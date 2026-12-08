@@ -4,6 +4,7 @@ import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 import logging
+from time import sleep
 from typing import Any, Annotated
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
@@ -46,6 +47,7 @@ MAX_URL_LENGTH = 2048
 CRAWL_IN_PROGRESS = "crawl_in_progress"
 CRAWL_FAILED = "crawl_failed"
 MAX_RETRY_ITEMS = 100
+BATCH_GET_LIMIT = 100
 DEFAULT_CRAWL_DEPTH = 1
 # Same key the ingestion state machine writes and the unlock lambda deletes
 LOCK_KEY = os.environ.get("LOCK_KEY", "ingest-lock")
@@ -279,20 +281,33 @@ def release_claim(url: str, run_id: str, before: dict) -> None:
 
 def child_items(root_url: str, urls: list[str]) -> list[str]:
     """The urls that are root_url's children, in the order given."""
-    keys = [{"item_url": {"S": u}} for u in urls]
-    found: dict[str, dict] = {}
-    while keys:
-        response = ddb.batch_get_item(
-            RequestItems={DOCUMENTS_TABLE: {
-                "Keys": keys,
-                "ConsistentRead": True,
-                "ProjectionExpression": "item_url, root_url",
-            }}
-        )
-        for row in response.get("Responses", {}).get(DOCUMENTS_TABLE, []):
-            found[row["item_url"]["S"]] = row
-        keys = response.get("UnprocessedKeys", {}).get(DOCUMENTS_TABLE, {}).get("Keys", [])
+    found = document_items(urls, "item_url, root_url", consistent=True)
     return [u for u in urls if u in found and found[u].get("root_url", {}).get("S") == root_url]
+
+
+def document_items(urls: list[str], projection: str, *, consistent: bool = False) -> dict[str, dict]:
+    """Get projected documents from the base table, keyed by URL."""
+    found: dict[str, dict] = {}
+    for start in range(0, len(urls), BATCH_GET_LIMIT):
+        keys = [{"item_url": {"S": url}} for url in urls[start:start + BATCH_GET_LIMIT]]
+        for delay in (0, 0.025, 0.05, 0.1, 0.2, 0.4):
+            if delay:
+                sleep(delay)
+            response = ddb.batch_get_item(
+                RequestItems={DOCUMENTS_TABLE: {
+                    "Keys": keys,
+                    "ConsistentRead": consistent,
+                    "ProjectionExpression": projection,
+                }}
+            )
+            for row in response.get("Responses", {}).get(DOCUMENTS_TABLE, []):
+                found[row["item_url"]["S"]] = row
+            keys = response.get("UnprocessedKeys", {}).get(DOCUMENTS_TABLE, {}).get("Keys", [])
+            if not keys:
+                break
+        if keys:
+            raise RuntimeError("DynamoDB did not process all document keys")
+    return found
 
 
 def all_children(root_url: str):
@@ -427,11 +442,21 @@ def root_children(root: dict) -> tuple[list[dict], bool]:
         # One extra item tells whether the list was cut short
         page = ddb.query(**kwargs, Limit=MAX_CHILDREN + 1 - len(children))
         children += page["Items"]
-        if len(children) > MAX_CHILDREN:
-            return children[:MAX_CHILDREN], True
-        if "LastEvaluatedKey" not in page:
-            return children, False
+        if len(children) > MAX_CHILDREN or "LastEvaluatedKey" not in page:
+            break
         kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+    truncated = len(children) > MAX_CHILDREN
+    children = children[:MAX_CHILDREN]
+    # The existing GSI gives order and depth. Read parent links from the base table.
+    deeper = {child["item_url"]["S"]: child for child in children
+              if int(child.get("level", {}).get("N", "1")) > 1}
+    for url, item in document_items(list(deeper), "item_url, root_url, crawl_ts, parent_url").items():
+        child = deeper[url]
+        # The GSI can lag a recrawl or promotion to a new root.
+        if ("parent_url" in item and item.get("root_url") == child.get("root_url")
+                and item.get("crawl_ts") == child.get("crawl_ts")):
+            child["parent_url"] = item["parent_url"]
+    return children, truncated
 
 
 def lambda_handler(event: dict[str, Any], context: LambdaContext) -> dict[str, Any]:

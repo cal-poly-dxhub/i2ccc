@@ -51,6 +51,7 @@ function toChild(item: DdbItem): Child {
     status: str(item, 'item_status') as Child['status'],
     addedAt: str(item, 'crawl_ts'),
     level: Number(item.level?.N ?? 1),
+    parentUrl: item.parent_url?.S,
   };
 }
 

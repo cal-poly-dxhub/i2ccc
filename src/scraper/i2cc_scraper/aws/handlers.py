@@ -278,9 +278,9 @@ def plan(event: dict, lambda_context) -> dict:
     store = _setup()[0]
     found = read_json(store.client, store.metadata_bucket, _run_key(store, run_id, 'crawl.json'))
     progress = _reporter(found['url'], run_id)
-    if hasattr(progress, 'note_level'):        # each asset's depth: a folder's files share it
+    if hasattr(progress, 'note_level'):        # a folder's files share its depth and linking page
         for asset in found['assets']:
-            progress.note_level(asset['url'], asset['depth'])
+            progress.note_level(asset['url'], asset['depth'], parent=asset.get('found_on') or '')
     items, failures = [], []
     with _context(lambda_context, drive=True, progress=progress) as ctx:
         for asset in dedupe(found['assets'], ctx.options):
