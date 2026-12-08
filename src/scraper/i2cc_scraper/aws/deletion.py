@@ -10,7 +10,8 @@ from ..downloader.commit import store_keys_for_url
 from ..scraper import url_key
 from ..store import Record
 from ..url_classifier import asset_id
-from .invalidate import IDENTITY_FIELDS, VISIBILITY_DELAY, IngestInvalidator, identity_query, wait_for_visibility
+from .invalidate import (IDENTITY_FIELDS, STORE_KEY_FIELDS, VISIBILITY_DELAY, IngestInvalidator,
+                         identity_query, wait_for_visibility)
 from .s3store import S3Store, VIDEO_SUFFIXES, _ascii, file_id
 
 AUDIO_SUFFIXES = ('.mp3', '.wav', '.m4a', '.flac')
@@ -84,7 +85,8 @@ def _resolve(store: S3Store, invalidator: IngestInvalidator, row: dict, *,
     for key in keys:
         target = _collect(store, invalidator, key, check=check, inventory=inventory)
         if (key == known or target.record is not None or target.objects or target.processed
-                or invalidator.search_ids(identity_query(store_key=key, paths=paths))):
+                or (any(field in paths for field in STORE_KEY_FIELDS)
+                    and invalidator.search_ids(identity_query(store_key=key, paths=paths)))):
             targets.append(target)
     if len(targets) > 1:
         raise DeletionConflict('Both a page and a file match this document')
@@ -103,10 +105,10 @@ def _check_alias(target: Target, row: dict, other_rows: Iterable[dict], *, check
             raise DeletionConflict('Another dashboard document shares this stored content')
 
 
-def _legacy_source_filter(url: str, record: Record | None, paths: dict[str, str]) -> dict:
+def _legacy_source_filter(url: str, record: Record | None, paths: dict[str, str], *, include_unknown: bool = True) -> dict:
     fields = [paths[name] for name in SOURCE_FIELDS if name in paths]
     if not fields:
-        return {'match_all': {}}
+        return {'match_all' if include_unknown else 'match_none': {}}
     candidates = {url, url_key(url)}
     if record:
         candidates.add(record.source_url)
@@ -118,8 +120,9 @@ def _legacy_source_filter(url: str, record: Record | None, paths: dict[str, str]
     encoded = {_ascii(requote_uri(value)) for value in candidates}
     candidates.update(encoded)
     candidates.update(value.replace('=', '-').replace('?', '') for value in encoded)
-    criteria = [{'bool': {'must_not': [{'exists': {'field': field}} for field in fields]}}]
-    criteria += [{'terms': {field: sorted(candidates)}} for field in fields]
+    criteria = [{'terms': {field: sorted(candidates)}} for field in fields]
+    if include_unknown:
+        criteria.append({'bool': {'must_not': [{'exists': {'field': field}} for field in fields]}})
     identity = asset_id(url)
     if identity:
         # Older citations can use a different URL for the same service's asset ID.
@@ -178,9 +181,31 @@ def _check_legacy(invalidator: IngestInvalidator, row: dict, target: Target | No
 def _lookup(store: S3Store, invalidator: IngestInvalidator, row: dict, *, other_rows: Iterable[dict],
             check: Callable[[], None], allow_unpublished: bool,
             inventory: set[str] | None) -> tuple[Target | None, dict[str, str]]:
+    from opensearchpy.exceptions import NotFoundError
+
     check()
-    paths = invalidator.exact_paths(('type', *SOURCE_FIELDS), require_identity=True, allow_unpublished=allow_unpublished)
+    no_recorded_save = (row.get('item_status') == 'crawl_failed'
+                        and not any(field in row for field in ('store_key', 'content_sha256',
+                                                               'ingest_identity_since_creation', 'source_version')))
+    try:
+        paths = invalidator.exact_paths(('type', *SOURCE_FIELDS), require_identity=True)
+    except NotFoundError as exc:
+        if no_recorded_save and exc.error == 'index_not_found_exception':
+            if _resolve(store, invalidator, row, paths={}, check=check, inventory=inventory) is None:
+                return None, {}
+        raise
     target = _resolve(store, invalidator, row, paths=paths, check=check, inventory=inventory)
+    if target is None and no_recorded_save and row.get('tracked_with_ingest_ids'):
+        # This row has never reported a save. Both candidate keys were checked for
+        # records, files, processed entries and passages. Still respect a matching
+        # citation, including one from before the dashboard row existed.
+        source = _legacy_source_filter(row['item_url'], None, paths, include_unknown=False)
+        if any(field in paths for field in SOURCE_FIELDS) and invalidator.search_ids(source):
+            raise DeletionConflict('Search entries cite this failed document and require reconciliation')
+        return None, paths
+    if (not allow_unpublished and not set(IDENTITY_FIELDS).intersection(paths)
+            and invalidator.search_ids({'match_all': {}})):
+        raise RuntimeError('The populated index has no searchable scraper identity fields')
     if target is not None:
         _check_alias(target, row, other_rows, check=check)
     _check_legacy(invalidator, row, target, paths=paths, check=check, allow_unpublished=allow_unpublished)

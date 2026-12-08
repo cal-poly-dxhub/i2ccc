@@ -553,6 +553,29 @@ def test_empty_index_and_no_content_row_can_be_removed(deletion):
         run({'item_url': 'https://internet2.edu/', 'item_type': 'page'})
 
 
+def test_failed_crawl_with_partial_upload_cleans_up_by_file_id(deletion):
+    store, search, index, cached, run = deletion
+    url = 'https://example.org/partial.pdf'
+    key, = store_keys_for_url(url)
+    name = store.object_key(f'{key}/aaaaaaaaaaaa/Talk.pdf')
+    put(store, name)
+    cached(name)
+    search.docs['chunk'] = {'type': 'pdf', 'metadata.scraper-file-id': file_id(name)}
+    row = {'item_url': url, 'item_type': 'pdf', 'item_status': 'crawl_failed', 'tracked_with_ingest_ids': True}
+    assert run(row) == key
+    assert not search.docs and not store._objects_under(key)
+    assert not index.processed_uris([f's3://{store.bucket}/'], check=lambda: None)
+
+
+def test_failed_recrawl_preserves_legacy_guard_for_previous_save(deletion):
+    _, search, _, _, run = deletion
+    search.docs['legacy'] = {'type': 'video'}
+    with pytest.raises(LegacyVideoUnresolved):
+        run({'item_url': 'https://example.org/old.mp4', 'item_status': 'crawl_failed', 'item_type': 'video',
+             'tracked_with_ingest_ids': True, 'content_sha256': 'a' * 64})
+    assert not search.batches
+
+
 def test_partial_search_cannot_complete_deletion(deletion):
     store, search, _, _, run = deletion
     url = 'https://example.org/Talk.pdf'

@@ -76,8 +76,7 @@ class IngestInvalidator:
                 log.info('Removed %d indexed chunks of %s', removed, s3_uri)
         self.clear_processed((s3_uri,), check=self.check)
 
-    def exact_paths(self, extra: Iterable[str] = (), *, require_identity: bool = False,
-                    allow_unpublished: bool = False) -> dict[str, str]:
+    def exact_paths(self, extra: Iterable[str] = (), *, require_identity: bool = False) -> dict[str, str]:
         """Get the usable exact-match fields in this index, including direct keywords."""
         wanted = (*IDENTITY_FIELDS, *extra)
         fields = [name for raw in wanted for name in (raw, raw + '.keyword')]
@@ -98,9 +97,6 @@ class IngestInvalidator:
                 set(capabilities.get(name, ())) - {'object', 'nested'} for name in (field, field + '.keyword')
             ):
                 raise RuntimeError(f'OpenSearch field {field} cannot be matched exactly')
-        if (require_identity and not allow_unpublished and not set(IDENTITY_FIELDS).intersection(paths)
-                and self.search_ids({'match_all': {}})):
-            raise RuntimeError('The populated index has no searchable scraper identity fields')
         return paths
 
     def search_ids(self, query: dict, *, size: int = 1) -> list[str]:

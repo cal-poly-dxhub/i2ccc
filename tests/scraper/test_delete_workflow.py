@@ -370,6 +370,50 @@ def submit_group(request, *urls, request_id=None):
     return result
 
 
+def test_delete_failed_crawls_without_a_save_keeps_other_search_entries(workflow):
+    worker, documents, _, request = workflow
+    documents.claim_root(ROOT, 'failed-run')
+    progress = documents.reporter(ROOT, 'failed-run')
+    urls = [ROOT + '/never-saved.pdf', ROOT + '/cited.pdf']
+    for url in urls:
+        progress.discovered(url, 'file', parent=ROOT, depth=1)
+        progress.content(url, 'failed', reason='fetch_error')
+    documents.finish(ROOT, 'failed-run')
+    search = Search({'anonymous': {'type': 'pdf'},
+                     'cited': {'type': 'pdf', 'metadata.source-url': urls[1]}})
+    # An index populated only by earlier ingest versions.
+    search.capabilities = {k: v for k, v in search.capabilities.items() if 'scraper-' not in k}
+    worker.invalidator.opensearch = search
+    job = submit_group(request, *urls)['operation_id']
+    worker.run(job, CTX)
+    deleted, unresolved = status(request, job)['items']
+    assert deleted['status'] == 'deleted' and deleted['message'] == VERIFIED_EMPTY_MESSAGE
+    assert unresolved['status'] == 'delete_failed' and documents.get(urls[1])
+    assert documents.get(urls[0]) is None and documents.get(ROOT)
+    assert set(search.docs) == {'anonymous', 'cited'} and not search.batches
+
+
+@pytest.mark.parametrize('error, expected', [('index_not_found_exception', 'deleted'),
+                                             ('not_found', 'delete_failed')])
+def test_delete_failed_root_before_index_creation(workflow, monkeypatch, error, expected):
+    from opensearchpy.exceptions import NotFoundError
+
+    worker, documents, _, request = workflow
+    url = 'https://example.org/failed'
+    documents.claim_root(url, 'failed-run')
+    documents.finish(url, 'failed-run', failed=True)
+
+    def missing(**kwargs):
+        raise NotFoundError(404, error, {})
+
+    for method in ('field_caps', 'search'):
+        monkeypatch.setattr(worker.invalidator.opensearch, method, missing)
+    job = submit(request, url)
+    worker.run(job, CTX)
+    assert status(request, job)['status'] == expected
+    assert (documents.get(url) is None) == (expected == 'deleted')
+
+
 def test_group_keeps_per_document_results_across_failures_and_replays(workflow, monkeypatch):
     worker, documents, ddb, request = workflow
     missing = ROOT + '/missing'
