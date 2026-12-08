@@ -106,7 +106,8 @@ export default function SourcesTable({
             {sources.map((source) => {
               const hasChildren = source.children.length > 0;
               const open = hasChildren && expanded.has(source.id);
-              const summary = childSummary(source);
+              const depth = source.crawlDepth === undefined ? '' : `Depth ${source.crawlDepth}`;
+              const summary = [depth, childSummary(source)].filter(Boolean).join(' · ');
               const failed = source.children.filter((c) => FAILED_CHILD.includes(c.status)).length;
               const retryable = source.children.filter((c) => c.status === 'crawl_failed').length;
               // No retries while it crawls, or while a retry of it is starting

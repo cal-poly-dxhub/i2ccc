@@ -413,8 +413,15 @@ def list_sources(
         raise
 
     roots = result["Items"]
+    # The root index orders runs by time. The configured depth lives on the base item.
+    run_details = document_items([root["item_url"]["S"] for root in roots],
+                                 "item_url, list_key, crawl_ts, crawl_depth")
     with ThreadPoolExecutor(max_workers=CHILD_QUERY_WORKERS) as pool:
         for root, (children, truncated) in zip(roots, pool.map(root_children, roots)):
+            details = run_details.get(root["item_url"]["S"], {})
+            if ("crawl_depth" in details and details.get("list_key") == root.get("list_key")
+                    and details.get("crawl_ts") == root.get("crawl_ts")):
+                root["crawl_depth"] = details["crawl_depth"]
             root["children"] = children
             root["children_truncated"] = truncated
 

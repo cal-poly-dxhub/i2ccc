@@ -57,6 +57,7 @@ function toChild(item: DdbItem): Child {
 
 function toSource(item: RootItem): Source {
   const url = str(item, 'item_url');
+  const depth = item.crawl_depth?.N;
   return {
     id: url,
     url,
@@ -64,6 +65,7 @@ function toSource(item: RootItem): Source {
     type: str(item, 'item_type') as Source['type'],
     status: str(item, 'item_status') as Source['status'],
     addedAt: str(item, 'crawl_ts'),
+    crawlDepth: depth === undefined ? undefined : Number(depth),
     children: (item.children ?? []).map(toChild),
     childrenTruncated: item.children_truncated ?? false,
   };

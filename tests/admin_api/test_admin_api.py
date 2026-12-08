@@ -138,6 +138,9 @@ class FakeChildren:
             page["LastEvaluatedKey"] = {"offset": end}
         return page
 
+    def batch_get_item(self, RequestItems):
+        return {"Responses": {}}
+
 
 def get_sources(query=None, children=None):
     fake = children if isinstance(children, FakeChildren) else FakeChildren(children)
@@ -268,6 +271,25 @@ def test_sources_include_each_roots_children():
     assert body["items"] == [with_children("a", a_kids), with_children("b")]
 
 
+def test_sources_include_the_configured_depth_for_the_indexed_run():
+    root = {**item("a"), "list_key": {"S": "ROOT"}, "crawl_ts": {"S": "now"}}
+    legacy = {**root, **item("legacy")}
+    stale = {**root, **item("stale")}
+    rows = [
+        {**root, "crawl_depth": {"N": "0"}},
+        legacy,
+        {**stale, "crawl_ts": {"S": "later"}, "crawl_depth": {"N": "3"}},
+    ]
+    fake = FakeChildren()
+    fake.batch_get_item = MagicMock(return_value={"Responses": {handler.DOCUMENTS_TABLE: rows}})
+    with patch.object(handler, "paginator", FakePaginator([root.copy(), legacy.copy(), stale.copy()])):
+        body = json.loads(get_sources(children=fake)["body"])
+
+    assert body["items"][0]["crawl_depth"] == {"N": "0"}
+    assert all("crawl_depth" not in entry for entry in body["items"][1:])
+    fake.batch_get_item.assert_called_once()
+
+
 def test_sources_add_saved_parents_to_deep_children_without_reordering_them():
     direct = child("a/1", "a")
     deep = {**child("a/2", "a"), "level": {"N": "2"}, "crawl_ts": {"S": "now"}}
@@ -277,7 +299,10 @@ def test_sources_add_saved_parents_to_deep_children_without_reordering_them():
     linked = {**deep, "parent_url": direct["item_url"]}
     updated = {**stale, "crawl_ts": {"S": "later"}, "parent_url": direct["item_url"]}
     fake = FakeChildren({"a": [row.copy() for row in kids]})
-    fake.batch_get_item = MagicMock(return_value={"Responses": {handler.DOCUMENTS_TABLE: [updated, legacy, linked]}})
+    fake.batch_get_item = MagicMock(side_effect=[
+        {"Responses": {}},
+        {"Responses": {handler.DOCUMENTS_TABLE: [updated, legacy, linked]}},
+    ])
     with patch.object(handler, "paginator", FakePaginator([item("a")])):
         body = json.loads(get_sources(children=fake)["body"])
 

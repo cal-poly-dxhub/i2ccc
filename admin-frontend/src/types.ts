@@ -41,6 +41,8 @@ export interface Source {
   type: SourceType;
   status: SourceStatus;
   addedAt: string; // crawl_ts, ISO timestamp
+  /** Configured depth of the crawl, when recorded. */
+  crawlDepth?: number;
   /** Everything found under this root, oldest first. */
   children: Child[];
   /** True if the server returned only the first of more children. */

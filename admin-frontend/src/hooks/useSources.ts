@@ -194,7 +194,9 @@ export function useSources(enabled: boolean) {
         setData((prev) =>
           prev && {
             ...prev,
-            sources: prev.sources.map((s) => (s.id === source.id ? { ...s, status: 'crawl_in_progress' } : s)),
+            sources: prev.sources.map((s) => s.id === source.id
+              ? { ...s, status: 'crawl_in_progress', crawlDepth: result.mode === 'recrawl' ? result.depth : s.crawlDepth }
+              : s),
           },
         );
         setNotice({ text: retryMessage(source, result, options), tone: 'success' });
