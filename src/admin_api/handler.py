@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+import hashlib
 import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -59,6 +60,10 @@ DELETE_RETENTION_SECONDS = 7 * 86400
 DELETE_ACTIVE = ("queued", "deleting")
 DELETE_FIELDS = ("delete_operation_id", "delete_status", "delete_message", "delete_deadline")
 DELETE_GENERATION = ("run_id", "crawl_ts", "updated_at", "list_key", "root_url", "item_status")
+MAX_DELETE_ITEMS = 25
+DELETE_NOT_FOUND = "This crawl document was not found."
+DELETE_CHANGED = "The document changed since it was displayed. Refresh and try again."
+DELETE_STOPPED = "Deletion stopped before it could be verified. Try again."
 
 # TODO: build from the ALLOWED_ORIGINS environment variable
 cors_config = CORSConfig(allow_origin="*")
@@ -414,7 +419,25 @@ class DeleteRequest(BaseModel):
     @field_validator("url", "root_url")
     @classmethod
     def http_url(cls, url: str | None) -> str | None:
-        return CrawlRequest.http_url(url) if url is not None else None
+        if url is not None:
+            if len(url.encode("utf-8")) > MAX_URL_LENGTH:
+                raise ValueError(f"URL exceeds {MAX_URL_LENGTH} bytes")
+            return CrawlRequest.http_url(url)
+        return None
+
+
+class GroupDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: Annotated[list[DeleteRequest], Field(min_length=1, max_length=MAX_DELETE_ITEMS)]
+    request_id: uuid.UUID | None = None
+
+    @field_validator("items")
+    @classmethod
+    def unique_urls(cls, items: list[DeleteRequest]) -> list[DeleteRequest]:
+        if len({item.url for item in items}) != len(items):
+            raise ValueError("Each URL can be selected only once")
+        return items
 
 
 def deletion_active(row: dict) -> bool:
@@ -430,42 +453,47 @@ def operation_get(operation_id: str) -> dict:
 def operation_response(operation: dict) -> dict:
     result = {field: operation[field]["S"] for field in ("operation_id", "url", "root_url", "status", "message")
               if field in operation}
-    if result["status"] in DELETE_ACTIVE and int(operation["deadline"]["N"]) <= int(time()):
-        result.update(status="delete_failed", message="Deletion stopped before it could be verified. Try again.")
+    expired = result["status"] in DELETE_ACTIVE and int(operation["deadline"]["N"]) <= int(time())
+    if "url" not in operation:
+        result["items"] = []
+        for entry in operation["members"]["L"]:
+            member = entry["M"]
+            response = {field: member[field]["S"] for field in
+                        ("url", "root_url", "status", "message", "existing_operation_id") if field in member}
+            if expired and response["status"] in DELETE_ACTIVE:
+                response.update(status="delete_failed", message=DELETE_STOPPED)
+            result["items"].append(response)
+        statuses = {item["status"] for item in result["items"]}
+        if statuses.isdisjoint(DELETE_ACTIVE):
+            result["status"] = "deleted" if statuses == {"deleted"} else "delete_failed"
+    elif expired:
+        result.update(status="delete_failed", message=DELETE_STOPPED)
     return result
 
 
-@app.post("/sources/delete")
-def request_delete(request: Annotated[DeleteRequest, Body()]):
-    """Reserve the current document and queue a cleanup atomically with its operation record."""
-    key = {"item_url": {"S": request.url}}
-    row = ddb.get_item(TableName=DOCUMENTS_TABLE, Key=key, ConsistentRead=True).get("Item")
-    is_root = request.root_url is None
-    if not row or (is_root and row.get("list_key", {}).get("S") != "ROOT") or (
-        not is_root and row.get("root_url", {}).get("S") != request.root_url
+def delete_snapshot_error(request: DeleteRequest, row: dict) -> tuple[str, int] | None:
+    if not row or (request.root_url is None and row.get("list_key") != {"S": "ROOT"}) or (
+        request.root_url is not None and row.get("root_url") != {"S": request.root_url}
     ):
-        return {"message": "This crawl document was not found."}, 404
+        return DELETE_NOT_FOUND, 404
     if request.crawl_ts is not None and row.get("crawl_ts") != {"S": request.crawl_ts}:
-        return {"message": "The document changed since it was displayed. Refresh and try again."}, 409
-    if deletion_active(row):
-        operation_id = row["delete_operation_id"]["S"]
-        return {"operation_id": operation_id, "status": row["delete_status"]["S"]}, 202
-    if row.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS or ingest_lock_held() or deletion_lock_held():
-        audit("delete_document", "busy", url=request.url, root_url=request.root_url)
-        return {"message": "A crawl, ingestion, or deletion is active. Try again when it finishes."}, 409
+        return DELETE_CHANGED, 409
+    return None
 
-    operation_id = str(uuid.uuid4())
-    now = int(time())
-    deadline = {"N": str(now + DELETE_QUEUE_SECONDS)}
-    generation = {field: row[field] for field in DELETE_GENERATION if field in row}
-    operation = {"operation_id": {"S": operation_id}, "url": {"S": request.url}, "status": {"S": "queued"},
-                 "generation": {"M": generation}, "deadline": deadline,
-                 "expires_at": {"N": str(now + DELETE_RETENTION_SECONDS)}}
-    if not is_root:
-        operation["root_url"] = {"S": request.root_url}
 
-    names = {f"#g{i}": field for i, field in enumerate((*DELETE_GENERATION, "delete_operation_id"))}
-    values = {":operation": operation["operation_id"], ":queued": operation["status"], ":deadline": deadline}
+def delete_generation(row: dict) -> dict:
+    return {field: row[field] for field in DELETE_GENERATION if field in row}
+
+
+def delete_hash(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def reserve_document(url: str, row: dict, operation: dict) -> dict:
+    fields = (*DELETE_GENERATION, "delete_operation_id", "delete_status", "delete_deadline")
+    names = {f"#g{i}": field for i, field in enumerate(fields)}
+    values = {":operation": operation["operation_id"], ":queued": {"S": "queued"},
+              ":deadline": operation["deadline"]}
     checks = ["attribute_exists(item_url)"]
     for i, (name, field) in enumerate(names.items()):
         if field in row:
@@ -473,23 +501,122 @@ def request_delete(request: Annotated[DeleteRequest, Body()]):
             checks.append(f"{name} = :g{i}")
         else:
             checks.append(f"attribute_not_exists({name})")
+    return {"Update": {"TableName": DOCUMENTS_TABLE, "Key": {"item_url": {"S": url}},
+                       "UpdateExpression": "SET delete_operation_id = :operation, delete_status = :queued, "
+                                           "delete_deadline = :deadline REMOVE delete_message",
+                       "ConditionExpression": " AND ".join(checks), "ExpressionAttributeNames": names,
+                       "ExpressionAttributeValues": values}}
+
+
+def put_operation(operation: dict) -> dict:
+    return {"Put": {"TableName": DELETIONS_TABLE, "Item": operation,
+                    "ConditionExpression": "attribute_not_exists(operation_id)"}}
+
+
+def delete_operation(operation_id: str) -> dict:
+    now = int(time())
+    return {"operation_id": {"S": operation_id}, "status": {"S": "queued"},
+            "deadline": {"N": str(now + DELETE_QUEUE_SECONDS)},
+            "expires_at": {"N": str(now + DELETE_RETENTION_SECONDS)}}
+
+
+def request_single_delete(request: DeleteRequest):
+    key = {"item_url": {"S": request.url}}
+    row = ddb.get_item(TableName=DOCUMENTS_TABLE, Key=key, ConsistentRead=True).get("Item", {})
+    if error := delete_snapshot_error(request, row):
+        message, code = error
+        return {"message": message}, code
+    if deletion_active(row):
+        operation_id = row["delete_operation_id"]["S"]
+        return {"operation_id": operation_id, "status": row["delete_status"]["S"]}, 202
+    if row.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS or ingest_lock_held():
+        audit("delete_document", "busy", url=request.url, root_url=request.root_url)
+        return {"message": "A crawl or ingestion is active. Try again when it finishes."}, 409
+
+    operation_id = str(uuid.uuid4())
+    operation = delete_operation(operation_id)
+    operation.update(url={"S": request.url}, generation={"M": delete_generation(row)})
+    if request.root_url is not None:
+        operation["root_url"] = {"S": request.root_url}
     try:
-        ddb.transact_write_items(TransactItems=[
-            {"Update": {"TableName": DOCUMENTS_TABLE, "Key": key,
-                        "UpdateExpression": "SET delete_operation_id = :operation, delete_status = :queued, "
-                                            "delete_deadline = :deadline REMOVE delete_message",
-                        "ConditionExpression": " AND ".join(checks), "ExpressionAttributeNames": names,
-                        "ExpressionAttributeValues": values}},
-            {"Put": {"TableName": DELETIONS_TABLE, "Item": operation,
-                     "ConditionExpression": "attribute_not_exists(operation_id)"}},
-        ])
+        ddb.transact_write_items(TransactItems=[reserve_document(request.url, row, operation),
+                                                 put_operation(operation)])
     except ddb.exceptions.TransactionCanceledException:
         latest = ddb.get_item(TableName=DOCUMENTS_TABLE, Key=key, ConsistentRead=True).get("Item", {})
-        if deletion_active(latest) and latest.get("root_url") == row.get("root_url"):
+        if deletion_active(latest) and delete_generation(latest) == delete_generation(row):
             return {"operation_id": latest["delete_operation_id"]["S"], "status": latest["delete_status"]["S"]}, 202
         return {"message": "The document changed before deletion started. Refresh and try again."}, 409
     audit("delete_document", "queued", url=request.url, root_url=request.root_url, operation_id=operation_id)
     return {"operation_id": operation_id, "status": "queued"}, 202
+
+
+def group_delete_member(request: DeleteRequest, before: dict, current: dict) -> dict:
+    member = {"url": {"S": request.url}}
+    if request.root_url is not None:
+        member["root_url"] = {"S": request.root_url}
+    error = delete_snapshot_error(request, before)
+    generation = delete_generation(current)
+    if error:
+        message = error[0]
+    elif not current or generation != delete_generation(before):
+        message = DELETE_CHANGED
+    elif deletion_active(current):
+        message = "This document already has a deletion in progress."
+        member["existing_operation_id"] = current["delete_operation_id"]
+    elif current.get("item_status") == {"S": CRAWL_IN_PROGRESS}:
+        message = "This document is being crawled. Try again when it finishes."
+    else:
+        return {**member, "status": {"S": "queued"}, "generation_hash": {"S": delete_hash(generation)}}
+    return {**member, "status": {"S": "delete_failed"}, "message": {"S": message}}
+
+
+def replay_group_delete(operation: dict, request_hash: str):
+    if operation.get("request_hash") != {"S": request_hash}:
+        return {"message": "This request ID has already been used for a different selection."}, 409
+    return operation_response(operation), 202
+
+
+def request_group_delete(request: GroupDeleteRequest):
+    operation_id = str(request.request_id or uuid.uuid4())
+    request_hash = delete_hash([item.model_dump(exclude_none=True) for item in request.items])
+    if request.request_id and (saved := operation_get(operation_id)):
+        return replay_group_delete(saved, request_hash)
+
+    urls = [item.url for item in request.items]
+    projection = ", ".join(("item_url", *DELETE_GENERATION, *DELETE_FIELDS))
+    snapshots = rows = document_items(urls, projection, consistent=True)
+    operation = delete_operation(operation_id)
+    operation["request_hash"] = {"S": request_hash}
+    for attempt in range(3):
+        members = [group_delete_member(item, snapshots.get(item.url, {}), rows.get(item.url, {}))
+                   for item in request.items]
+        reservations = [reserve_document(url, rows[url], operation)
+                        for url, member in zip(urls, members) if member["status"] == {"S": "queued"}]
+        operation["members"] = {"L": [{"M": member} for member in members]}
+        operation["status"] = {"S": "queued" if reservations else "delete_failed"}
+        try:
+            ddb.transact_write_items(TransactItems=[put_operation(operation), *reservations])
+        except ddb.exceptions.TransactionCanceledException as exc:
+            if saved := operation_get(operation_id):
+                return replay_group_delete(saved, request_hash)
+            if any(reason.get("Code") not in (None, "None", "ConditionalCheckFailed", "TransactionConflict")
+                   for reason in exc.response.get("CancellationReasons", [])):
+                raise
+            if attempt < 2:
+                # Retry unchanged snapshots and report any members that lost their reservation race.
+                rows = document_items(urls, projection, consistent=True)
+            continue
+        audit("delete_documents", operation["status"]["S"], operation_id=operation_id, urls=urls)
+        return operation_response(operation), 202
+    return {"message": "The documents changed while queuing deletion. Refresh and try again."}, 409
+
+
+@app.post("/sources/delete")
+def request_delete(request: Annotated[DeleteRequest | GroupDeleteRequest, Body()]):
+    """Reserve the selected documents atomically with their operation record."""
+    if isinstance(request, GroupDeleteRequest):
+        return request_group_delete(request)
+    return request_single_delete(request)
 
 
 @app.get("/sources/delete/status")
@@ -597,7 +724,7 @@ def add_delete_fields(row: dict, details: dict) -> None:
     row.update({field: details[field] for field in DELETE_FIELDS if field in details})
     if row.get("delete_status", {}).get("S") in DELETE_ACTIVE and not deletion_active(row):
         row["delete_status"] = {"S": "delete_failed"}
-        row["delete_message"] = {"S": "Deletion stopped before it could be verified. Try again."}
+        row["delete_message"] = {"S": DELETE_STOPPED}
 
 
 def children_page(url: str, limit: int, cursor: dict | None = None) -> tuple[list[dict], bool, str | None]:

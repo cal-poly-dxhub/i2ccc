@@ -48,11 +48,15 @@ class PreparedDeletion:
     first_empty: bool
 
 
+def processed_prefixes(store: S3Store, key: str) -> tuple[str, str]:
+    prefix = store.document_prefix(key)
+    return f's3://{store.bucket}/{prefix}', f's3://{store.bucket}/quarantine/{prefix}'
+
+
 def _collect(store: S3Store, invalidator: IngestInvalidator, key: str, *,
-             check: Callable[[], None]) -> Target:
+             check: Callable[[], None], inventory: set[str] | None = None) -> Target:
     check()
     record = store.get(key)
-    prefix = store.document_prefix(key)
     if record is not None and (
         record.key != key or key not in store_keys_for_url(record.source_url)
         or any(not name.startswith(key + '/') for name in record.files)
@@ -61,8 +65,9 @@ def _collect(store: S3Store, invalidator: IngestInvalidator, key: str, *,
     objects = {obj['Key'] for quarantine in (False, True)
                for obj in store._objects_under(key, quarantine=quarantine, check=check)}
     bucket_uri = f's3://{store.bucket}/'
-    prefixes = (bucket_uri + prefix, bucket_uri + 'quarantine/' + prefix)
-    cache = invalidator.processed_uris(prefixes, check=check)
+    prefixes = processed_prefixes(store, key)
+    cache = (invalidator.processed_uris(prefixes, check=check) if inventory is None
+             else {uri for uri in inventory if uri.startswith(prefixes)})
     recorded_names = {store.object_key(name) for name in (record.files if record else [])}
     recorded_names.update(uri.removeprefix(bucket_uri).removeprefix('quarantine/') for uri in cache)
     names = recorded_names | {name.removeprefix('quarantine/') for name in objects}
@@ -70,14 +75,14 @@ def _collect(store: S3Store, invalidator: IngestInvalidator, key: str, *,
 
 
 def _resolve(store: S3Store, invalidator: IngestInvalidator, row: dict, *,
-             paths: dict[str, str], check: Callable[[], None]) -> Target | None:
+             paths: dict[str, str], check: Callable[[], None], inventory: set[str] | None) -> Target | None:
     keys = store_keys_for_url(row['item_url'])
     known = row.get('store_key')
     if known and known not in keys:
         raise DeletionConflict('The document has an invalid storage identity')
     targets = []
     for key in keys:
-        target = _collect(store, invalidator, key, check=check)
+        target = _collect(store, invalidator, key, check=check, inventory=inventory)
         if (key == known or target.record is not None or target.objects or target.processed
                 or invalidator.search_ids(identity_query(store_key=key, paths=paths))):
             targets.append(target)
@@ -171,10 +176,11 @@ def _check_legacy(invalidator: IngestInvalidator, row: dict, target: Target | No
 
 
 def _lookup(store: S3Store, invalidator: IngestInvalidator, row: dict, *, other_rows: Iterable[dict],
-            check: Callable[[], None], allow_unpublished: bool) -> tuple[Target | None, dict[str, str]]:
+            check: Callable[[], None], allow_unpublished: bool,
+            inventory: set[str] | None) -> tuple[Target | None, dict[str, str]]:
     check()
     paths = invalidator.exact_paths(('type', *SOURCE_FIELDS), require_identity=True, allow_unpublished=allow_unpublished)
-    target = _resolve(store, invalidator, row, paths=paths, check=check)
+    target = _resolve(store, invalidator, row, paths=paths, check=check, inventory=inventory)
     if target is not None:
         _check_alias(target, row, other_rows, check=check)
     _check_legacy(invalidator, row, target, paths=paths, check=check, allow_unpublished=allow_unpublished)
@@ -182,11 +188,13 @@ def _lookup(store: S3Store, invalidator: IngestInvalidator, row: dict, *, other_
 
 
 def prepare_document(store: S3Store, invalidator: IngestInvalidator, row: dict, *,
-                     other_rows: Iterable[dict], check: Callable[[], None]) -> PreparedDeletion:
+                     other_rows: Iterable[dict], check: Callable[[], None],
+                     inventory: set[str] | None = None) -> PreparedDeletion:
     """Discover a fenced document and submit one window of known-safe deletes without waiting."""
     if not store.prefix or not invalidator.table or invalidator.opensearch is None or not invalidator.index:
         raise ValueError('Document deletion requires a scraper prefix, processed table and search index')
-    target, paths = _lookup(store, invalidator, row, other_rows=other_rows, check=check, allow_unpublished=True)
+    target, paths = _lookup(store, invalidator, row, other_rows=other_rows, check=check,
+                            allow_unpublished=True, inventory=inventory)
     if target is None:
         return PreparedDeletion(row, None, set(), True)
 
@@ -201,22 +209,30 @@ def prepare_document(store: S3Store, invalidator: IngestInvalidator, row: dict, 
     return PreparedDeletion(row, target, set(), not invalidator.search_ids(query))
 
 
-def finish_document(store: S3Store, invalidator: IngestInvalidator, prepared: PreparedDeletion, *,
-                    other_rows: Iterable[dict], check: Callable[[], None],
-                    sleep: Callable[[float], None] = time.sleep) -> str | None:
-    """Re-resolve, verify and clean a prepared document after the fence's visibility deadline."""
+def resolve_document(store: S3Store, invalidator: IngestInvalidator, prepared: PreparedDeletion, *,
+                     other_rows: Iterable[dict], check: Callable[[], None],
+                     inventory: set[str] | None = None) -> tuple[Target | None, dict]:
+    """Resolve both candidate keys again after the visibility deadline, including late mappings."""
     refreshed, paths = _lookup(store, invalidator, prepared.row, other_rows=other_rows, check=check,
-                               allow_unpublished=False)
+                               allow_unpublished=False, inventory=inventory)
     if prepared.target and refreshed:
         if prepared.target.key != refreshed.key:
             raise DeletionConflict('Both a page and a file match this document')
         refreshed.names.update(prepared.target.names)
     target = refreshed or prepared.target
     if target is None:
-        return None
+        return None, {}
+    return target, identity_query((file_id(name) for name in target.names), store_key=target.key, paths=paths)
 
-    query = identity_query((file_id(name) for name in target.names), store_key=target.key, paths=paths)
-    invalidator.delete_verified(query, check=check, sleep=sleep, acknowledged=prepared.acknowledged)
+
+def finish_steps(store: S3Store, invalidator: IngestInvalidator, prepared: PreparedDeletion, *,
+                 resolved: tuple[Target | None, dict], check: Callable[[], None],
+                 fenced_inventory: bool = False) -> Iterable[float]:
+    """Run cleanup through verification, yielding only while OpenSearch is still refreshing."""
+    target, query = resolved
+    if target is None:
+        return
+    yield from invalidator.verify_deletion(query, check=check, acknowledged=prepared.acknowledged)
     # Keep every file identity discoverable through the final search. For some old files,
     # the object itself is the only record of its exact identity.
     deferred = []
@@ -226,12 +242,15 @@ def finish_document(store: S3Store, invalidator: IngestInvalidator, prepared: Pr
             continue
         check()
         store.client.delete_object(Bucket=store.bucket, Key=key)
-    invalidator.delete_verified(query, check=check, sleep=sleep, acknowledged=prepared.acknowledged)
+    yield from invalidator.verify_deletion(query, check=check, acknowledged=prepared.acknowledged)
     for key in deferred:
         check()
         store.client.delete_object(Bucket=store.bucket, Key=key)
     invalidator.clear_processed(target.processed, check=check)
-    remaining = _collect(store, invalidator, target.key, check=check)
+    # The group snapshot is complete under the writer fence. Read its deleted keys
+    # strongly before claiming success; the original snapshot cannot verify a delete.
+    verified = invalidator.existing_processed(target.processed, check=check) if fenced_inventory else None
+    remaining = _collect(store, invalidator, target.key, check=check, inventory=verified)
     if remaining.objects or remaining.processed:
         raise RuntimeError('Stored objects or processed-file entries remain after deletion')
     if remaining.record is not None:
@@ -243,7 +262,16 @@ def finish_document(store: S3Store, invalidator: IngestInvalidator, prepared: Pr
     check()
     if store.get(target.key) is not None:
         raise RuntimeError('The scraper record remains after deletion')
-    return target.key
+
+
+def finish_document(store: S3Store, invalidator: IngestInvalidator, prepared: PreparedDeletion, *,
+                    other_rows: Iterable[dict], check: Callable[[], None],
+                    sleep: Callable[[float], None] = time.sleep) -> str | None:
+    resolved = resolve_document(store, invalidator, prepared, other_rows=other_rows, check=check)
+    for interval in finish_steps(store, invalidator, prepared, resolved=resolved, check=check):
+        sleep(interval)
+    target, _ = resolved
+    return target.key if target else None
 
 
 def delete_document(store: S3Store, invalidator: IngestInvalidator, row: dict, *,

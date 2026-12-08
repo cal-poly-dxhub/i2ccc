@@ -117,25 +117,23 @@ class IngestInvalidator:
         removed, _ = self._delete_window(query, check=check)
         return len(removed)
 
-    def submit_visible(self, query: dict, *, check: Callable[[], None]) -> set[str]:
+    def submit_visible(self, query: dict, *, check: Callable[[], None],
+                       acknowledged: set[str] | None = None) -> set[str]:
         """Acknowledge one window of deletes without waiting for search visibility."""
-        removed, _ = self._delete_window(query, check=check)
+        removed, _ = self._delete_window(query, check=check, acknowledged=acknowledged)
         return set(removed)
 
-    def delete_verified(self, query: dict, *, check: Callable[[], None],
-                        sleep: Callable[[float], None] = time.sleep,
-                        acknowledged: set[str] | None = None) -> set[str]:
-        """Clear a fenced document's vectors and wait until search sees the change."""
-        if acknowledged is None:
-            acknowledged = set()
+    def verify_deletion(self, query: dict, *, check: Callable[[], None],
+                        acknowledged: set[str]) -> Iterable[float]:
+        """Clear matching vectors, yielding polling intervals until a full search sees zero."""
         while True:
             removed, stale = self._delete_window(query, check=check, acknowledged=acknowledged)
             if not removed:
                 if not stale:
-                    return acknowledged
+                    return
                 # A later search may read an older copy even after verification passed.
                 check()
-                sleep(VERIFICATION_INTERVAL)
+                yield VERIFICATION_INTERVAL
                 continue
             acknowledged.update(removed)
             # Wait only on acknowledged IDs. A fresh search of the full identity on
@@ -146,7 +144,7 @@ class IngestInvalidator:
                 if not self.search_ids(verification):
                     break
                 check()
-                sleep(VERIFICATION_INTERVAL)
+                yield VERIFICATION_INTERVAL
 
     def _delete_window(self, query: dict, *, check: Callable[[], None],
                        acknowledged: set[str] | None = None) -> tuple[list[str], bool]:
@@ -204,6 +202,16 @@ class IngestInvalidator:
             for uri in uris:
                 check()
                 self.dynamodb.delete_item(TableName=self.table, Key={'s3_uri': {'S': uri}})
+
+    def existing_processed(self, uris: Iterable[str], *, check: Callable[[], None]) -> set[str]:
+        remaining = set()
+        for uri in uris:
+            check()
+            result = self.dynamodb.get_item(TableName=self.table, Key={'s3_uri': {'S': uri}},
+                                            ConsistentRead=True, ProjectionExpression='s3_uri')
+            if result.get('Item'):
+                remaining.add(uri)
+        return remaining
 
 
 def opensearch_client(endpoint: str, region: str):

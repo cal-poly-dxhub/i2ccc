@@ -155,6 +155,13 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
                                   if resource['Type'] == 'AWS::IAM::Policy' and 'DocumentDeletionWorker' in key})
     assert 'quarantine/custom/scraper/' in worker_policies and '/data/' not in worker_policies
     assert 'custom/scraper/pages/*.metadata.json' in worker_policies
+    processed_policy = [statement for key, policy in resources.items()
+                        if policy['Type'] == 'AWS::IAM::Policy' and 'DocumentDeletionWorker' in key
+                        for statement in policy['Properties']['PolicyDocument']['Statement']
+                        if statement['Resource'] == stack.resolve(ingest.processed_files_table.table_arn)
+                        and 'dynamodb:GetItem' in statement['Action']]
+    assert len(processed_policy) == 1
+    assert 'quarantine/custom/scraper/' in json.dumps(processed_policy[0]['Condition'])
     for name, resource in resources.items():
         if resource['Type'] == 'AWS::IAM::Policy' and not name.startswith('Scraper'):
             assert 'ScraperMetadataBucket' not in json.dumps(resource['Properties'])
