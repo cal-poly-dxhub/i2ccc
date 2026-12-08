@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import * as api from '../services/api';
 import type { Child, Deletion, DeletionMember, DeletionOperation, DeleteTarget, Source } from '../types';
 import type { Notice } from './useSources';
@@ -83,7 +83,7 @@ function outcomeNotice(results: readonly Pick<Deletion, 'status' | 'message'>[],
   const empty = deleted.filter((result) => result.message === VERIFIED_EMPTY_MESSAGE).length;
   return {
     text: [
-      deleted.length ? `${deleted.length} deletions verified.` : null,
+      deleted.length ? `${deleted.length} deletion${deleted.length === 1 ? '' : 's'} verified.` : null,
       failed ? `${failed} could not be verified.` : null,
       empty ? `No indexed passages were found for ${empty}.` : null,
     ].filter(Boolean).join(' '),
@@ -100,7 +100,12 @@ function applyDeletion<T extends Source | Child>(row: T, jobs: Map<string, Job>,
   return { ...row, deletion: job };
 }
 
-export function useDeletion(enabled: boolean, sources: Source[], onNotice: (notice: Notice) => void, refresh: () => void) {
+export function useDeletion(
+  enabled: boolean,
+  sources: Source[],
+  onNotice: Dispatch<SetStateAction<Notice | null>>,
+  refresh: () => void,
+) {
   const [requests] = useState(restoreRequests);
   const [jobs, setJobs] = useState(() => {
     const restored = restoreJobs();
@@ -115,6 +120,14 @@ export function useDeletion(enabled: boolean, sources: Source[], onNotice: (noti
   const latest = useRef(jobs);
   const callbacks = useRef({ onNotice, refresh });
   useEffect(() => { callbacks.current = { onNotice, refresh }; }, [onNotice, refresh]);
+
+  const reportCompletion = useCallback((results: readonly Pick<Deletion, 'status' | 'message'>[], title?: string) => {
+    // Several groups can finish together. Keep their results in the visible completion toast.
+    callbacks.current.onNotice((previous) => {
+      const deletionResults = previous?.deletionResults ? [...previous.deletionResults, ...results] : results;
+      return { ...outcomeNotice(deletionResults, title), deletionResults };
+    });
+  }, []);
 
   const update = useCallback((next: Map<string, Job>) => {
     latest.current = next;
@@ -216,9 +229,9 @@ export function useDeletion(enabled: boolean, sources: Source[], onNotice: (noti
       if (unavailable) {
         callbacks.current.onNotice({ text: 'The deletion outcome is unavailable. The source list will refresh.', tone: 'warning' });
       } else if ((finished || acknowledged) && !incomplete && operation) {
-        const results = operation.items?.filter((item) => tracked.has(key(item))) ?? [operation];
+        const results = operation.items?.filter((item) => tracked.has(key(item)) && !item.existingOperationId) ?? [operation];
         if (results.length > 0 && results.every((result) => !deletionPending(result))) {
-          callbacks.current.onNotice(outcomeNotice(results, members[0]?.target.title));
+          reportCompletion(results, members[0]?.target.title);
         }
       }
       if (unavailable || finished) callbacks.current.refresh();
@@ -245,7 +258,7 @@ export function useDeletion(enabled: boolean, sources: Source[], onNotice: (noti
     tick();
     const interval = window.setInterval(tick, POLL_MS);
     return () => { stopped = true; window.clearInterval(interval); };
-  }, [enabled, requests, update]);
+  }, [enabled, reportCompletion, requests, update]);
 
   const prepareDelete = useCallback((targets: DeleteTarget[]) => {
     const title = targets.length === 1 ? targets[0].title : undefined;
@@ -333,10 +346,10 @@ export function useDeletion(enabled: boolean, sources: Source[], onNotice: (noti
           tone: outcome && outcome.tone !== 'success' ? 'warning' : 'success',
         });
       } else if (outcome) {
-        callbacks.current.onNotice(outcome);
+        reportCompletion(outcomes, title);
       }
     };
-  }, [requests, update]);
+  }, [reportCompletion, requests, update]);
 
   const displayed = useMemo(() => sources.flatMap((source) => {
     const root = applyDeletion(source, jobs);

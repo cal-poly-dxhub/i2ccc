@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as api from '../services/api';
-import type { Child, Source, SourceStatus, SourcesPage } from '../types';
+import type { Child, Deletion, Source, SourceStatus, SourcesPage } from '../types';
 import { useDeletion } from './useDeletion';
 
 export interface Notice {
   text: string;
   /** success goes away by itself; warning and error stay until dismissed or replaced. */
   tone: 'success' | 'warning' | 'error';
+  deletionResults?: readonly Pick<Deletion, 'status' | 'message'>[];
 }
 
 export const PAGE_SIZES = [10, 25, 50];
