@@ -1,4 +1,4 @@
-import type { Child, Source, SourcesPage } from '../types';
+import type { Child, ChildrenPage, Deletion, DeleteStatus, DeleteTarget, Source, SourcesPage } from '../types';
 
 // In development Vite proxies /api/ to the deployed API (see vite.config.ts), which avoids CORS
 const baseUrl = import.meta.env.DEV ? '/api/' : (import.meta.env.VITE_API_ENDPOINT as string);
@@ -7,8 +7,8 @@ const baseUrl = import.meta.env.DEV ? '/api/' : (import.meta.env.VITE_API_ENDPOI
 export class ApiError extends Error {
   status: number;
 
-  constructor(status: number) {
-    super(`${status}`);
+  constructor(status: number, message?: string) {
+    super(message || `Request failed (${status}).`);
     this.status = status;
   }
 }
@@ -30,16 +30,26 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     sessionStorage.removeItem('cognito_access_token');
     window.location.reload();
   }
-  if (!response.ok) throw new ApiError(response.status);
+  if (!response.ok) {
+    const payload = await response.json().catch(() => null);
+    throw new ApiError(response.status, typeof payload?.message === 'string' ? payload.message : undefined);
+  }
   return response.json();
 }
 
 // The API returns DynamoDB items as-is, so every value is wrapped by type: { S: "text" }
 type DdbItem = Record<string, { S?: string; N?: string } | undefined>;
 // /sources adds each root's children next to its attributes
-type RootItem = DdbItem & { children?: DdbItem[]; children_truncated?: boolean };
+type RootItem = DdbItem & { children?: DdbItem[]; children_truncated?: boolean; children_next_token?: string };
 
 const str = (item: DdbItem, key: string) => item[key]?.S ?? '';
+
+function toDeletion(item: DdbItem): Deletion | undefined {
+  const id = str(item, 'delete_operation_id');
+  const status = str(item, 'delete_status');
+  if (!id || (status !== 'queued' && status !== 'deleting' && status !== 'delete_failed')) return undefined;
+  return { id, status, message: item.delete_message?.S };
+}
 
 function toChild(item: DdbItem): Child {
   const url = str(item, 'item_url');
@@ -52,6 +62,7 @@ function toChild(item: DdbItem): Child {
     addedAt: str(item, 'crawl_ts'),
     level: Number(item.level?.N ?? 1),
     parentUrl: item.parent_url?.S,
+    deletion: toDeletion(item),
   };
 }
 
@@ -68,6 +79,8 @@ function toSource(item: RootItem): Source {
     crawlDepth: depth === undefined ? undefined : Number(depth),
     children: (item.children ?? []).map(toChild),
     childrenTruncated: item.children_truncated ?? false,
+    childrenNextCursor: item.children_next_token,
+    deletion: toDeletion(item),
   };
 }
 
@@ -77,6 +90,37 @@ export async function listSources(limit: number, cursor?: string): Promise<Sourc
   const data = await request<{ items: RootItem[]; next_token?: string | null }>('GET', `sources?${query}`);
   return { sources: data.items.map(toSource), nextCursor: data.next_token ?? undefined };
 }
+
+export async function listChildren(url: string, cursor: string): Promise<ChildrenPage> {
+  const query = new URLSearchParams({ url, page_token: cursor });
+  const data = await request<{ items: DdbItem[]; next_token?: string | null }>('GET', `sources/children?${query}`);
+  return { children: data.items.map(toChild), nextCursor: data.next_token ?? undefined };
+}
+
+interface DeleteResponse {
+  operation_id: string;
+  status: DeleteStatus;
+  message?: string;
+}
+
+function deletionResponse(data: DeleteResponse): Deletion {
+  if (typeof data.operation_id !== 'string' || !data.operation_id ||
+      !['queued', 'deleting', 'deleted', 'delete_failed'].includes(data.status)) {
+    throw new Error('The server did not return a deletion status.');
+  }
+  return { id: data.operation_id, status: data.status, message: data.message };
+}
+
+export const deleteDocument = ({ url, rootUrl, addedAt }: DeleteTarget) =>
+  request<DeleteResponse>('POST', 'sources/delete', {
+    url,
+    ...(rootUrl ? { root_url: rootUrl } : {}),
+    ...(addedAt ? { crawl_ts: addedAt } : {}),
+  }).then(deletionResponse);
+
+export const getDeletionStatus = (id: string) =>
+  request<DeleteResponse>('GET', `sources/delete/status?${new URLSearchParams({ operation_id: id })}`)
+    .then(deletionResponse);
 
 /** POST /ingest: starts ingestion of all pending documents. Throws ApiError 409 if one is already running. */
 export const startIngest = () => request<{ executionArn: string }>('POST', 'ingest');

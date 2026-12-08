@@ -11,8 +11,12 @@ from i2cc_scraper.aws import delete_worker, handlers
 from i2cc_scraper.aws.delete_worker import DeleteWorker
 from i2cc_scraper.aws.deletion import delete_document
 from i2cc_scraper.aws.invalidate import IngestInvalidator
+from i2cc_scraper.aws.s3store import file_id
 from i2cc_scraper.aws.writer_gate import scraper_run_finished, scraper_writer
+from i2cc_scraper.downloader.commit import store_keys_for_url
 from i2cc_scraper.downloader.errors import TransientError
+from i2cc_scraper.store import Record
+from test_deletion import Search
 
 
 ROOT = 'https://internet2.edu/source'
@@ -222,3 +226,62 @@ def test_root_response_exposes_documents_after_the_dashboard_cap(workflow):
         'url': ROOT, 'page_token': source['children_next_token'],
     })
     assert code == 200 and continuation['next_token'] is None and len(continuation['items']) == 3
+
+
+def test_deleted_media_can_be_crawled_again_without_touching_same_name_neighbor(workflow, monkeypatch, tmp_path):
+    worker, documents, ddb, request = workflow
+    store = worker.store
+    originals = [(suffix, tmp_path / ('Talk' + suffix)) for suffix in ('.mp4', '.vtt')]
+    for suffix, path in originals:
+        path.write_text(suffix)
+    search = Search({})
+    worker.invalidator.opensearch = search
+    now = 0.0
+
+    def settle(seconds):
+        nonlocal now
+        now += seconds
+        search.refresh()
+
+    monkeypatch.setattr(delete_worker, 'delete_document', partial(delete_document, settle_seconds=1,
+                                                                 clock=lambda: now, sleep=settle))
+
+    def collect(url, progress):
+        key, = store_keys_for_url(url)
+        record = store.put(Record(key, url, 'youtube', [], 'a' * 64, title='Talk'), originals, expected=None)
+        progress.discovered(url, 'youtube', parent=ROOT, depth=1)
+        progress.content(url, 'stored', result={'status': 'new', 'key': key, 'files': record.files,
+                                                'content_sha256': record.content_sha256})
+        original, caption = map(store.object_key, record.files)
+        part = original.removesuffix('.mp4') + '_chunk_001.mp4'
+        store.client.put_object(Bucket=store.bucket, Key=part, Body=b'part')
+        store.client.delete_object(Bucket=store.bucket, Key=original)
+        for name in (part, caption):
+            search.docs[name] = {'type': 'video' if name == part else 'text', 'metadata.scraper-key': key,
+                                 'metadata.scraper-file-id': file_id(name)}
+            if name == part:
+                search.docs[name]['metadata.scraper-parent-file-id'] = file_id(original)
+            ddb.put_item(TableName='processed', Item={'s3_uri': {'S': f's3://{store.bucket}/{name}'}})
+        return key
+
+    target = 'https://www.youtube.com/watch?v=target1'
+    neighbor = 'https://www.youtube.com/watch?v=neighbor1'
+    documents.claim_root(ROOT, 'collect-media')
+    progress = documents.reporter(ROOT, 'collect-media')
+    key, neighbor_key = collect(target, progress), collect(neighbor, progress)
+    documents.finish(ROOT, 'collect-media')
+
+    job = submit(request, target, root_url=ROOT, crawl_ts=documents.get(target)['crawl_ts'])
+    worker.run(job, CTX)
+    assert status(request, job)['status'] == 'deleted'
+    assert documents.get(target) is None and documents.get(neighbor) and documents.get(ROOT)
+    assert store.get(key) is None and not store._objects_under(key)
+    assert len(search.docs) == 2 and all(doc['metadata.scraper-key'] == neighbor_key for doc in search.docs.values())
+    assert all(neighbor_key in row['s3_uri']['S'] for row in ddb.scan(TableName='processed')['Items'])
+    assert len(store._objects_under(neighbor_key)) == 2
+
+    documents.claim_root(ROOT, 'later-crawl')
+    collect(target, documents.reporter(ROOT, 'later-crawl'))
+    documents.finish(ROOT, 'later-crawl')
+    worker.run(job, CTX)
+    assert documents.get(target) and store.get(key) and len(search.docs) == 4

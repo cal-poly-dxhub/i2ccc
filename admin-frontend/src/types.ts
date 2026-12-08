@@ -1,5 +1,21 @@
 export type SourceType = 'page' | 'document' | 'pdf' | 'video' | 'audio';
 
+export type DeleteStatus = 'queued' | 'deleting' | 'deleted' | 'delete_failed';
+
+export interface Deletion {
+  id: string;
+  status: DeleteStatus;
+  message?: string;
+  checkFailed?: boolean;
+}
+
+export interface DeleteTarget {
+  url: string;
+  title: string;
+  addedAt: string;
+  rootUrl?: string;
+}
+
 /** Root item status, as stored in the documents table (item_status). */
 export type SourceStatus =
   | 'crawl_in_progress'
@@ -30,6 +46,7 @@ export interface Child {
   level: number;
   /** The page that discovered this URL, if recorded. */
   parentUrl?: string;
+  deletion?: Deletion;
 }
 
 /** A root item from GET /sources: a URL a crawl was started from. */
@@ -47,6 +64,13 @@ export interface Source {
   children: Child[];
   /** True if the server returned only the first of more children. */
   childrenTruncated: boolean;
+  childrenNextCursor?: string;
+  deletion?: Deletion;
+}
+
+export interface ChildrenPage {
+  children: Child[];
+  nextCursor?: string;
 }
 
 export interface SourcesPage {

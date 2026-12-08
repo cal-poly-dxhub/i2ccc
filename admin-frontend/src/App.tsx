@@ -27,6 +27,11 @@ export default function App() {
     ingestAll,
     startCrawl,
     retry,
+    remove,
+    pendingDeletions,
+    deletionCheckFailed,
+    childLoad,
+    loadMoreChildren,
   } = useSources(isAuthenticated);
   const [crawlOpen, setCrawlOpen] = useState(false);
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
@@ -80,7 +85,13 @@ export default function App() {
       />
       <main className="mx-auto flex max-w-6xl flex-col gap-6 px-6 py-8">
         <div className="flex items-center justify-between">
-          <h1 className="text-2xl font-semibold tracking-tight">Sources</h1>
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">Sources</h1>
+            <div role="status" className="text-xs text-[var(--color-text-secondary)]">
+              {pendingDeletions > 0 && (deletionCheckFailed ? 'Could not check deletion status. Retrying…' :
+                pendingDeletions === 1 ? '1 deletion pending' : `${pendingDeletions} deletions pending`)}
+            </div>
+          </div>
           <ActionMenu
             ingestRunning={ingestRunning}
             progress={progress}
@@ -97,6 +108,9 @@ export default function App() {
             hasNextPage={hasNextPage}
             onPageChange={goToPage}
             onRetry={retry}
+            onDelete={remove}
+            childLoad={childLoad}
+            onLoadMoreChildren={loadMoreChildren}
           />
         )}
       </main>

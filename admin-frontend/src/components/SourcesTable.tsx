@@ -1,10 +1,12 @@
-import { Check, ChevronRight, Loader2, RotateCw } from 'lucide-react';
+import { Check, ChevronRight, Loader2, RotateCw, Trash2 } from 'lucide-react';
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { PAGE_SIZES } from '../hooks/useSources';
 import type { RetryOptions } from '../hooks/useSources';
-import type { Child, Source } from '../types';
+import { deletionPending } from '../hooks/useDeletion';
+import type { Child, Deletion, DeleteTarget, Source } from '../types';
 import { timeAgo } from '../utils';
 import Pager from './Pager';
+import DeleteModal from './DeleteModal';
 import StatusBadge from './StatusBadge';
 import Tooltip from './Tooltip';
 import TypeBadge from './TypeBadge';
@@ -18,6 +20,9 @@ interface Props {
   onPageChange: (page: number) => void;
   /** Retry these failed children of the source, or, without items, the whole source. */
   onRetry: (source: Source, options?: RetryOptions) => Promise<void>;
+  onDelete: (target: DeleteTarget) => Promise<void>;
+  childLoad: Record<string, 'loading' | 'error'>;
+  onLoadMoreChildren: (source: Source) => void;
 }
 
 const FAILED_CHILD: Child['status'][] = ['crawl_failed', 'ingestion_failed'];
@@ -26,6 +31,7 @@ const FAILED_CHILD: Child['status'][] = ['crawl_failed', 'ingestion_failed'];
 function childSummary(source: Source) {
   const count = source.children.length;
   const crawling = source.status === 'crawl_in_progress';
+  if (count === 0 && source.childrenTruncated) return 'More documents available';
   if (count === 0) return source.type === 'page' && !crawling ? 'page text only' : '';
   const n = `${count}${source.childrenTruncated ? '+' : ''}`;
   return `${n} document${count === 1 && !source.childrenTruncated ? '' : 's'} found${crawling ? ' so far' : ''}`;
@@ -64,6 +70,9 @@ export default function SourcesTable({
   hasNextPage,
   onPageChange,
   onRetry,
+  onDelete,
+  childLoad,
+  onLoadMoreChildren,
 }: Props) {
   // The button clicked, while its request is out (key: a source URL, or "source URL child URL"),
   // and its source: only that source's buttons wait for it, so other rows don't change
@@ -77,14 +86,23 @@ export default function SourcesTable({
     }
   };
   // Rows start collapsed. Keyed by URL, so polling and paging keep what is open.
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
-  const toggle = (id: string) =>
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  const [expanded, setExpanded] = useState(() => {
+    try {
+      return new Set<string>(JSON.parse(sessionStorage.getItem('i2-expanded-sources') ?? '[]'));
+    } catch {
+      return new Set<string>();
+    }
+  });
+  useEffect(() => {
+    try { sessionStorage.setItem('i2-expanded-sources', JSON.stringify([...expanded])); } catch { /* optional */ }
+  }, [expanded]);
+  const toggle = (id: string) => setExpanded((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    return next;
+  });
+  const [deleteTarget, selectDelete] = useState<DeleteTarget | null>(null);
 
   if (sources.length === 0 && page === 0) {
     return <p className="card p-8 text-center text-sm text-[var(--color-text-secondary)]">No sources yet.</p>;
@@ -104,7 +122,7 @@ export default function SourcesTable({
           </thead>
           <tbody>
             {sources.map((source) => {
-              const hasChildren = source.children.length > 0;
+              const hasChildren = source.children.length > 0 || source.childrenTruncated || Boolean(source.childrenNextCursor);
               const open = hasChildren && expanded.has(source.id);
               const depth = source.crawlDepth === undefined ? '' : `Depth ${source.crawlDepth}`;
               const summary = [depth, childSummary(source)].filter(Boolean).join(' · ');
@@ -112,6 +130,7 @@ export default function SourcesTable({
               const retryable = source.children.filter((c) => c.status === 'crawl_failed').length;
               // No retries while it crawls, or while a retry of it is starting
               const locked = source.status === 'crawl_in_progress' || sending?.source === source.id;
+              const deletionBusy = deletionPending(source.deletion) || source.children.some((child) => deletionPending(child.deletion));
               const tree = open ? groupChildren(source) : undefined;
               const renderChildren = (parentId: string, ancestorLines: boolean[] = []): ReactNode =>
                 tree?.byParent.get(parentId)?.map((child, i, siblings) => {
@@ -128,14 +147,17 @@ export default function SourcesTable({
                         childCount={childCount}
                         open={childOpen}
                         onToggle={() => toggle(child.id)}
-                        retry={
+                        actions={<div className="ml-auto flex shrink-0 items-center gap-1">
                           <RetryButton
                             label={FAILED_CHILD.includes(child.status) ? `Retry ${child.title}` : `Fetch ${child.title} again`}
-                            disabled={locked}
+                            disabled={locked || deletionBusy}
                             busy={sending?.key === key}
                             onClick={() => send(key, source, { items: [child.url] })}
                           />
-                        }
+                          <DeleteButton title={child.title} deletion={child.deletion}
+                            disabled={locked || child.status === 'crawl_in_progress' || deletionPending(child.deletion)}
+                            onClick={() => selectDelete({ ...child, rootUrl: source.url })} />
+                        </div>}
                       />
                       {childOpen && renderChildren(child.id, [...ancestorLines, !last])}
                     </Fragment>
@@ -166,11 +188,10 @@ export default function SourcesTable({
                     <td className="px-5 py-3.5 text-[var(--color-text-secondary)]">{timeAgo(source.addedAt)}</td>
                     <td className="py-3.5 pl-5 pr-3">
                       <div className="flex items-center gap-2">
-                        <StatusBadge
-                          status={source.status}
-                          failedCount={failed}
-                          childrenTruncated={source.childrenTruncated}
-                        />
+                        {deletionPending(source.deletion) ? <DeleteProgress deletion={source.deletion} /> : (
+                          <StatusBadge status={source.status} failedCount={failed} childrenTruncated={source.childrenTruncated} />
+                        )}
+                        <div className="ml-auto flex shrink-0 items-center gap-1">
                         <RetryButton
                           label={
                             retryable > 0
@@ -178,14 +199,20 @@ export default function SourcesTable({
                               : `Crawl ${source.title} again`
                           }
                           tooltipAction={retryable > 0 ? 'retry failed' : 'recrawl sources'}
-                          disabled={locked}
+                          disabled={locked || deletionBusy}
                           busy={sending?.key === source.id}
                           onClick={() => send(source.id, source)}
                           // Where a click only retries what failed, holding re-crawls everything
                           onHold={retryable > 0 ? () => send(source.id, source, { recrawl: true }) : undefined}
                           holdLabel={`Re-crawl everything under ${source.title}`}
                         />
+                        {!hasChildren && (
+                          <DeleteButton title={source.title} deletion={source.deletion}
+                            disabled={locked || deletionBusy} onClick={() => selectDelete(source)} />
+                        )}
+                        </div>
                       </div>
+                      <DeleteFailure deletion={source.deletion} />
                     </td>
                   </tr>
                   {renderChildren(source.id)}
@@ -218,10 +245,22 @@ export default function SourcesTable({
                       </Fragment>
                     );
                   })}
-                  {open && source.childrenTruncated && (
+                  {open && (source.childrenTruncated || source.childrenNextCursor) && (
                     <tr className="border-b border-[var(--color-border-soft)]">
                       <td colSpan={4} className="py-2.5 pl-16 pr-5 text-xs text-[var(--color-text-secondary)]">
-                        Showing the first {source.children.length} documents.
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                          {source.children.length > 0 && <span>Showing {source.children.length} documents.</span>}
+                          {source.childrenNextCursor && (
+                            <button type="button" className="more-documents" disabled={childLoad[source.id] === 'loading'}
+                              onClick={() => onLoadMoreChildren(source)}>
+                              {childLoad[source.id] === 'loading' ? 'Loading documents…' :
+                                childLoad[source.id] === 'error' ? 'Retry loading documents' : 'Load more documents'}
+                            </button>
+                          )}
+                        </div>
+                        {childLoad[source.id] === 'error' && <p className="mt-1 text-[var(--color-destructive-text)]" role="alert">
+                          Could not load more documents.
+                        </p>}
                       </td>
                     </tr>
                   )}
@@ -248,6 +287,7 @@ export default function SourcesTable({
         </label>
         <Pager page={page} hasNext={hasNextPage} onChange={onPageChange} label="Sources" />
       </div>
+      {deleteTarget && <DeleteModal target={deleteTarget} onClose={() => selectDelete(null)} onSubmit={onDelete} />}
     </div>
   );
 }
@@ -444,14 +484,14 @@ function RowToggle({ label, open, onToggle, children }: {
   );
 }
 
-function ChildRow({ child, ancestorLines, last, childCount, open, onToggle, retry }: {
+function ChildRow({ child, ancestorLines, last, childCount, open, onToggle, actions }: {
   child: Child;
   ancestorLines: boolean[];
   last: boolean;
   childCount: number;
   open: boolean;
   onToggle: () => void;
-  retry: ReactNode;
+  actions: ReactNode;
 }) {
   const action = documentToggleText(childCount, open);
   return (
@@ -481,10 +521,37 @@ function ChildRow({ child, ancestorLines, last, childCount, open, onToggle, retr
       <td className="px-5 py-2.5 text-[var(--color-text-secondary)]">{timeAgo(child.addedAt)}</td>
       <td className="py-2.5 pl-5 pr-3">
         <div className="flex items-center gap-2">
-          <StatusBadge status={child.status} />
-          {retry}
+          {deletionPending(child.deletion) ? <DeleteProgress deletion={child.deletion} /> : <StatusBadge status={child.status} />}
+          {actions}
         </div>
+        <DeleteFailure deletion={child.deletion} />
       </td>
     </tr>
   );
+}
+
+function DeleteButton({ title, deletion, disabled, onClick }: {
+  title: string; deletion?: Deletion; disabled: boolean; onClick: () => void;
+}) {
+  const action = deletion?.status === 'delete_failed' ? 'Retry deletion' : 'Delete';
+  return <Tooltip text={disabled ? undefined : action} centered>{(descriptionId) => (
+    <button type="button" className="retry-btn delete-row-btn" aria-label={`${action} ${title}`}
+      aria-describedby={descriptionId} aria-haspopup="dialog" disabled={disabled} onClick={onClick}>
+      <Trash2 size={14} aria-hidden="true" />
+    </button>
+  )}</Tooltip>;
+}
+
+function DeleteProgress({ deletion }: { deletion?: Deletion }) {
+  return <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs text-[var(--color-text-secondary)]">
+    <Loader2 size={13} aria-hidden="true" className="spin" />
+    {deletion?.checkFailed ? 'Checking deletion…' : deletion?.status === 'queued' ? 'Deletion queued' : 'Deleting…'}
+  </span>;
+}
+
+function DeleteFailure({ deletion }: { deletion?: Deletion }) {
+  if (deletion?.status !== 'delete_failed') return null;
+  return <p className="mt-1.5 max-w-52 break-words text-xs text-[var(--color-destructive-text)]">
+    {deletion.message || 'Deletion could not be verified. Try again.'}
+  </p>;
 }
