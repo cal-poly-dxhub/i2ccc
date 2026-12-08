@@ -36,6 +36,7 @@ class Target:
     record: Record | None
     objects: set[str]  # stored originals, parts and quarantined copies
     names: set[str]    # canonical object keys, including absent files from Record/cache
+    recorded_names: set[str]  # canonical keys that a retry can recover after object removal
     processed: set[str]
 
 
@@ -54,10 +55,10 @@ def _collect(store: S3Store, invalidator: IngestInvalidator, key: str, *,
     bucket_uri = f's3://{store.bucket}/'
     prefixes = (bucket_uri + prefix, bucket_uri + 'quarantine/' + prefix)
     cache = invalidator.processed_uris(prefixes, check=check)
-    names = {store.object_key(name) for name in (record.files if record else [])}
-    for name in objects | {uri.removeprefix(bucket_uri) for uri in cache}:
-        names.add(name.removeprefix('quarantine/'))
-    return Target(key, record, objects, names, cache)
+    recorded_names = {store.object_key(name) for name in (record.files if record else [])}
+    recorded_names.update(uri.removeprefix(bucket_uri).removeprefix('quarantine/') for uri in cache)
+    names = recorded_names | {name.removeprefix('quarantine/') for name in objects}
+    return Target(key, record, objects, names, recorded_names, cache)
 
 
 def _resolve(store: S3Store, invalidator: IngestInvalidator, row: dict, *,
@@ -169,11 +170,8 @@ def delete_document(store: S3Store, invalidator: IngestInvalidator, row: dict, *
     if not store.prefix or not invalidator.table or invalidator.opensearch is None or not invalidator.index:
         raise ValueError('Document deletion requires a scraper prefix, processed table and search index')
 
-    def settle() -> None:
-        wait_for_visibility(settle_seconds, check=check, clock=clock, sleep=sleep)
-
     # An ingestion that just released its lock may still have unpublished writes.
-    settle()
+    wait_for_visibility(settle_seconds, check=check, clock=clock, sleep=sleep)
     paths = invalidator.exact_paths(('type', *SOURCE_FIELDS), require_identity=True)
     target = _resolve(store, invalidator, row, paths=paths, check=check)
     if target is not None:
@@ -183,12 +181,19 @@ def delete_document(store: S3Store, invalidator: IngestInvalidator, row: dict, *
         return None
 
     query = identity_query((file_id(name) for name in target.names), store_key=target.key, paths=paths)
-    while invalidator.delete_visible(query, check=check):
-        settle()
+    acknowledged = invalidator.delete_verified(query, check=check, sleep=sleep)
 
-    # Keep the Record and the file/cache identities through search verification so a retry
-    # can always reconstruct the same exact query. Clear inputs before clearing their cache.
+    # Keep every file identity discoverable through the final search. For some old files,
+    # the object itself is the only record of its exact identity.
+    deferred = []
     for key in sorted(target.objects):
+        if key.removeprefix('quarantine/') not in target.recorded_names:
+            deferred.append(key)
+            continue
+        check()
+        store.client.delete_object(Bucket=store.bucket, Key=key)
+    invalidator.delete_verified(query, check=check, sleep=sleep, acknowledged=acknowledged)
+    for key in deferred:
         check()
         store.client.delete_object(Bucket=store.bucket, Key=key)
     invalidator.clear_processed(target.processed, check=check)
@@ -202,6 +207,6 @@ def delete_document(store: S3Store, invalidator: IngestInvalidator, row: dict, *
         store.client.delete_object(Bucket=store.metadata_bucket, Key=store._record_key(target.key),
                                    IfMatch=remaining.record.etag)
     check()
-    if store.get(target.key) is not None or invalidator.search_ids(query):
-        raise RuntimeError('The scraper record or search entries remain after deletion')
+    if store.get(target.key) is not None:
+        raise RuntimeError('The scraper record remains after deletion')
     return target.key

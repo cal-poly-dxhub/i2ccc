@@ -18,6 +18,7 @@ IDENTITY_FIELDS = (*FILE_ID_FIELDS, *STORE_KEY_FIELDS)
 PAGE = 500
 DELETE_WINDOW = 5000
 VISIBILITY_DELAY = 75.0  # the classic Serverless vector collection refreshes about once a minute
+VERIFICATION_INTERVAL = 2.0
 
 
 def identity_query(file_ids: Iterable[str] = (), *, store_key: str = '', paths: dict[str, str]) -> dict:
@@ -111,7 +112,39 @@ class IngestInvalidator:
         return list(dict.fromkeys(hit['_id'] for hit in response['hits']['hits']))
 
     def delete_visible(self, query: dict, *, check: Callable[[], None] = lambda: None) -> int:
-        """Delete up to one bounded window of matching hits, without relying on sorting by _id.
+        """Delete up to one bounded window of matching hits and return its size."""
+        removed, _ = self._delete_window(query, check=check)
+        return len(removed)
+
+    def delete_verified(self, query: dict, *, check: Callable[[], None],
+                        sleep: Callable[[float], None] = time.sleep,
+                        acknowledged: set[str] | None = None) -> set[str]:
+        """Clear a fenced document's vectors and wait until search sees the change."""
+        if acknowledged is None:
+            acknowledged = set()
+        while True:
+            removed, stale = self._delete_window(query, check=check, acknowledged=acknowledged)
+            if not removed:
+                if not stale:
+                    return acknowledged
+                # A later search may read an older copy even after verification passed.
+                check()
+                sleep(VERIFICATION_INTERVAL)
+                continue
+            acknowledged.update(removed)
+            # Wait only on acknowledged IDs. A fresh search of the full identity on
+            # the next pass handles remaining or newly visible matches.
+            verification = {'bool': {'filter': [query, {'ids': {'values': removed}}]}}
+            while True:
+                check()
+                if not self.search_ids(verification):
+                    break
+                check()
+                sleep(VERIFICATION_INTERVAL)
+
+    def _delete_window(self, query: dict, *, check: Callable[[], None],
+                       acknowledged: set[str] | None = None) -> tuple[list[str], bool]:
+        """Delete a bounded window and report if earlier deletes still fill the next page.
 
         Exclude acknowledged IDs while the deletes are waiting for the next index refresh.
         A caller requiring verification must repeat the search after that refresh.
@@ -125,6 +158,11 @@ class IngestInvalidator:
                 break
             if set(batch).intersection(removed):
                 raise RuntimeError('OpenSearch returned a document excluded from the deletion query')
+            if acknowledged:
+                # Keep the potentially large history local; search requests stay bounded.
+                batch = [vector_id for vector_id in batch if vector_id not in acknowledged]
+                if not batch:
+                    return removed, True
             check()
             response = self.opensearch.bulk(body=[{'delete': {'_index': self.index, '_id': i}} for i in batch])
             items = response.get('items', [])
@@ -136,7 +174,7 @@ class IngestInvalidator:
                         or result.get('_id', vector_id) != vector_id):
                     raise RuntimeError(f'OpenSearch refused to delete a matching chunk: {result}')
             removed.extend(batch)
-        return len(removed)
+        return removed, False
 
     def processed_uris(self, prefixes: Iterable[str], *, check: Callable[[], None]) -> set[str]:
         """Find processed records even when the corresponding S3 objects are already gone."""

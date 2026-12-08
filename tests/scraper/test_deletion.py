@@ -88,6 +88,7 @@ def deletion(split_s3_store, aws_backend):
                      AttributeDefinitions=[{'AttributeName': 's3_uri', 'AttributeType': 'S'}])
     now = 0.0
     search = Search({})
+    search.sleeps = []
     index = IngestInvalidator('processed', search, 'vectors', dynamodb=ddb)
 
     def cached(name):
@@ -96,11 +97,12 @@ def deletion(split_s3_store, aws_backend):
     def sleep(seconds):
         nonlocal now
         now += seconds
+        search.sleeps.append(seconds)
         search.refresh()
 
-    def run(row, other_rows=()):
-        return delete_document(store, index, row, other_rows=other_rows, check=lambda: None,
-                               settle_seconds=1, clock=lambda: now, sleep=sleep)
+    def run(row, other_rows=(), *, check=lambda: None, settle_seconds=1):
+        return delete_document(store, index, row, other_rows=other_rows, check=check,
+                               settle_seconds=settle_seconds, clock=lambda: now, sleep=sleep)
 
     return store, search, index, cached, run
 
@@ -145,6 +147,203 @@ def test_delete_clears_legacy_audio_matches_old_inputs_and_delayed_visibility(de
     assert not store._objects_under(key) and not store._objects_under(key, quarantine=True)
     assert index.processed_uris([f's3://{store.bucket}/{store.prefix}'], check=lambda: None) == {
         f's3://{store.bucket}/{neighbor}'}
+
+
+def test_prompt_search_visibility_preserves_only_the_initial_quiet_period(deletion, monkeypatch):
+    store, search, _, _, run = deletion
+    url = 'https://example.org/Talk.pdf'
+    key, _ = saved(store, url, name='Talk.pdf')
+    search.published['recent'] = {'type': 'pdf', 'metadata.scraper-key': key}
+    bulk = search.bulk
+
+    def delete_and_publish(body):
+        response = bulk(body)
+        search.refresh()
+        return response
+
+    monkeypatch.setattr(search, 'bulk', delete_and_publish)
+    assert run({'item_url': url, 'item_type': 'pdf'}, settle_seconds=75) == key
+    assert search.batches == [['recent']]
+    assert sum(search.sleeps) == 75
+
+
+def test_each_window_awaits_visibility_without_deleting_stale_hits_again(deletion, monkeypatch):
+    store, search, _, _, run = deletion
+    url = 'https://example.org/Talk.pdf'
+    key, _ = saved(store, url, name='Talk.pdf')
+    ids = ['a', 'b', 'c', 'd', 'e']
+    search.docs.update({ident: {'type': 'pdf', 'metadata.scraper-key': key} for ident in ids})
+    monkeypatch.setattr('i2cc_scraper.aws.invalidate.DELETE_WINDOW', 2)
+    monkeypatch.setattr('i2cc_scraper.aws.invalidate.PAGE', 1)
+    refresh = search.refresh
+    stale_polls = 0
+
+    def delay_visibility():
+        nonlocal stale_polls
+        if not search.pending:
+            return
+        stale_polls += 1
+        if stale_polls == 3:
+            refresh()
+            stale_polls = 0
+
+    monkeypatch.setattr(search, 'refresh', delay_visibility)
+    assert run({'item_url': url, 'item_type': 'pdf'}) == key
+    assert search.batches == [[ident] for ident in ids]
+    assert search.sleeps == [1] + [2] * 9
+    assert search.docs == {}
+
+
+def test_search_verification_rechecks_the_full_identity_for_newly_visible_hits(deletion, monkeypatch):
+    store, search, _, _, run = deletion
+    url = 'https://example.org/Talk.pdf'
+    key, _ = saved(store, url, name='Talk.pdf')
+    doc = {'type': 'pdf', 'metadata.scraper-key': key}
+    search.docs['first'] = doc
+    bulk = search.bulk
+
+    def delete_then_publish_late_match(body):
+        response = bulk(body)
+        if search.batches == [['first']]:
+            search.published['late'] = doc
+        return response
+
+    monkeypatch.setattr(search, 'bulk', delete_then_publish_late_match)
+    assert run({'item_url': url, 'item_type': 'pdf'}) == key
+    assert search.batches == [['first'], ['late']]
+    assert search.docs == {}
+
+
+def test_acknowledged_hits_from_an_older_search_copy_are_polled_without_redeleting(deletion, monkeypatch):
+    store, search, _, _, run = deletion
+    url = 'https://example.org/Talk.pdf'
+    key, name = saved(store, url, name='Talk.pdf')
+    put(store, name)
+    doc = {'type': 'pdf', 'metadata.scraper-key': key}
+    search.docs['pdf'] = doc
+    read = search.search
+    refresh = search.refresh
+    delete_object = store.client.delete_object
+    purged = False
+    searches = 0
+
+    def read_from_different_copies(index, body):
+        nonlocal searches
+        searches += 1
+        filters = body['query'].get('bool', {}).get('filter', [])
+        if any('ids' in condition for condition in filters):
+            return {'hits': {'hits': []}}  # the targeted query has reached a newer copy
+        return read(index, body)
+
+    def resurface_after_purge(**kwargs):
+        nonlocal purged
+        response = delete_object(**kwargs)
+        if kwargs['Key'] == name:
+            purged = True
+            search.docs['pdf'] = doc
+        return response
+
+    def publish_visibility():
+        refresh()
+        if purged:
+            search.docs.pop('pdf', None)
+
+    def check():
+        assert searches < 25  # fail quickly if a stale copy causes a write loop
+
+    monkeypatch.setattr(search, 'search', read_from_different_copies)
+    monkeypatch.setattr(search, 'refresh', publish_visibility)
+    monkeypatch.setattr(store.client, 'delete_object', resurface_after_purge)
+    assert run({'item_url': url, 'item_type': 'pdf'}, check=check) == key
+    assert search.batches == [['pdf']]
+    assert search.sleeps == [1, 2, 2]
+
+
+@pytest.mark.parametrize('final_bulk_fails', [False, True])
+@pytest.mark.parametrize('cached_input', [False, True])
+def test_final_search_retains_identifiers_for_late_hits_and_retry(deletion, monkeypatch, final_bulk_fails, cached_input):
+    store, search, index, cached, run = deletion
+    url = 'https://example.org/Talk.pdf'
+    key, current = saved(store, url, name='Talk.pdf')
+    put(store, current)
+    old = store.object_key(f'{key}/bbbbbbbbbbbb/Old.pdf')
+    put(store, old)
+    if cached_input:
+        cached(old)
+    search.docs['first'] = {'type': 'pdf', 'metadata.scraper-key': key}
+    delete_object = store.client.delete_object
+
+    def delete_then_show_a_different_search_view(**kwargs):
+        response = delete_object(**kwargs)
+        if kwargs['Key'] == current:
+            search.docs['late'] = {'type': 'pdf', 'metadata.scraper-file-id': file_id(old)}
+            search.fail_bulk = final_bulk_fails
+        return response
+
+    monkeypatch.setattr(store.client, 'delete_object', delete_then_show_a_different_search_view)
+    row = {'item_url': url, 'item_type': 'pdf'}
+    prefix = [f's3://{store.bucket}/{store.prefix}']
+    if final_bulk_fails:
+        with pytest.raises(RuntimeError, match='refused'):
+            run(row)
+        assert search.batches == [['first'], ['late']]
+        assert store.get(key) is not None
+        assert [obj['Key'] for obj in store._objects_under(key)] == ([] if cached_input else [old])
+        assert index.processed_uris(prefix, check=lambda: None) == ({f's3://{store.bucket}/{old}'} if cached_input else set())
+        search.fail_bulk = False
+
+    assert run(row) == key
+    assert search.batches == ([['first'], ['late'], ['late']] if final_bulk_fails else [['first'], ['late']])
+    assert not search.docs and store.get(key) is None and not store._objects_under(key)
+    assert not index.processed_uris(prefix, check=lambda: None)
+
+
+def test_failed_post_delete_search_keeps_storage_available_for_retry(deletion, monkeypatch):
+    store, search, index, cached, run = deletion
+    url = 'https://example.org/Talk.pdf'
+    key, name = saved(store, url, name='Talk.pdf')
+    put(store, name)
+    cached(name)
+    search.docs['pdf'] = {'type': 'pdf', 'metadata.scraper-key': key}
+    search_ids = search.search
+
+    def partial_after_bulk(index, body):
+        response = search_ids(index, body)
+        if search.pending and 'must_not' not in body['query']['bool']:
+            # An incomplete empty search is not proof that the acknowledged delete is visible.
+            return {'hits': {'hits': []}, '_shards': {'failed': 1}}
+        return response
+
+    monkeypatch.setattr(search, 'search', partial_after_bulk)
+    row = {'item_url': url, 'item_type': 'pdf'}
+    with pytest.raises(RuntimeError, match='incomplete search'):
+        run(row)
+    assert search.batches == [['pdf']]
+    assert store.get(key) is not None and store._objects_under(key)
+    assert index.processed_uris([f's3://{store.bucket}/{store.prefix}'], check=lambda: None) == {
+        f's3://{store.bucket}/{name}'}
+    monkeypatch.setattr(search, 'search', search_ids)
+    assert run(row) == key
+    assert search.batches == [['pdf']]
+
+
+def test_lost_worker_ownership_stops_waiting_for_search_without_clearing_storage(deletion, monkeypatch):
+    store, search, _, _, run = deletion
+    url = 'https://example.org/Talk.pdf'
+    key, name = saved(store, url, name='Talk.pdf')
+    put(store, name)
+    search.docs['pdf'] = {'type': 'pdf', 'metadata.scraper-key': key}
+    monkeypatch.setattr(search, 'refresh', lambda: None)
+
+    def check():
+        if len(search.sleeps) > 2:
+            raise RuntimeError('Worker no longer owns the lock')
+
+    with pytest.raises(RuntimeError, match='no longer owns the lock'):
+        run({'item_url': url, 'item_type': 'pdf'}, check=check)
+    assert search.sleeps == [1, 2, 2]
+    assert search.batches == [['pdf']]
+    assert store.get(key) is not None and store._objects_under(key)
 
 
 def test_alias_and_conflicting_extensionless_records_preserve_the_data(deletion):
