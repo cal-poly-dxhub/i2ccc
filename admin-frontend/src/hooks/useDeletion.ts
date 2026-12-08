@@ -248,6 +248,7 @@ export function useDeletion(enabled: boolean, sources: Source[], onNotice: (noti
   }, [enabled, requests, update]);
 
   const prepareDelete = useCallback((targets: DeleteTarget[]) => {
+    const title = targets.length === 1 ? targets[0].title : undefined;
     const chunks: { chunk: DeleteTarget[]; fingerprint: string; id: string }[] = [];
     for (let start = 0; start < targets.length; start += api.MAX_DELETE_ITEMS) {
       const chunk = targets.slice(start, start + api.MAX_DELETE_ITEMS);
@@ -295,7 +296,7 @@ export function useDeletion(enabled: boolean, sources: Source[], onNotice: (noti
           }
           update(next);
           requests.delete(fingerprint);
-          if (items.every((item) => !deletionPending(item))) outcomes.push(...items);
+          outcomes.push(...items.filter((item) => !deletionPending(item) && !item.existingOperationId));
           callbacks.current.refresh();
         } catch (error) {
           if (error instanceof api.ApiError && [400, 403, 404, 409, 422].includes(error.status)) {
@@ -311,14 +312,29 @@ export function useDeletion(enabled: boolean, sources: Source[], onNotice: (noti
             }
             update(next);
           }
-          if (outcomes.length > 0) callbacks.current.onNotice(outcomeNotice(outcomes, targets[0]?.title));
+          if (outcomes.length > 0) callbacks.current.onNotice(outcomeNotice(outcomes, title));
           throw error;
         } finally {
           sending.current.delete(id);
           saveRequests(requests);
         }
       }
-      if (outcomes.length > 0) callbacks.current.onNotice(outcomeNotice(outcomes, targets[0]?.title));
+      const outcome = outcomes.length > 0 ? outcomeNotice(outcomes, title) : undefined;
+      const pending = targets.flatMap((target) => {
+        const job = latest.current.get(key(target));
+        return job?.target.addedAt === target.addedAt && !job.unconfirmed && deletionPending(job) ? [job] : [];
+      });
+      if (pending.length > 0) {
+        const label = pending.length === 1 ? 'Deletion' : `${pending.length} deletions`;
+        const status = pending.every((job) => job.status === 'queued') ? 'queued' : 'in progress';
+        const confirmation = `${label} ${status}. You can close the dashboard. Deletion continues in the background.`;
+        callbacks.current.onNotice({
+          text: outcome ? `${confirmation} ${outcome.text}` : confirmation,
+          tone: outcome && outcome.tone !== 'success' ? 'warning' : 'success',
+        });
+      } else if (outcome) {
+        callbacks.current.onNotice(outcome);
+      }
     };
   }, [requests, update]);
 
