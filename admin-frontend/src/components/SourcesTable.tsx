@@ -1,5 +1,5 @@
-import { Check, ChevronRight, Loader2, RotateCw, Trash2 } from 'lucide-react';
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Check, ChevronRight, Loader2, Minus, RotateCw, Trash2 } from 'lucide-react';
+import { Fragment, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { PAGE_SIZES } from '../hooks/useSources';
 import type { RetryOptions } from '../hooks/useSources';
 import { deletionPending } from '../hooks/useDeletion';
@@ -23,6 +23,8 @@ interface Props {
   prepareDelete: (targets: DeleteTarget[]) => () => Promise<void>;
   childLoad: Record<string, 'loading' | 'error'>;
   onLoadMoreChildren: (source: Source) => void;
+  selectMode: boolean;
+  onExitSelectMode: () => void;
 }
 
 const FAILED_CHILD: Child['status'][] = ['crawl_failed', 'ingestion_failed'];
@@ -75,6 +77,13 @@ function visibleChildren(tree: ReturnType<typeof groupChildren>, parentId: strin
     expanded.has(child.id) ? [child, ...visibleChildren(tree, child.id, expanded)] : [child]);
 }
 
+function ignoreRowClick(event: MouseEvent) {
+  const target = event.target as HTMLElement | null;
+  if (target?.closest('button, a, input, label, select, textarea')) return true;
+  const textSelection = window.getSelection();
+  return Boolean(textSelection && !textSelection.isCollapsed);
+}
+
 export default function SourcesTable({
   sources,
   page,
@@ -86,6 +95,8 @@ export default function SourcesTable({
   prepareDelete,
   childLoad,
   onLoadMoreChildren,
+  selectMode,
+  onExitSelectMode,
 }: Props) {
   // The button clicked, while its request is out (key: a source URL, or "source URL child URL"),
   // and its source: only that source's buttons wait for it, so other rows don't change
@@ -119,6 +130,31 @@ export default function SourcesTable({
     ({ target: DeleteTarget } | { count: number }) & { submit: () => Promise<void> } | null
   >(null);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const lastClickedRef = useRef<string | null>(null);
+  const selectionBarRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!selectMode) {
+      setSelected(new Set());
+      lastClickedRef.current = null;
+      return;
+    }
+    selectionBarRef.current?.focus({ preventScroll: true });
+  }, [selectMode]);
+
+  useEffect(() => {
+    lastClickedRef.current = null;
+  }, [page, pageSize]);
+
+  useEffect(() => {
+    if (!selectMode || deletePrompt) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onExitSelectMode();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [selectMode, deletePrompt, onExitSelectMode]);
+
   const views = useMemo(() => sources.map((source) => {
     const hasChildren = source.children.length > 0 || source.childrenTruncated || Boolean(source.childrenNextCursor);
     const open = hasChildren && expanded.has(source.id);
@@ -126,8 +162,10 @@ export default function SourcesTable({
     const deletionBusy = deletionPending(source.deletion) || source.children.some((child) => deletionPending(child.deletion));
     return { source, hasChildren, open, locked, deletionBusy, tree: open ? groupChildren(source) : undefined };
   }), [sources, expanded, sending?.source]);
-  const eligible = useMemo(() => {
+
+  const { eligible, eligibleBySource } = useMemo(() => {
     const targets = new Map<string, DeleteTarget>();
+    const bySource = new Map<string, string[]>();
     for (const { source, hasChildren, locked, deletionBusy, tree } of views) {
       if (locked) continue;
       if (!hasChildren && !deletionBusy) {
@@ -135,17 +173,22 @@ export default function SourcesTable({
         targets.set(selectionKey(target), target);
       }
       if (!tree) continue;
+      const sourceIds: string[] = [];
       const visible = [source.id, ...tree.depthGroups.map(([, id]) => id).filter((id) => expanded.has(id))];
       for (const id of visible) {
         for (const child of visibleChildren(tree, id, expanded)) {
           if (child.status === 'crawl_in_progress' || deletionPending(child.deletion)) continue;
           const target = targetFor(child, source.url);
-          targets.set(selectionKey(target), target);
+          const key = selectionKey(target);
+          targets.set(key, target);
+          sourceIds.push(key);
         }
       }
+      if (sourceIds.length > 0) bySource.set(source.id, sourceIds);
     }
-    return targets;
+    return { eligible: targets, eligibleBySource: bySource };
   }, [views, expanded]);
+
   const selection = [...eligible].filter(([id]) => selected.has(id)).map(([, target]) => target);
   useEffect(() => {
     setSelected((previous) => {
@@ -153,201 +196,339 @@ export default function SourcesTable({
       return next.size === previous.size ? previous : next;
     });
   }, [eligible]);
-  const checkboxFor = (target: DeleteTarget) => {
-    const id = selectionKey(target);
-    return eligible.has(id) && <SelectionCheckbox label={`Select ${target.title}`} checked={selected.has(id)}
-      onChange={(checked) => setSelected((previous) => {
-        const next = new Set(previous);
-        if (checked) next.add(id);
-        else next.delete(id);
-        return next;
-      })} />;
+
+  const toggleSelect = (id: string, checked: boolean, shiftKey = false) => {
+    setSelected((previous) => {
+      const next = new Set(previous);
+      if (shiftKey && lastClickedRef.current && lastClickedRef.current !== id) {
+        const order = [...eligible.keys()];
+        const from = order.indexOf(lastClickedRef.current);
+        const to = order.indexOf(id);
+        if (from !== -1 && to !== -1) {
+          const [start, end] = from < to ? [from, to] : [to, from];
+          for (let i = start; i <= end; i++) {
+            if (checked) next.add(order[i]);
+            else next.delete(order[i]);
+          }
+          return next;
+        }
+      }
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+    lastClickedRef.current = id;
   };
+
   const deleteOne = (target: DeleteTarget) => selectDelete({ target, submit: prepareDelete([target]) });
   const deleteSelection = () => {
     const submit = prepareDelete(selection);
-    selectDelete({ count: selection.length, submit: async () => {
-      await submit();
-      setSelected(new Set());
-    } });
+    selectDelete({
+      count: selection.length,
+      submit: async () => {
+        await submit();
+        setSelected(new Set());
+        onExitSelectMode();
+      },
+    });
   };
 
   if (sources.length === 0 && page === 0) {
-    return <p className="card p-8 text-center text-sm text-[var(--color-text-secondary)]">No sources yet.</p>;
+    return (
+      <p className="card p-8 text-center text-sm text-[var(--color-text-secondary)]">
+        No sources yet. Open Actions to begin a crawl.
+      </p>
+    );
   }
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex items-center justify-end">
-        <span className="sr-only" role="status">{selection.length > 0 ? `${selection.length} selected` : ''}</span>
-        <button type="button" className="btn-secondary" aria-haspopup="dialog" disabled={selection.length === 0}
-          onClick={deleteSelection}>
-          <Trash2 size={14} aria-hidden="true" />
-          Delete selected{selection.length > 0 ? ` (${selection.length})` : ''}
-        </button>
-      </div>
-      <div className="card overflow-x-auto">
-        <table className="w-full border-collapse text-sm">
-          <thead>
-            <tr className="border-b border-[var(--color-border)] text-left text-[0.7rem] uppercase tracking-wider text-[var(--color-text-muted)]">
-              <th scope="col" className="w-11 pl-1">
-                <SelectionCheckbox label="Select all visible documents" checked={eligible.size > 0 && selection.length === eligible.size}
-                  mixed={selection.length > 0 && selection.length < eligible.size} disabled={eligible.size === 0}
-                  onChange={(checked) => setSelected(new Set(checked ? eligible.keys() : []))} />
-              </th>
-              <th scope="col" className="w-[52%] min-w-64 px-5 py-3 font-semibold">Source</th>
-              <th className="w-[14%] px-5 py-3 font-semibold">Type</th>
-              <th className="w-[14%] px-5 py-3 font-semibold">Added</th>
-              <th className="w-[20%] px-5 py-3 font-semibold">Status</th>
-            </tr>
-          </thead>
-          <tbody>
-            {views.map(({ source, hasChildren, open, locked, deletionBusy, tree }) => {
-              const depth = source.crawlDepth === undefined ? '' : `Depth ${source.crawlDepth}`;
-              const summary = [depth, childSummary(source)].filter(Boolean).join(' · ');
-              const failed = source.children.filter((c) => FAILED_CHILD.includes(c.status)).length;
-              const retryable = source.children.filter((c) => c.status === 'crawl_failed').length;
-              const renderChildren = (parentId: string, ancestorLines: boolean[] = []): ReactNode =>
-                tree?.byParent.get(parentId)?.map((child, i, siblings) => {
-                  const last = i === siblings.length - 1;
-                  const childCount = tree.byParent.get(child.id)?.length ?? 0;
-                  const childOpen = childCount > 0 && expanded.has(child.id);
-                  const key = `${source.id} ${child.id}`;
-                  return (
-                    <Fragment key={child.id}>
-                      <ChildRow
-                        child={child}
-                        selection={checkboxFor(targetFor(child, source.url))}
-                        ancestorLines={ancestorLines}
-                        last={last}
-                        childCount={childCount}
-                        open={childOpen}
-                        onToggle={() => toggle(child.id)}
-                        actions={<div className="ml-auto flex shrink-0 items-center gap-1">
-                          <RetryButton
-                            label={FAILED_CHILD.includes(child.status) ? `Retry ${child.title}` : `Fetch ${child.title} again`}
-                            disabled={locked || deletionBusy}
-                            busy={sending?.key === key}
-                            onClick={() => send(key, source, { items: [child.url] })}
-                          />
-                          <DeleteButton title={child.title} deletion={child.deletion}
-                            disabled={locked || child.status === 'crawl_in_progress' || deletionPending(child.deletion)}
-                            onClick={() => deleteOne(targetFor(child, source.url))} />
-                        </div>}
-                      />
-                      {childOpen && renderChildren(child.id, [...ancestorLines, !last])}
-                    </Fragment>
-                  );
-                });
-              return (
-                <Fragment key={source.id}>
-                  <tr className="border-b border-[var(--color-border-soft)]">
-                    <td className="pl-1">{checkboxFor(targetFor(source))}</td>
-                    <td className="px-5 py-3.5">
-                      <div className="flex items-start gap-1.5">
-                        <RowToggle
-                          label={`${open ? 'Hide' : 'Show'} documents found under ${source.title}`}
-                          open={open}
-                          onToggle={hasChildren ? () => toggle(source.id) : undefined}
-                        />
-                        <div className="min-w-0">
-                          <span className="font-semibold">{source.title}</span>
-                          {summary && (
-                            <span className="ml-2 text-xs text-[var(--color-text-secondary)]">
-                              {summary}
-                            </span>
-                          )}
-                          <div className="mt-0.5 break-all font-mono text-xs text-[var(--color-text-secondary)]">{source.url}</div>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="px-5 py-3.5"><TypeBadge type={source.type} /></td>
-                    <td className="px-5 py-3.5 text-[var(--color-text-secondary)]">{timeAgo(source.addedAt)}</td>
-                    <td className="py-3.5 pl-5 pr-3">
-                      <div className="flex items-center gap-2">
-                        {deletionPending(source.deletion) ? <DeleteProgress deletion={source.deletion} /> : (
-                          <StatusBadge status={source.status} failedCount={failed} childrenTruncated={source.childrenTruncated} />
-                        )}
-                        <div className="ml-auto flex shrink-0 items-center gap-1">
-                        <RetryButton
-                          label={
-                            retryable > 0
-                              ? `Retry ${retryable}${source.childrenTruncated ? '+' : ''} failed document${retryable === 1 ? '' : 's'} under ${source.title}`
-                              : `Crawl ${source.title} again`
-                          }
-                          tooltipAction={retryable > 0 ? 'retry failed' : 'recrawl sources'}
-                          disabled={locked || deletionBusy}
-                          busy={sending?.key === source.id}
-                          onClick={() => send(source.id, source)}
-                          // Where a click only retries what failed, holding re-crawls everything
-                          onHold={retryable > 0 ? () => send(source.id, source, { recrawl: true }) : undefined}
-                          holdLabel={`Re-crawl everything under ${source.title}`}
-                        />
-                        {!hasChildren && (
-                          <DeleteButton title={source.title} deletion={source.deletion}
-                            disabled={locked || deletionBusy} onClick={() => deleteOne(targetFor(source))} />
-                        )}
-                        </div>
-                      </div>
-                      <DeleteProgressMessage deletion={source.deletion} />
-                      <DeleteFailure deletion={source.deletion} />
-                    </td>
-                  </tr>
-                  {renderChildren(source.id)}
-                  {tree?.depthGroups.map(([depth, id]) => {
-                    const groupOpen = expanded.has(id);
-                    const action = documentToggleText(tree.byParent.get(id)?.length ?? 0, groupOpen);
+      <span className="sr-only" role="status">
+        {selectMode ? (selection.length > 0 ? `${selection.length} selected` : 'Selection mode active') : ''}
+      </span>
+      <div className="card">
+        {selectMode && (
+          <div
+            ref={selectionBarRef}
+            tabIndex={-1}
+            role="region"
+            aria-label="Bulk deletion controls"
+            className="selection-bar sticky top-14 z-20 flex flex-wrap items-center justify-between gap-3 rounded-t-[11px] border-b border-[var(--color-border)] px-5 py-3 outline-none sm:top-16"
+          >
+            <div className="flex flex-wrap items-center gap-3">
+              {eligible.size > 0 ? (
+                <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm font-medium text-[var(--color-text-primary)] select-none">
+                  <CustomCheckbox
+                    label="Select all visible documents"
+                    checked={selection.length === eligible.size}
+                    mixed={selection.length > 0 && selection.length < eligible.size}
+                    onChange={(checked) => {
+                      setSelected(new Set(checked ? eligible.keys() : []));
+                      lastClickedRef.current = null;
+                    }}
+                  />
+                  <span className="tabular-nums">
+                    {selection.length > 0
+                      ? `${selection.length} of ${eligible.size} selected`
+                      : `Select all (${eligible.size})`}
+                  </span>
+                </label>
+              ) : (
+                <span className="text-sm text-[var(--color-text-secondary)]">
+                  Expand a source to select its documents for deletion.
+                </span>
+              )}
+              {selection.length > 0 && (
+                <button
+                  type="button"
+                  className="source-select-btn"
+                  onClick={() => {
+                    setSelected(new Set());
+                    lastClickedRef.current = null;
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <button type="button" className="btn-secondary btn-compact" onClick={onExitSelectMode}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-primary btn-danger btn-compact"
+                aria-haspopup="dialog"
+                disabled={selection.length === 0}
+                onClick={deleteSelection}
+              >
+                <Trash2 size={14} aria-hidden="true" />
+                <span className="tabular-nums">
+                  Delete{selection.length > 0 ? ` (${selection.length})` : ''}
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
+        <div className={`overflow-x-auto ${selectMode ? 'rounded-b-[11px]' : 'rounded-[11px]'}`}>
+          <table className="sources-table w-full min-w-[48rem] table-fixed border-collapse text-sm">
+            <thead>
+              <tr className="border-b border-[var(--color-border)] text-left text-[0.7rem] uppercase tracking-wider text-[var(--color-text-muted)]">
+                <th scope="col" className="px-5 py-3 font-semibold">Source</th>
+                <th scope="col" className="w-[7.5rem] px-5 py-3 font-semibold">Type</th>
+                <th scope="col" className="w-[7.5rem] px-5 py-3 font-semibold">Added</th>
+                <th scope="col" className="w-[15rem] px-5 py-3 font-semibold">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {views.map(({ source, hasChildren, open, locked, deletionBusy, tree }) => {
+                const depth = source.crawlDepth === undefined ? '' : `Depth ${source.crawlDepth}`;
+                const summary = [depth, childSummary(source)].filter(Boolean).join(' · ');
+                const failed = source.children.filter((c) => FAILED_CHILD.includes(c.status)).length;
+                const retryable = source.children.filter((c) => c.status === 'crawl_failed').length;
+                const rootTarget = targetFor(source);
+                const rootId = selectionKey(rootTarget);
+                const rootSelectable = selectMode && eligible.has(rootId);
+                const rootSelected = rootSelectable && selected.has(rootId);
+                const rootExpandable = selectMode && hasChildren;
+                const sourceChildIds = eligibleBySource.get(source.id) ?? [];
+                const allSourceSelected = sourceChildIds.length > 0 && sourceChildIds.every((id) => selected.has(id));
+
+                const renderChildren = (parentId: string, ancestorLines: boolean[] = []): ReactNode =>
+                  tree?.byParent.get(parentId)?.map((child, i, siblings) => {
+                    const last = i === siblings.length - 1;
+                    const childCount = tree.byParent.get(child.id)?.length ?? 0;
+                    const childOpen = childCount > 0 && expanded.has(child.id);
+                    const key = `${source.id} ${child.id}`;
+                    const childTarget = targetFor(child, source.url);
+                    const childSelectionId = selectionKey(childTarget);
+                    const childSelectable = eligible.has(childSelectionId);
                     return (
-                      <Fragment key={id}>
-                        <tr className="border-b border-[var(--color-border-soft)]">
-                          <td />
-                          <td className="px-5 py-2.5">
-                            <div className="child-indent">
-                              <span className="tree" aria-hidden="true" />
-                              <div className="min-w-0">
-                                <RowToggle
-                                  label={`${action} at depth ${depth} with no parent shown for ${source.title}`}
-                                  open={groupOpen}
-                                  onToggle={() => toggle(id)}
-                                >
-                                  <span className="min-w-0">
-                                    Depth {depth} · Parent unavailable
-                                    <span className="ml-2 inline-block text-xs text-[var(--color-text-secondary)]">{action}</span>
-                                  </span>
-                                </RowToggle>
-                              </div>
-                            </div>
-                          </td>
-                          <td colSpan={3} />
-                        </tr>
-                        {groupOpen && renderChildren(id, [false])}
+                      <Fragment key={child.id}>
+                        <ChildRow
+                          child={child}
+                          selectMode={selectMode}
+                          selectable={childSelectable}
+                          selected={childSelectable && selected.has(childSelectionId)}
+                          onToggleSelect={(checked, shiftKey) => toggleSelect(childSelectionId, checked, shiftKey)}
+                          ancestorLines={ancestorLines}
+                          last={last}
+                          childCount={childCount}
+                          open={childOpen}
+                          onToggle={() => toggle(child.id)}
+                          actions={!selectMode && <div className="ml-auto flex shrink-0 items-center gap-1">
+                            <RetryButton
+                              label={FAILED_CHILD.includes(child.status) ? `Retry ${child.title}` : `Fetch ${child.title} again`}
+                              disabled={locked || deletionBusy}
+                              busy={sending?.key === key}
+                              onClick={() => send(key, source, { items: [child.url] })}
+                            />
+                            <DeleteButton title={child.title} deletion={child.deletion}
+                              disabled={locked || child.status === 'crawl_in_progress' || deletionPending(child.deletion)}
+                              onClick={() => deleteOne(childTarget)} />
+                          </div>}
+                        />
+                        {childOpen && renderChildren(child.id, [...ancestorLines, !last])}
                       </Fragment>
                     );
-                  })}
-                  {open && (source.childrenTruncated || source.childrenNextCursor) && (
-                    <tr className="border-b border-[var(--color-border-soft)]">
-                      <td colSpan={5} className="py-2.5 pl-16 pr-5 text-xs text-[var(--color-text-secondary)]">
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                          {source.children.length > 0 && <span>Showing {source.children.length} documents.</span>}
-                          {source.childrenNextCursor && (
-                            <button type="button" className="more-documents" disabled={childLoad[source.id] === 'loading'}
-                              onClick={() => onLoadMoreChildren(source)}>
-                              {childLoad[source.id] === 'loading' ? 'Loading documents…' :
-                                childLoad[source.id] === 'error' ? 'Retry loading documents' : 'Load more documents'}
-                            </button>
+                  });
+
+                return (
+                  <Fragment key={source.id}>
+                    <tr
+                      className={`source-row border-b border-[var(--color-border-soft)]${
+                        rootSelectable || rootExpandable ? ' row-selectable' : ''
+                      }${rootSelected ? ' row-selected' : ''}`}
+                      onMouseDown={rootSelectable ? (event) => {
+                        if (event.shiftKey) event.preventDefault();
+                      } : undefined}
+                      onClick={rootSelectable || rootExpandable ? (event) => {
+                        if (ignoreRowClick(event)) return;
+                        if (rootSelectable) toggleSelect(rootId, !rootSelected, event.shiftKey);
+                        else toggle(source.id);
+                      } : undefined}
+                    >
+                      <td className="px-5 py-3.5">
+                        <div className="flex items-start gap-1.5">
+                          {rootSelectable ? (
+                            <span className="mt-[0.0625rem] inline-flex h-5 w-5 shrink-0 items-center justify-center">
+                              <CustomCheckbox
+                                label={`Select ${source.title}`}
+                                checked={rootSelected}
+                                onChange={(checked, shiftKey) => toggleSelect(rootId, checked, shiftKey)}
+                              />
+                            </span>
+                          ) : (
+                            <RowToggle
+                              label={`${open ? 'Hide' : 'Show'} documents found under ${source.title}`}
+                              open={open}
+                              onToggle={hasChildren ? () => toggle(source.id) : undefined}
+                            />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <span className="break-words font-semibold">{source.title}</span>
+                            {summary && (
+                              <span className="ml-2 text-xs tabular-nums text-[var(--color-text-secondary)]">
+                                {summary}
+                              </span>
+                            )}
+                            {selectMode && open && sourceChildIds.length > 0 && (
+                              <button
+                                type="button"
+                                className="source-select-btn ml-2 tabular-nums"
+                                onClick={() => {
+                                  setSelected((previous) => {
+                                    const next = new Set(previous);
+                                    for (const id of sourceChildIds) {
+                                      if (allSourceSelected) next.delete(id);
+                                      else next.add(id);
+                                    }
+                                    return next;
+                                  });
+                                  lastClickedRef.current = null;
+                                }}
+                              >
+                                {allSourceSelected ? 'Deselect all' : `Select all (${sourceChildIds.length})`}
+                              </button>
+                            )}
+                            <div className="mt-0.5 break-all font-mono text-xs text-[var(--color-text-secondary)]">{source.url}</div>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="px-5 py-3.5 whitespace-nowrap"><TypeBadge type={source.type} /></td>
+                      <td className="px-5 py-3.5 whitespace-nowrap text-[var(--color-text-secondary)]">{timeAgo(source.addedAt)}</td>
+                      <td className="py-3.5 pl-5 pr-3">
+                        <div className="flex items-center gap-2">
+                          {deletionPending(source.deletion) ? <DeleteProgress deletion={source.deletion} /> : (
+                            <StatusBadge status={source.status} failedCount={failed} childrenTruncated={source.childrenTruncated} />
+                          )}
+                          {!selectMode && (
+                            <div className="ml-auto flex shrink-0 items-center gap-1">
+                              <RetryButton
+                                label={
+                                  retryable > 0
+                                    ? `Retry ${retryable}${source.childrenTruncated ? '+' : ''} failed document${retryable === 1 ? '' : 's'} under ${source.title}`
+                                    : `Crawl ${source.title} again`
+                                }
+                                tooltipAction={retryable > 0 ? 'retry failed' : 'recrawl sources'}
+                                disabled={locked || deletionBusy}
+                                busy={sending?.key === source.id}
+                                onClick={() => send(source.id, source)}
+                                // Where a click only retries what failed, holding re-crawls everything
+                                onHold={retryable > 0 ? () => send(source.id, source, { recrawl: true }) : undefined}
+                                holdLabel={`Re-crawl everything under ${source.title}`}
+                              />
+                              {!hasChildren && (
+                                <DeleteButton title={source.title} deletion={source.deletion}
+                                  disabled={locked || deletionBusy} onClick={() => deleteOne(rootTarget)} />
+                              )}
+                            </div>
                           )}
                         </div>
-                        {childLoad[source.id] === 'error' && <p className="mt-1 text-[var(--color-destructive-text)]" role="alert">
-                          Could not load more documents.
-                        </p>}
+                        <DeleteProgressMessage deletion={source.deletion} />
+                        <DeleteFailure deletion={source.deletion} />
                       </td>
                     </tr>
-                  )}
-                </Fragment>
-              );
-            })}
-          </tbody>
-        </table>
+                    {renderChildren(source.id)}
+                    {tree?.depthGroups.map(([depth, id]) => {
+                      const groupOpen = expanded.has(id);
+                      const action = documentToggleText(tree.byParent.get(id)?.length ?? 0, groupOpen);
+                      return (
+                        <Fragment key={id}>
+                          <tr
+                            className={`child-row border-b border-[var(--color-border-soft)]${selectMode ? ' row-selectable' : ''}`}
+                            onClick={selectMode ? (event) => {
+                              if (!ignoreRowClick(event)) toggle(id);
+                            } : undefined}
+                          >
+                            <td className="px-5 py-2.5">
+                              <div className="child-indent">
+                                <span className="tree" aria-hidden="true" />
+                                <div className="min-w-0">
+                                  <RowToggle
+                                    label={`${action} at depth ${depth} with no parent shown for ${source.title}`}
+                                    open={groupOpen}
+                                    onToggle={() => toggle(id)}
+                                  >
+                                    <span className="min-w-0">
+                                      Depth {depth} · Parent unavailable
+                                      <span className="ml-2 inline-block text-xs text-[var(--color-text-secondary)]">{action}</span>
+                                    </span>
+                                  </RowToggle>
+                                </div>
+                              </div>
+                            </td>
+                            <td colSpan={3} />
+                          </tr>
+                          {groupOpen && renderChildren(id, [false])}
+                        </Fragment>
+                      );
+                    })}
+                    {open && (source.childrenTruncated || source.childrenNextCursor) && (
+                      <tr className="border-b border-[var(--color-border-soft)]">
+                        <td colSpan={4} className="py-2.5 pl-16 pr-5 text-xs text-[var(--color-text-secondary)]">
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                            {source.children.length > 0 && <span>Showing {source.children.length} documents.</span>}
+                            {source.childrenNextCursor && (
+                              <button type="button" className="more-documents" disabled={childLoad[source.id] === 'loading'}
+                                onClick={() => onLoadMoreChildren(source)}>
+                                {childLoad[source.id] === 'loading' ? 'Loading documents…' :
+                                  childLoad[source.id] === 'error' ? 'Retry loading documents' : 'Load more documents'}
+                              </button>
+                            )}
+                          </div>
+                          {childLoad[source.id] === 'error' && <p className="mt-1 text-[var(--color-destructive-text)]" role="alert">
+                            Could not load more documents.
+                          </p>}
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       </div>
       <div className="flex items-center justify-end gap-4 text-xs text-[var(--color-text-secondary)]">
         <label className="flex items-center gap-2">
@@ -355,7 +536,7 @@ export default function SourcesTable({
           <select
             value={pageSize}
             onChange={(e) => onPageSizeChange(Number(e.target.value))}
-            className="rounded-md border border-[var(--color-border)] bg-[var(--color-surface-muted)] px-2 py-1"
+            className="select-field tabular-nums"
           >
             {PAGE_SIZES.map((n) => (
               <option key={n} value={n}>
@@ -470,7 +651,7 @@ function RetryButton({
       ? `Click again to confirm: ${label}. Or hold for ${HOLD_MS / 1000} seconds: ${holdLabel}`
       : `Click again to confirm: ${label}`;
   const tooltip = tooltipAction
-    ? `${isArmed ? 'Click again' : 'Click'} to ${tooltipAction}${onHold ? '\nHold to retry all' : ''}`
+    ? `${isArmed ? 'Click again' : 'Click'} to ${tooltipAction}${onHold ? '\nClick and hold to retry all' : ''}`
     : text;
   const isHoldKey = (key: string) => key === 'Enter' || key === ' ';
   const renderButton = (descriptionId: string | undefined) => (
@@ -521,11 +702,11 @@ function RetryButton({
       }}
     >
       {busy ? (
-        <Loader2 size={12} className="spin" aria-hidden="true" />
+        <Loader2 size={13} className="spin" aria-hidden="true" />
       ) : isArmed ? (
-        <Check size={12} strokeWidth={3} aria-hidden="true" />
+        <Check size={13} strokeWidth={3} aria-hidden="true" />
       ) : (
-        <RotateCw size={12} aria-hidden="true" />
+        <RotateCw size={13} aria-hidden="true" />
       )}
       <span className="sr-only" aria-live="polite">
         {holding
@@ -538,7 +719,7 @@ function RetryButton({
       </span>
     </button>
   );
-  return <Tooltip text={disabled || busy ? undefined : tooltip} className="ml-auto" centered>{renderButton}</Tooltip>;
+  return <Tooltip text={disabled || busy ? undefined : tooltip} centered>{renderButton}</Tooltip>;
 }
 
 function RowToggle({ label, open, onToggle, children }: {
@@ -564,20 +745,45 @@ function RowToggle({ label, open, onToggle, children }: {
   );
 }
 
-function SelectionCheckbox({ label, checked, mixed = false, disabled = false, onChange }: {
-  label: string; checked: boolean; mixed?: boolean; disabled?: boolean; onChange: (checked: boolean) => void;
+function CustomCheckbox({ label, checked, mixed = false, disabled = false, onChange }: {
+  label: string;
+  checked: boolean;
+  mixed?: boolean;
+  disabled?: boolean;
+  onChange: (checked: boolean, shiftKey: boolean) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
+  const shiftRef = useRef(false);
   useEffect(() => { if (input.current) input.current.indeterminate = mixed; }, [mixed]);
-  return <label className="grid min-h-11 w-10 place-items-center">
-    <input ref={input} type="checkbox" className="selection-checkbox" aria-label={label} checked={checked}
-      disabled={disabled} onChange={(event) => onChange(event.currentTarget.checked)} />
-  </label>;
+  const active = checked || mixed;
+  return (
+    <span className="custom-checkbox">
+      <input
+        ref={input}
+        type="checkbox"
+        className="custom-checkbox-input"
+        aria-label={label}
+        checked={checked}
+        disabled={disabled}
+        onClick={(event) => { shiftRef.current = event.shiftKey; }}
+        onChange={(event) => {
+          onChange(event.currentTarget.checked, shiftRef.current);
+          shiftRef.current = false;
+        }}
+      />
+      <span className={`custom-checkbox-box${active ? ' custom-checkbox-checked' : ''}`} aria-hidden="true">
+        {mixed ? <Minus size={11} strokeWidth={3} /> : checked ? <Check size={11} strokeWidth={3} /> : null}
+      </span>
+    </span>
+  );
 }
 
-function ChildRow({ child, selection, ancestorLines, last, childCount, open, onToggle, actions }: {
+function ChildRow({ child, selectMode, selectable, selected, onToggleSelect, ancestorLines, last, childCount, open, onToggle, actions }: {
   child: Child;
-  selection: ReactNode;
+  selectMode: boolean;
+  selectable: boolean;
+  selected: boolean;
+  onToggleSelect: (checked: boolean, shiftKey: boolean) => void;
   ancestorLines: boolean[];
   last: boolean;
   childCount: number;
@@ -586,32 +792,74 @@ function ChildRow({ child, selection, ancestorLines, last, childCount, open, onT
   actions: ReactNode;
 }) {
   const action = documentToggleText(childCount, open);
+  const canPick = selectMode && selectable;
   return (
-    <tr className={`child-row ${last ? 'border-b border-[var(--color-border)]' : 'border-b border-[var(--color-border-soft)]'}`}>
-      <td className="pl-1">{selection}</td>
+    <tr
+      className={`child-row ${last ? 'border-b border-[var(--color-border)]' : 'border-b border-[var(--color-border-soft)]'}${
+        canPick ? ' row-selectable' : ''
+      }${canPick && selected ? ' row-selected' : ''}`}
+      onMouseDown={canPick ? (event) => {
+        if (event.shiftKey) event.preventDefault();
+      } : undefined}
+      onClick={canPick ? (event) => {
+        if (!ignoreRowClick(event)) onToggleSelect(!selected, event.shiftKey);
+      } : undefined}
+    >
       <td className="py-2.5 pl-5 pr-5">
         <div className="child-indent">
           {ancestorLines.map((continues, depth) => (
             <span key={depth} className={continues ? 'tree tree-guide' : 'tree'} aria-hidden="true" />
           ))}
           <span className={`tree tree-branch${last ? ' tree-last' : ''}`} aria-hidden="true" />
-          <div className="min-w-0">
-            {childCount > 0 ? (
-              <RowToggle label={`${action} found under ${child.title}`} open={open} onToggle={onToggle}>
-                <span className="min-w-0">
-                  <span>{child.title}</span>
-                  <span className="ml-2 text-xs text-[var(--color-text-secondary)]">{action}</span>
-                </span>
-              </RowToggle>
+          {childCount > 0 ? (
+            selectMode ? (
+              <div className="flex min-w-0 flex-1 items-start gap-1.5">
+                <RowToggle label={`${action} found under ${child.title}`} open={open} onToggle={onToggle} />
+                {selectable && (
+                  <span className="mt-[0.0625rem] inline-flex h-5 w-5 shrink-0 items-center justify-center">
+                    <CustomCheckbox label={`Select ${child.title}`} checked={selected} onChange={onToggleSelect} />
+                  </span>
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="break-words">
+                    <span>{child.title}</span>
+                    <button type="button" className="source-select-btn ml-2" aria-expanded={open} onClick={onToggle}>
+                      {action}
+                    </button>
+                  </div>
+                  <div className="mt-0.5 break-all font-mono text-xs text-[var(--color-text-secondary)]">{child.url}</div>
+                </div>
+              </div>
             ) : (
-              <div className="ml-[1.625rem]">{child.title}</div>
-            )}
-            <div className="mt-0.5 ml-[1.625rem] break-all font-mono text-xs text-[var(--color-text-secondary)]">{child.url}</div>
-          </div>
+              <div className="min-w-0 flex-1">
+                <RowToggle label={`${action} found under ${child.title}`} open={open} onToggle={onToggle}>
+                  <span className="min-w-0 break-words">
+                    <span>{child.title}</span>
+                    <span className="ml-2 text-xs text-[var(--color-text-secondary)]">{action}</span>
+                  </span>
+                </RowToggle>
+                <div className="mt-0.5 ml-[1.625rem] break-all font-mono text-xs text-[var(--color-text-secondary)]">{child.url}</div>
+              </div>
+            )
+          ) : (
+            <div className="flex min-w-0 flex-1 items-start gap-1.5">
+              {canPick ? (
+                <span className="mt-[0.0625rem] inline-flex h-5 w-5 shrink-0 items-center justify-center">
+                  <CustomCheckbox label={`Select ${child.title}`} checked={selected} onChange={onToggleSelect} />
+                </span>
+              ) : (
+                <span className="row-toggle-spacer" aria-hidden="true" />
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="break-words">{child.title}</div>
+                <div className="mt-0.5 break-all font-mono text-xs text-[var(--color-text-secondary)]">{child.url}</div>
+              </div>
+            </div>
+          )}
         </div>
       </td>
-      <td className="px-5 py-2.5"><TypeBadge type={child.type} /></td>
-      <td className="px-5 py-2.5 text-[var(--color-text-secondary)]">{timeAgo(child.addedAt)}</td>
+      <td className="px-5 py-2.5 whitespace-nowrap"><TypeBadge type={child.type} /></td>
+      <td className="px-5 py-2.5 whitespace-nowrap text-[var(--color-text-secondary)]">{timeAgo(child.addedAt)}</td>
       <td className="py-2.5 pl-5 pr-3">
         <div className="flex items-center gap-2">
           {deletionPending(child.deletion) ? <DeleteProgress deletion={child.deletion} /> : <StatusBadge status={child.status} />}
