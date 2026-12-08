@@ -255,7 +255,6 @@
   .retry-btn {
     display: inline-flex;
     flex-shrink: 0;
-    margin-left: auto;
     align-items: center;
     justify-content: center;
     width: 1.375rem;

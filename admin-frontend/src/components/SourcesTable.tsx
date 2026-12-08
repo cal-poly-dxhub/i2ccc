@@ -6,6 +6,7 @@ import type { Child, Source } from '../types';
 import { timeAgo } from '../utils';
 import Pager from './Pager';
 import StatusBadge from './StatusBadge';
+import Tooltip from './Tooltip';
 import TypeBadge from './TypeBadge';
 
 interface Props {
@@ -66,7 +67,7 @@ export default function SourcesTable({
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="card overflow-hidden">
+      <div className="card overflow-x-auto">
         <table className="w-full border-collapse text-sm">
           <thead>
             <tr className="border-b border-[var(--color-border)] text-left text-[0.7rem] uppercase tracking-wider text-[var(--color-text-muted)]">
@@ -108,9 +109,6 @@ export default function SourcesTable({
                           {summary && (
                             <span className="ml-2 text-xs text-[var(--color-text-secondary)]">
                               {summary}
-                              {failed > 0 && (
-                                <span className="font-medium text-[var(--color-warning)]"> · {failed} failed</span>
-                              )}
                             </span>
                           )}
                           <div className="mt-0.5 break-all font-mono text-xs text-[var(--color-text-secondary)]">{source.url}</div>
@@ -121,19 +119,24 @@ export default function SourcesTable({
                     <td className="px-5 py-3.5 text-[var(--color-text-secondary)]">{timeAgo(source.addedAt)}</td>
                     <td className="py-3.5 pl-5 pr-3">
                       <div className="flex items-center gap-2">
-                        <StatusBadge status={source.status} failedCount={failed} />
+                        <StatusBadge
+                          status={source.status}
+                          failedCount={failed}
+                          childrenTruncated={source.childrenTruncated}
+                        />
                         <RetryButton
-                        label={
-                          retryable > 0
-                            ? `Retry ${retryable}${source.childrenTruncated ? '+' : ''} failed document${retryable === 1 ? '' : 's'} under ${source.title}`
-                            : `Crawl ${source.title} again`
-                        }
-                        disabled={locked}
-                        busy={sending?.key === source.id}
-                        onClick={() => send(source.id, source)}
-                        // Where a click only retries what failed, holding re-crawls everything
-                        onHold={retryable > 0 ? () => send(source.id, source, { recrawl: true }) : undefined}
-                        holdLabel={`Re-crawl everything under ${source.title}`}
+                          label={
+                            retryable > 0
+                              ? `Retry ${retryable}${source.childrenTruncated ? '+' : ''} failed document${retryable === 1 ? '' : 's'} under ${source.title}`
+                              : `Crawl ${source.title} again`
+                          }
+                          tooltipAction={retryable > 0 ? 'retry failed' : 'recrawl sources'}
+                          disabled={locked}
+                          busy={sending?.key === source.id}
+                          onClick={() => send(source.id, source)}
+                          // Where a click only retries what failed, holding re-crawls everything
+                          onHold={retryable > 0 ? () => send(source.id, source, { recrawl: true }) : undefined}
+                          holdLabel={`Re-crawl everything under ${source.title}`}
                         />
                       </div>
                     </td>
@@ -204,6 +207,7 @@ const HOLD_START_MS = 250;
  * confirming click (and never shows the ring); one let go between that and HOLD_MS does nothing. */
 function RetryButton({
   label,
+  tooltipAction,
   disabled,
   busy,
   onClick,
@@ -211,6 +215,7 @@ function RetryButton({
   holdLabel,
 }: {
   label: string;
+  tooltipAction?: string;
   disabled: boolean;
   busy: boolean;
   onClick: () => void;
@@ -283,15 +288,21 @@ function RetryButton({
     : onHold && holdLabel
       ? `Click again to confirm: ${label}. Or hold for ${HOLD_MS / 1000} seconds: ${holdLabel}`
       : `Click again to confirm: ${label}`;
+  const tooltip = tooltipAction
+    ? `${isArmed ? 'Click again' : 'Click'} to ${tooltipAction}${onHold ? '\nHold to retry all' : ''}`
+    : text;
   const isHoldKey = (key: string) => key === 'Enter' || key === ' ';
-  return (
+  const renderButton = (descriptionId: string | undefined) => (
     <button
       type="button"
       className={`retry-btn${isArmed ? ' retry-btn-armed' : ''}${holding ? ' retry-btn-holding' : ''}`}
       aria-label={text}
-      title={text}
+      aria-describedby={descriptionId}
       disabled={disabled}
-      onClick={click}
+      onClick={(event) => {
+        event.currentTarget.focus();
+        click();
+      }}
       onPointerDown={(e) => {
         // A fresh press: whatever ended the last one no longer matters
         held.current = false;
@@ -346,6 +357,7 @@ function RetryButton({
       </span>
     </button>
   );
+  return <Tooltip text={disabled || busy ? undefined : tooltip} className="ml-auto" centered>{renderButton}</Tooltip>;
 }
 
 function ChildRow({ child, last, retry }: { child: Child; last: boolean; retry: ReactNode }) {
