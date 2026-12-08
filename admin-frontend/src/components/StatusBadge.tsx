@@ -6,7 +6,7 @@ import Tooltip from './Tooltip';
 const TONE_CLASS: Record<StatusTone, string> = {
   success: 'bg-[color-mix(in_srgb,var(--color-success)_16%,transparent)] text-[var(--color-success)]',
   warning: 'bg-[color-mix(in_srgb,var(--color-warning)_16%,transparent)] text-[var(--color-warning)]',
-  error: 'bg-[color-mix(in_srgb,var(--color-error)_16%,transparent)] text-[var(--color-error)]',
+  error: 'bg-[color-mix(in_srgb,var(--color-error)_13%,transparent)] text-[var(--color-destructive-text)]',
   neutral: 'bg-[var(--color-surface-muted)] text-[var(--color-text-secondary)]',
 };
 

@@ -25,8 +25,9 @@ export default function CrawlModal({ open, onClose, onSubmit }: CrawlModalProps)
   const [depth, setDepth] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  // Set when a submit finds no usable link; typing clears it
+  // Set when a submit finds invalid fields; typing clears them
   const [linkInvalid, setLinkInvalid] = useState(false);
+  const [depthInvalid, setDepthInvalid] = useState(false);
 
   // showModal gives focus trapping, Escape and the backdrop for free
   useEffect(() => {
@@ -37,6 +38,7 @@ export default function CrawlModal({ open, onClose, onSubmit }: CrawlModalProps)
       setDepth('');
       setError(null);
       setLinkInvalid(false);
+      setDepthInvalid(false);
       el.showModal();
     } else if (!open && el.open) {
       el.close();
@@ -55,6 +57,7 @@ export default function CrawlModal({ open, onClose, onSubmit }: CrawlModalProps)
     if (depth !== '') {
       parsedDepth = Number(depth);
       if (!Number.isInteger(parsedDepth) || parsedDepth < 0 || parsedDepth > MAX_CRAWL_DEPTH) {
+        setDepthInvalid(true);
         setError(`Depth must be a whole number from 0 to ${MAX_CRAWL_DEPTH}.`);
         return;
       }
@@ -79,6 +82,7 @@ export default function CrawlModal({ open, onClose, onSubmit }: CrawlModalProps)
       ref={dialog}
       className="card modal"
       aria-labelledby="crawl-title"
+      aria-describedby="crawl-description"
       // Escape fires cancel; route it through onClose so the parent's state stays in sync
       onCancel={(e) => {
         e.preventDefault();
@@ -90,14 +94,14 @@ export default function CrawlModal({ open, onClose, onSubmit }: CrawlModalProps)
       }}
     >
       <form onSubmit={submit} className="flex flex-col gap-5 p-6" noValidate>
-        <div className="flex items-start justify-between">
+        <div className="flex items-start justify-between gap-3">
           <div>
             <h2 id="crawl-title" className="text-lg font-semibold tracking-tight">Begin crawl</h2>
-            <p className="mt-1 text-sm text-[var(--color-text-secondary)]">
+            <p id="crawl-description" className="mt-1 text-sm text-[var(--color-text-secondary)]">
               Crawl a page and the links it contains, then add what it finds as a source.
             </p>
           </div>
-          <button type="button" className="icon-btn" aria-label="Close" disabled={submitting} onClick={onClose}>
+          <button type="button" className="icon-btn shrink-0" aria-label="Close" disabled={submitting} onClick={onClose}>
             <X size={14} aria-hidden="true" />
           </button>
         </div>
@@ -105,7 +109,7 @@ export default function CrawlModal({ open, onClose, onSubmit }: CrawlModalProps)
         <label className="flex flex-col gap-1.5 text-sm font-medium">
           <span>
             Link{' '}
-            <span aria-hidden="true" className="text-[var(--color-error)]">
+            <span aria-hidden="true" className="text-[var(--color-destructive-text)]">
               *
             </span>
           </span>
@@ -131,13 +135,17 @@ export default function CrawlModal({ open, onClose, onSubmit }: CrawlModalProps)
           </span>
           <input
             type="number"
-            className="field w-28"
+            className={depthInvalid ? 'field field-invalid w-28 tabular-nums' : 'field w-28 tabular-nums'}
             min={0}
             max={MAX_CRAWL_DEPTH}
             step={1}
             placeholder="1"
+            aria-invalid={depthInvalid}
             value={depth}
-            onChange={(e) => setDepth(e.target.value)}
+            onChange={(e) => {
+              setDepth(e.target.value);
+              setDepthInvalid(false);
+            }}
           />
           <span className="text-xs font-normal text-[var(--color-text-secondary)]">
             How many links deep to follow, up to {MAX_CRAWL_DEPTH}. Defaults to 1.
@@ -145,7 +153,7 @@ export default function CrawlModal({ open, onClose, onSubmit }: CrawlModalProps)
         </label>
 
         {error && (
-          <p role="alert" className="text-sm font-medium text-[var(--color-error)]">
+          <p role="alert" className="text-sm font-medium text-[var(--color-destructive-text)]">
             {error}
           </p>
         )}

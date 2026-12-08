@@ -1,4 +1,4 @@
-import { Loader2 } from 'lucide-react';
+import { Loader2, X } from 'lucide-react';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ApiError } from '../services/api';
 import type { DeleteTarget } from '../types';
@@ -53,22 +53,30 @@ export default function DeleteModal({ target, count, onClose, onSubmit }: Props)
         event.preventDefault();
         if (!submitting) close();
       }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !submitting) close();
+      }}
     >
       <form className="flex flex-col gap-5 p-6" onSubmit={submit}>
-        <div>
-          <h2 id="delete-title" className="text-lg font-semibold tracking-tight">{action}?</h2>
-          {target && (
-            <>
-              <div className="mt-2 break-words text-sm font-medium">{target.title}</div>
-              <div className="mt-1 break-all font-mono text-xs text-[var(--color-text-secondary)]">{target.url}</div>
-            </>
-          )}
-          <p id="delete-description" className="mt-3 text-sm text-[var(--color-text-secondary)]">
-            {target ? `This deletes the selected ${kind}’s stored content and search entries. A later crawl can add it again.` :
-              'This deletes stored content and search entries for only the selected documents. A later crawl can add them again.'}
-          </p>
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h2 id="delete-title" className="text-lg font-semibold tracking-tight">{action}?</h2>
+            {target && (
+              <>
+                <div className="mt-2 break-words text-sm font-medium">{target.title}</div>
+                <div className="mt-1 break-all font-mono text-xs text-[var(--color-text-secondary)]">{target.url}</div>
+              </>
+            )}
+            <p id="delete-description" className="mt-3 text-sm text-[var(--color-text-secondary)]">
+              {target ? `This deletes the selected ${kind}’s stored content and search entries. A later crawl can add it again.` :
+                'This deletes stored content and search entries for only the selected documents. A later crawl can add them again.'}
+            </p>
+          </div>
+          <button type="button" className="icon-btn shrink-0" aria-label="Close" disabled={submitting} onClick={close}>
+            <X size={14} aria-hidden="true" />
+          </button>
         </div>
-        {error && <p role="alert" className="text-sm text-[var(--color-destructive-text)]">{error}</p>}
+        {error && <p role="alert" className="text-sm font-medium text-[var(--color-destructive-text)]">{error}</p>}
         <div className="flex flex-wrap justify-end gap-2">
           <button ref={cancel} type="button" className="btn-secondary" disabled={submitting} onClick={close}>Cancel</button>
           <button type="submit" className="btn-primary btn-danger" disabled={submitting}>

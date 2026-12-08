@@ -16,7 +16,7 @@ export default function Pager({ page, pageCount, hasNext, onChange, label }: Pag
       <button type="button" className="icon-btn" disabled={page === 0} aria-label={`${label}: previous page`} onClick={() => onChange(page - 1)}>
         <ChevronLeft size={14} aria-hidden="true" />
       </button>
-      <span aria-live="polite">
+      <span aria-live="polite" className="tabular-nums">
         Page {page + 1}
         {pageCount ? ` of ${pageCount}` : ''}
       </span>
