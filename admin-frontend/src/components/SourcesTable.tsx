@@ -323,16 +323,17 @@ export default function SourcesTable({
             <tbody>
               {views.map(({ source, hasChildren, open, locked, deletionBusy, tree }) => {
                 const depth = source.crawlDepth === undefined ? '' : `Depth ${source.crawlDepth}`;
-                const summary = [depth, childSummary(source)].filter(Boolean).join(' · ');
+                const docsText = childSummary(source);
                 const failed = source.children.filter((c) => FAILED_CHILD.includes(c.status)).length;
                 const retryable = source.children.filter((c) => c.status === 'crawl_failed').length;
                 const rootTarget = targetFor(source);
                 const rootId = selectionKey(rootTarget);
                 const rootSelectable = selectMode && eligible.has(rootId);
                 const rootSelected = rootSelectable && selected.has(rootId);
-                const rootExpandable = selectMode && hasChildren;
+                const rootExpandable = hasChildren;
                 const sourceChildIds = eligibleBySource.get(source.id) ?? [];
                 const allSourceSelected = sourceChildIds.length > 0 && sourceChildIds.every((id) => selected.has(id));
+                const showSelectAll = selectMode && open && sourceChildIds.length > 0;
 
                 const renderChildren = (parentId: string, ancestorLines: boolean[] = []): ReactNode =>
                   tree?.byParent.get(parentId)?.map((child, i, siblings) => {
@@ -406,32 +407,47 @@ export default function SourcesTable({
                             />
                           )}
                           <div className="min-w-0 flex-1">
-                            <span className="break-words font-semibold">{source.title}</span>
-                            {summary && (
-                              <span className="ml-2 text-xs tabular-nums text-[var(--color-text-secondary)]">
-                                {summary}
-                              </span>
-                            )}
-                            {selectMode && open && sourceChildIds.length > 0 && (
-                              <button
-                                type="button"
-                                className="source-select-btn ml-2 tabular-nums"
-                                onClick={() => {
-                                  setSelected((previous) => {
-                                    const next = new Set(previous);
-                                    for (const id of sourceChildIds) {
-                                      if (allSourceSelected) next.delete(id);
-                                      else next.add(id);
-                                    }
-                                    return next;
-                                  });
-                                  lastClickedRef.current = null;
-                                }}
-                              >
-                                {allSourceSelected ? 'Deselect all' : `Select all (${sourceChildIds.length})`}
-                              </button>
-                            )}
+                            <div className="break-words font-semibold">{source.title}</div>
                             <div className="mt-0.5 break-all font-mono text-xs text-[var(--color-text-secondary)]">{source.url}</div>
+                            {(docsText || depth || showSelectAll) && (
+                              <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-[var(--color-text-muted)]">
+                                {docsText && (
+                                  hasChildren ? (
+                                    <button
+                                      type="button"
+                                      className="meta-toggle tabular-nums"
+                                      aria-expanded={open}
+                                      onClick={() => toggle(source.id)}
+                                    >
+                                      {docsText}
+                                    </button>
+                                  ) : (
+                                    <span className="tabular-nums">{docsText}</span>
+                                  )
+                                )}
+                                {docsText && depth && <span aria-hidden="true">·</span>}
+                                {depth && <span className="tabular-nums">{depth}</span>}
+                                {showSelectAll && (
+                                  <button
+                                    type="button"
+                                    className="source-select-btn ml-1 tabular-nums"
+                                    onClick={() => {
+                                      setSelected((previous) => {
+                                        const next = new Set(previous);
+                                        for (const id of sourceChildIds) {
+                                          if (allSourceSelected) next.delete(id);
+                                          else next.add(id);
+                                        }
+                                        return next;
+                                      });
+                                      lastClickedRef.current = null;
+                                    }}
+                                  >
+                                    {allSourceSelected ? 'Deselect all' : `Select all (${sourceChildIds.length})`}
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </div>
                         </div>
                       </td>
@@ -476,25 +492,31 @@ export default function SourcesTable({
                       return (
                         <Fragment key={id}>
                           <tr
-                            className={`child-row border-b border-[var(--color-border-soft)]${selectMode ? ' row-selectable' : ''}`}
-                            onClick={selectMode ? (event) => {
+                            className="child-row row-selectable border-b border-[var(--color-border-soft)]"
+                            onClick={(event) => {
                               if (!ignoreRowClick(event)) toggle(id);
-                            } : undefined}
+                            }}
                           >
                             <td className="px-5 py-2.5">
                               <div className="child-indent">
                                 <span className="tree" aria-hidden="true" />
-                                <div className="min-w-0">
+                                <div className="flex min-w-0 flex-1 items-start gap-1.5">
                                   <RowToggle
                                     label={`${action} at depth ${depth} with no parent shown for ${source.title}`}
                                     open={groupOpen}
                                     onToggle={() => toggle(id)}
-                                  >
-                                    <span className="min-w-0">
-                                      Depth {depth} · Parent unavailable
-                                      <span className="ml-2 inline-block text-xs text-[var(--color-text-secondary)]">{action}</span>
-                                    </span>
-                                  </RowToggle>
+                                  />
+                                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                                    <span>Depth {depth} · Parent unavailable</span>
+                                    <button
+                                      type="button"
+                                      className="meta-toggle tabular-nums"
+                                      aria-expanded={groupOpen}
+                                      onClick={() => toggle(id)}
+                                    >
+                                      {action}
+                                    </button>
+                                  </div>
                                 </div>
                               </div>
                             </td>
@@ -722,17 +744,16 @@ function RetryButton({
   return <Tooltip text={disabled || busy ? undefined : tooltip} centered>{renderButton}</Tooltip>;
 }
 
-function RowToggle({ label, open, onToggle, children }: {
+function RowToggle({ label, open, onToggle }: {
   label: string;
   open: boolean;
   onToggle?: () => void;
-  children?: ReactNode;
 }) {
   if (!onToggle) return <span className="row-toggle-spacer" aria-hidden="true" />;
   return (
     <button
       type="button"
-      className={children ? 'row-toggle row-toggle-labeled' : 'row-toggle'}
+      className="row-toggle"
       aria-expanded={open}
       aria-label={label}
       onClick={onToggle}
@@ -740,7 +761,6 @@ function RowToggle({ label, open, onToggle, children }: {
       <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center" aria-hidden="true">
         <ChevronRight size={14} className={open ? 'rotate-90' : ''} />
       </span>
-      {children}
     </button>
   );
 }
@@ -793,16 +813,19 @@ function ChildRow({ child, selectMode, selectable, selected, onToggleSelect, anc
 }) {
   const action = documentToggleText(childCount, open);
   const canPick = selectMode && selectable;
+  const canExpandRow = !selectMode && childCount > 0;
   return (
     <tr
       className={`child-row ${last ? 'border-b border-[var(--color-border)]' : 'border-b border-[var(--color-border-soft)]'}${
-        canPick ? ' row-selectable' : ''
+        canPick || canExpandRow ? ' row-selectable' : ''
       }${canPick && selected ? ' row-selected' : ''}`}
       onMouseDown={canPick ? (event) => {
         if (event.shiftKey) event.preventDefault();
       } : undefined}
-      onClick={canPick ? (event) => {
-        if (!ignoreRowClick(event)) onToggleSelect(!selected, event.shiftKey);
+      onClick={canPick || canExpandRow ? (event) => {
+        if (ignoreRowClick(event)) return;
+        if (canPick) onToggleSelect(!selected, event.shiftKey);
+        else onToggle();
       } : undefined}
     >
       <td className="py-2.5 pl-5 pr-5">
@@ -811,51 +834,35 @@ function ChildRow({ child, selectMode, selectable, selected, onToggleSelect, anc
             <span key={depth} className={continues ? 'tree tree-guide' : 'tree'} aria-hidden="true" />
           ))}
           <span className={`tree tree-branch${last ? ' tree-last' : ''}`} aria-hidden="true" />
-          {childCount > 0 ? (
-            selectMode ? (
-              <div className="flex min-w-0 flex-1 items-start gap-1.5">
+          <div className="flex min-w-0 flex-1 items-start gap-1.5">
+            {childCount > 0 ? (
+              <>
                 <RowToggle label={`${action} found under ${child.title}`} open={open} onToggle={onToggle} />
-                {selectable && (
+                {canPick && (
                   <span className="mt-[0.0625rem] inline-flex h-5 w-5 shrink-0 items-center justify-center">
                     <CustomCheckbox label={`Select ${child.title}`} checked={selected} onChange={onToggleSelect} />
                   </span>
                 )}
-                <div className="min-w-0 flex-1">
-                  <div className="break-words">
-                    <span>{child.title}</span>
-                    <button type="button" className="source-select-btn ml-2" aria-expanded={open} onClick={onToggle}>
-                      {action}
-                    </button>
-                  </div>
-                  <div className="mt-0.5 break-all font-mono text-xs text-[var(--color-text-secondary)]">{child.url}</div>
-                </div>
-              </div>
+              </>
+            ) : canPick ? (
+              <span className="mt-[0.0625rem] inline-flex h-5 w-5 shrink-0 items-center justify-center">
+                <CustomCheckbox label={`Select ${child.title}`} checked={selected} onChange={onToggleSelect} />
+              </span>
             ) : (
-              <div className="min-w-0 flex-1">
-                <RowToggle label={`${action} found under ${child.title}`} open={open} onToggle={onToggle}>
-                  <span className="min-w-0 break-words">
-                    <span>{child.title}</span>
-                    <span className="ml-2 text-xs text-[var(--color-text-secondary)]">{action}</span>
-                  </span>
-                </RowToggle>
-                <div className="mt-0.5 ml-[1.625rem] break-all font-mono text-xs text-[var(--color-text-secondary)]">{child.url}</div>
-              </div>
-            )
-          ) : (
-            <div className="flex min-w-0 flex-1 items-start gap-1.5">
-              {canPick ? (
-                <span className="mt-[0.0625rem] inline-flex h-5 w-5 shrink-0 items-center justify-center">
-                  <CustomCheckbox label={`Select ${child.title}`} checked={selected} onChange={onToggleSelect} />
-                </span>
-              ) : (
-                <span className="row-toggle-spacer" aria-hidden="true" />
+              <span className="row-toggle-spacer" aria-hidden="true" />
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="break-words">{child.title}</div>
+              <div className="mt-0.5 break-all font-mono text-xs text-[var(--color-text-secondary)]">{child.url}</div>
+              {childCount > 0 && (
+                <div className="mt-1.5">
+                  <button type="button" className="meta-toggle tabular-nums" aria-expanded={open} onClick={onToggle}>
+                    {action}
+                  </button>
+                </div>
               )}
-              <div className="min-w-0 flex-1">
-                <div className="break-words">{child.title}</div>
-                <div className="mt-0.5 break-all font-mono text-xs text-[var(--color-text-secondary)]">{child.url}</div>
-              </div>
             </div>
-          )}
+          </div>
         </div>
       </td>
       <td className="px-5 py-2.5 whitespace-nowrap"><TypeBadge type={child.type} /></td>
