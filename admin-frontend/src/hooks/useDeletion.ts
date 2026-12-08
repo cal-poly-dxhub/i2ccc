@@ -1,16 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as api from '../services/api';
-import type { Child, Deletion, DeleteTarget, Source } from '../types';
+import type { Child, Deletion, DeletionMember, DeletionOperation, DeleteTarget, Source } from '../types';
 import type { Notice } from './useSources';
 
 const PENDING_KEY = 'i2-pending-deletions';
+const REQUESTS_KEY = 'i2-delete-request-ids';
 const POLL_MS = 2_000;
+const VERIFIED_EMPTY_MESSAGE = 'Deleted. No indexed passages were found.';
 
 interface Job extends Deletion {
   target: DeleteTarget;
 }
 
-export function deletionPending(deletion?: Deletion) {
+interface Submission {
+  id: string;
+  targets?: DeleteTarget[];
+}
+
+export function deletionPending(deletion?: Pick<Deletion, 'status'>) {
   return deletion?.status === 'queued' || deletion?.status === 'deleting';
 }
 
@@ -32,6 +39,58 @@ function restoreJobs(): Map<string, Job> {
   return new Map();
 }
 
+function restoreRequests(): Map<string, Submission> {
+  try {
+    const pairs: [string, Submission][] = JSON.parse(sessionStorage.getItem(REQUESTS_KEY) ?? '[]');
+    if (Array.isArray(pairs)) {
+      return new Map(pairs.filter((pair) => Array.isArray(pair) && typeof pair[0] === 'string' &&
+        typeof pair[1]?.id === 'string' && (pair[1].targets === undefined || Array.isArray(pair[1].targets))));
+    }
+  } catch {
+    // The dashboard can still recover accepted requests from the server rows.
+  }
+  return new Map();
+}
+
+function saveRequests(requests: Map<string, Submission>) {
+  try {
+    sessionStorage.setItem(REQUESTS_KEY, JSON.stringify([...requests]));
+  } catch {
+    // A retry within this visit still uses the same request IDs.
+  }
+}
+
+function unconfirmedJob(id: string, target: DeleteTarget): Job {
+  return { id, target, status: 'queued', checkFailed: true, unconfirmed: true };
+}
+
+function deletionResult(operation: DeletionOperation, target: DeleteTarget): DeletionMember | undefined {
+  if (operation.items) return operation.items.find((member) => key(member) === key(target));
+  if (operation.url !== undefined && key({ url: operation.url, rootUrl: operation.rootUrl }) !== key(target)) return;
+  return { url: target.url, rootUrl: target.rootUrl, status: operation.status, message: operation.message };
+}
+
+function outcomeNotice(results: readonly Pick<Deletion, 'status' | 'message'>[], title?: string): Notice {
+  if (results.length === 1) {
+    const [result] = results;
+    if (result.status === 'delete_failed') {
+      return { text: result.message || 'Deletion could not be verified. Try again.', tone: 'error' };
+    }
+    return { text: result.message || (title ? `Deleted ${title}.` : 'Deletion verified.'), tone: 'success' };
+  }
+  const deleted = results.filter((result) => result.status === 'deleted');
+  const failed = results.length - deleted.length;
+  const empty = deleted.filter((result) => result.message === VERIFIED_EMPTY_MESSAGE).length;
+  return {
+    text: [
+      deleted.length ? `${deleted.length} deletions verified.` : null,
+      failed ? `${failed} could not be verified.` : null,
+      empty ? `No indexed passages were found for ${empty}.` : null,
+    ].filter(Boolean).join(' '),
+    tone: failed ? (deleted.length ? 'warning' : 'error') : 'success',
+  };
+}
+
 function applyDeletion<T extends Source | Child>(row: T, jobs: Map<string, Job>, rootUrl?: string): T | null {
   const job = jobs.get(key({ url: row.url, rootUrl }));
   if (!job || job.target.addedAt !== row.addedAt ||
@@ -42,7 +101,17 @@ function applyDeletion<T extends Source | Child>(row: T, jobs: Map<string, Job>,
 }
 
 export function useDeletion(enabled: boolean, sources: Source[], onNotice: (notice: Notice) => void, refresh: () => void) {
-  const [jobs, setJobs] = useState(restoreJobs);
+  const [requests] = useState(restoreRequests);
+  const [jobs, setJobs] = useState(() => {
+    const restored = restoreJobs();
+    for (const { id, targets } of requests.values()) {
+      for (const target of targets ?? []) {
+        if (!restored.has(key(target))) restored.set(key(target), unconfirmedJob(id, target));
+      }
+    }
+    return restored;
+  });
+  const sending = useRef(new Set<string>());
   const latest = useRef(jobs);
   const callbacks = useRef({ onNotice, refresh });
   useEffect(() => { callbacks.current = { onNotice, refresh }; }, [onNotice, refresh]);
@@ -62,11 +131,16 @@ export function useDeletion(enabled: boolean, sources: Source[], onNotice: (noti
     const next = new Map(latest.current);
     let changed = false;
     const discover = (row: Source | Child, rootUrl?: string) => {
-      if (!row.deletion || !deletionPending(row.deletion)) return;
       const target = { url: row.url, title: row.title, addedAt: row.addedAt, rootUrl };
-      const found = next.get(key(target));
-      if (found?.id === row.deletion.id) return;
-      next.set(key(target), { ...row.deletion, target });
+      const slot = key(target);
+      const found = next.get(slot);
+      if (found && found.target.addedAt !== target.addedAt && !deletionPending(found)) {
+        next.delete(slot);
+        changed = true;
+      }
+      if (!row.deletion || !deletionPending(row.deletion)) return;
+      if (found?.id === row.deletion.id && found.target.addedAt === target.addedAt && !found.unconfirmed) return;
+      next.set(slot, { ...row.deletion, target });
       changed = true;
     };
     for (const source of sources) {
@@ -79,75 +153,174 @@ export function useDeletion(enabled: boolean, sources: Source[], onNotice: (noti
   useEffect(() => {
     if (!enabled) return;
     let stopped = false;
-    let checking = false;
-    const tick = async () => {
-      if (checking) return;
-      const pending = [...latest.current.values()].filter(deletionPending);
-      if (pending.length === 0) return;
-      checking = true;
+    const checking = new Set<string>();
+    const check = async (id: string, members: Job[], draft?: string) => {
+      if (checking.has(id)) return;
+      checking.add(id);
+      let operation: DeletionOperation | undefined;
+      let missing = false;
       try {
-        const responses = await Promise.allSettled(pending.map(async (job) => {
-          const result = await api.getDeletionStatus(job.id);
-          if (result.id !== job.id) throw new Error('Unexpected deletion operation.');
-          return result;
-        }));
-        if (stopped) return;
-        const next = new Map(latest.current);
-        const finished: Job[] = [];
-        let unavailable = false;
-        let changed = false;
-        for (const [index, response] of responses.entries()) {
-          const job = pending[index];
-          const slot = key(job.target);
-          if (next.get(slot)?.id !== job.id) continue;
-          if (response.status === 'rejected') {
-            if (response.reason instanceof api.ApiError && response.reason.status === 404) {
-              next.set(slot, { ...job, status: 'delete_failed', checkFailed: false,
-                message: 'The deletion outcome is unavailable. Refresh the list or try again.' });
-              changed = true;
-              unavailable = true;
-            } else if (!job.checkFailed) {
-              next.set(slot, { ...job, checkFailed: true });
-              changed = true;
-            }
-            continue;
-          }
-          const result = { ...response.value, target: job.target };
-          if (job.checkFailed || result.status !== job.status || result.message !== job.message) {
-            next.set(slot, result);
+        const response = await api.getDeletionStatus(id);
+        if (response.id === id) operation = response;
+      } catch (error) {
+        missing = error instanceof api.ApiError && error.status === 404;
+      } finally {
+        checking.delete(id);
+      }
+      if (stopped || sending.current.has(id)) return;
+      const next = new Map(latest.current);
+      const acknowledged = draft && operation?.items && members.every((job) => deletionResult(operation, job.target));
+      if (draft && requests.get(draft)?.targets && (acknowledged || missing)) {
+        if (acknowledged) requests.delete(draft);
+        else requests.set(draft, { id });
+        saveRequests(requests);
+      }
+
+      const tracked = new Set(members.map((job) => key(job.target)));
+      for (const job of next.values()) {
+        if (job.id === id) tracked.add(key(job.target));
+      }
+      let changed = false;
+      let finished = false;
+      let unavailable = Boolean(draft && missing);
+      let incomplete = false;
+      for (const job of members) {
+        const slot = key(job.target);
+        const current = next.get(slot);
+        if (current?.id !== id || current.target.addedAt !== job.target.addedAt || !deletionPending(current)) continue;
+        const member = operation && (operation.items || members.length === 1)
+          ? deletionResult(operation, job.target) : undefined;
+        if (missing && (!job.unconfirmed || current.unconfirmed)) {
+          next.set(slot, { ...current, status: 'delete_failed', checkFailed: false,
+            message: 'The deletion outcome is unavailable. Refresh the list or try again.' });
+          changed = true;
+          unavailable = true;
+        } else if (!member) {
+          incomplete = true;
+          if (!current.checkFailed) {
+            next.set(slot, { ...current, checkFailed: true });
             changed = true;
           }
-          if (!deletionPending(result)) finished.push(result);
+        } else if (current.checkFailed || member.status !== current.status || member.message !== current.message) {
+          next.set(slot, {
+            id: member.existingOperationId ?? id,
+            status: member.existingOperationId ? 'queued' : member.status,
+            message: member.existingOperationId ? undefined : member.message,
+            target: current.target,
+          });
+          changed = true;
+          if (!deletionPending(member)) finished = true;
         }
-        if (changed) update(next);
-        if (unavailable) {
-          callbacks.current.onNotice({ text: 'The deletion outcome is unavailable. The source list will refresh.', tone: 'warning' });
-          callbacks.current.refresh();
-        } else if (finished.length > 0) {
-          const failed = finished.find((job) => job.status === 'delete_failed');
-          const last = finished[finished.length - 1];
-          callbacks.current.onNotice(failed
-            ? { text: failed.message || `Deletion could not be verified for ${failed.target.title}. Try again.`, tone: 'error' }
-            : { text: finished.length > 1 ? `${finished.length} deletions verified.` : `Deleted ${last.target.title}.`, tone: 'success' });
-          callbacks.current.refresh();
-        }
-      } finally {
-        checking = false;
       }
+      if (changed) update(next);
+      if (unavailable) {
+        callbacks.current.onNotice({ text: 'The deletion outcome is unavailable. The source list will refresh.', tone: 'warning' });
+      } else if ((finished || acknowledged) && !incomplete && operation) {
+        const results = operation.items?.filter((item) => tracked.has(key(item))) ?? [operation];
+        if (results.length > 0 && results.every((result) => !deletionPending(result))) {
+          callbacks.current.onNotice(outcomeNotice(results, members[0]?.target.title));
+        }
+      }
+      if (unavailable || finished) callbacks.current.refresh();
     };
-    void tick();
+    const tick = () => {
+      const pending = new Map<string, Job[]>();
+      for (const job of latest.current.values()) {
+        if (!deletionPending(job) || sending.current.has(job.id)) continue;
+        const group = pending.get(job.id);
+        if (group) group.push(job);
+        else pending.set(job.id, [job]);
+      }
+      const unresolved = new Map<string, string>();
+      for (const [fingerprint, { id, targets }] of requests) {
+        if (!targets || sending.current.has(id)) continue;
+        unresolved.set(id, fingerprint);
+        const group = pending.get(id) ?? [];
+        const known = new Set(group.map((job) => key(job.target)));
+        pending.set(id, [...group, ...targets.filter((target) => !known.has(key(target)))
+          .map((target) => unconfirmedJob(id, target))]);
+      }
+      for (const [id, members] of pending) void check(id, members, unresolved.get(id));
+    };
+    tick();
     const interval = window.setInterval(tick, POLL_MS);
     return () => { stopped = true; window.clearInterval(interval); };
-  }, [enabled, update]);
+  }, [enabled, requests, update]);
 
-  const remove = useCallback(async (target: DeleteTarget) => {
-    const deletion = await api.deleteDocument(target);
-    if (!deletionPending(deletion)) throw new Error('Expected an active deletion operation.');
-    const next = new Map(latest.current);
-    next.set(key(target), { ...deletion, target });
-    update(next);
-    callbacks.current.refresh();
-  }, [update]);
+  const prepareDelete = useCallback((targets: DeleteTarget[]) => {
+    const chunks: { chunk: DeleteTarget[]; fingerprint: string; id: string }[] = [];
+    for (let start = 0; start < targets.length; start += api.MAX_DELETE_ITEMS) {
+      const chunk = targets.slice(start, start + api.MAX_DELETE_ITEMS);
+      const fingerprint = JSON.stringify(chunk.map((target) => [target.rootUrl, target.url, target.addedAt]));
+      const id = requests.get(fingerprint)?.id ?? window.crypto.randomUUID();
+      chunks.push({ chunk, fingerprint, id });
+    }
+    let nextChunk = 0;
+    return async () => {
+      const outcomes: DeletionMember[] = [];
+      for (; nextChunk < chunks.length; nextChunk++) {
+        const { chunk, fingerprint, id } = chunks[nextChunk];
+        const seenGenerations = new Map(chunk.map((target) => [
+          key(target), latest.current.get(key(target))?.target.addedAt,
+        ]));
+        const changedGeneration = (target: DeleteTarget, current?: Job) =>
+          current && current.target.addedAt !== target.addedAt && current.target.addedAt !== seenGenerations.get(key(target));
+        requests.set(fingerprint, { id, targets: chunk });
+        saveRequests(requests);
+        sending.current.add(id);
+        try {
+          const operation = await api.deleteDocuments(chunk, id);
+          const items = operation.items;
+          const results = chunk.flatMap((target) => {
+            const result = deletionResult(operation, target);
+            return result ? [{ target, result }] : [];
+          });
+          if (operation.id !== id || !items || items.length !== chunk.length || results.length !== chunk.length) {
+            throw new Error('The server did not confirm every selected document.');
+          }
+          const next = new Map(latest.current);
+          for (const { target, result } of results) {
+            const slot = key(target);
+            const current = next.get(slot);
+            const jobId = result.existingOperationId ?? id;
+            if (changedGeneration(target, current)) continue;
+            if (current?.id === jobId && !current.unconfirmed && (result.existingOperationId ||
+                (!deletionPending(current) && deletionPending(result)) ||
+                (current.status === 'deleting' && result.status === 'queued'))) continue;
+            next.set(slot, {
+              id: jobId, target,
+              status: result.existingOperationId ? 'queued' : result.status,
+              message: result.existingOperationId ? undefined : result.message,
+            });
+          }
+          update(next);
+          requests.delete(fingerprint);
+          if (items.every((item) => !deletionPending(item))) outcomes.push(...items);
+          callbacks.current.refresh();
+        } catch (error) {
+          if (error instanceof api.ApiError && [400, 403, 404, 409, 422].includes(error.status)) {
+            requests.delete(fingerprint);
+          } else {
+            const next = new Map(latest.current);
+            for (const target of chunk) {
+              const slot = key(target);
+              const prior = next.get(slot);
+              if (changedGeneration(target, prior) ||
+                  (prior && prior.target.addedAt === target.addedAt && deletionPending(prior))) continue;
+              next.set(slot, unconfirmedJob(id, target));
+            }
+            update(next);
+          }
+          if (outcomes.length > 0) callbacks.current.onNotice(outcomeNotice(outcomes, targets[0]?.title));
+          throw error;
+        } finally {
+          sending.current.delete(id);
+          saveRequests(requests);
+        }
+      }
+      if (outcomes.length > 0) callbacks.current.onNotice(outcomeNotice(outcomes, targets[0]?.title));
+    };
+  }, [requests, update]);
 
   const displayed = useMemo(() => sources.flatMap((source) => {
     const root = applyDeletion(source, jobs);
@@ -155,5 +328,5 @@ export function useDeletion(enabled: boolean, sources: Source[], onNotice: (noti
   }), [sources, jobs]);
 
   const pending = [...jobs.values()].filter(deletionPending);
-  return { displayed, remove, pendingCount: pending.length, checkFailed: pending.some((job) => job.checkFailed) };
+  return { displayed, prepareDelete, pendingCount: pending.length, checkFailed: pending.some((job) => job.checkFailed) };
 }

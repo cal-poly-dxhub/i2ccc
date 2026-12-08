@@ -7,6 +7,21 @@ export interface Deletion {
   status: DeleteStatus;
   message?: string;
   checkFailed?: boolean;
+  unconfirmed?: boolean;
+}
+
+export interface DeletionMember {
+  url: string;
+  rootUrl?: string;
+  status: DeleteStatus;
+  message?: string;
+  existingOperationId?: string;
+}
+
+export interface DeletionOperation extends Deletion {
+  url?: string;
+  rootUrl?: string;
+  items?: DeletionMember[];
 }
 
 export interface DeleteTarget {

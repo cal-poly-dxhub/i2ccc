@@ -1,4 +1,4 @@
-import type { Child, ChildrenPage, Deletion, DeleteStatus, DeleteTarget, Source, SourcesPage } from '../types';
+import type { Child, ChildrenPage, Deletion, DeletionOperation, DeleteStatus, DeleteTarget, Source, SourcesPage } from '../types';
 
 // In development Vite proxies /api/ to the deployed API (see vite.config.ts), which avoids CORS
 const baseUrl = import.meta.env.DEV ? '/api/' : (import.meta.env.VITE_API_ENDPOINT as string);
@@ -13,7 +13,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   const idToken = sessionStorage.getItem('cognito_id_token');
   if (idToken) headers.Authorization = `Bearer ${idToken}`;
@@ -22,6 +22,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   });
 
   if (response.status === 401) {
@@ -101,26 +102,60 @@ interface DeleteResponse {
   operation_id: string;
   status: DeleteStatus;
   message?: string;
+  url?: string;
+  root_url?: string;
+  items?: {
+    url: string;
+    root_url?: string;
+    status: DeleteStatus;
+    message?: string;
+    existing_operation_id?: string;
+  }[];
 }
 
-function deletionResponse(data: DeleteResponse): Deletion {
+const validDeleteStatus = (status: DeleteStatus) => ['queued', 'deleting', 'deleted', 'delete_failed'].includes(status);
+
+function deletionResponse(data: DeleteResponse): DeletionOperation {
   if (typeof data.operation_id !== 'string' || !data.operation_id ||
-      !['queued', 'deleting', 'deleted', 'delete_failed'].includes(data.status)) {
+      !validDeleteStatus(data.status) ||
+      (data.items !== undefined && (!Array.isArray(data.items) || data.items.some((item) =>
+        !item || typeof item.url !== 'string' || !item.url || !validDeleteStatus(item.status))))) {
     throw new Error('The server did not return a deletion status.');
   }
-  return { id: data.operation_id, status: data.status, message: data.message };
+  return {
+    id: data.operation_id,
+    status: data.status,
+    message: data.message,
+    url: data.url,
+    rootUrl: data.root_url,
+    items: data.items?.map((item) => ({
+      url: item.url,
+      rootUrl: item.root_url,
+      status: item.status,
+      message: item.message,
+      existingOperationId: item.existing_operation_id,
+    })),
+  };
 }
 
-export const deleteDocument = ({ url, rootUrl, addedAt }: DeleteTarget) =>
-  request<DeleteResponse>('POST', 'sources/delete', {
-    url,
-    ...(rootUrl ? { root_url: rootUrl } : {}),
-    ...(addedAt ? { crawl_ts: addedAt } : {}),
-  }).then(deletionResponse);
+function deletionTarget({ url, rootUrl, addedAt }: DeleteTarget) {
+  return { url, ...(rootUrl ? { root_url: rootUrl } : {}), ...(addedAt ? { crawl_ts: addedAt } : {}) };
+}
+
+export const MAX_DELETE_ITEMS = 25;
+
+function deletionRequest(method: 'GET' | 'POST', path: string, timeout: number, body?: unknown) {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeout);
+  return request<DeleteResponse>(method, path, body, controller.signal)
+    .then(deletionResponse).finally(() => window.clearTimeout(timer));
+}
+
+export const deleteDocuments = (targets: DeleteTarget[], requestId: string) =>
+  deletionRequest('POST', 'sources/delete', 30_000, { items: targets.map(deletionTarget), request_id: requestId });
 
 export const getDeletionStatus = (id: string) =>
-  request<DeleteResponse>('GET', `sources/delete/status?${new URLSearchParams({ operation_id: id })}`)
-    .then(deletionResponse);
+  deletionRequest('GET', `sources/delete/status?${new URLSearchParams({ operation_id: id })}`, 10_000);
 
 /** POST /ingest: starts ingestion of all pending documents. Throws ApiError 409 if one is already running. */
 export const startIngest = () => request<{ executionArn: string }>('POST', 'ingest');

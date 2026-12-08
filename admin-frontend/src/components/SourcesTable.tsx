@@ -1,5 +1,5 @@
 import { Check, ChevronRight, Loader2, RotateCw, Trash2 } from 'lucide-react';
-import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { PAGE_SIZES } from '../hooks/useSources';
 import type { RetryOptions } from '../hooks/useSources';
 import { deletionPending } from '../hooks/useDeletion';
@@ -20,7 +20,7 @@ interface Props {
   onPageChange: (page: number) => void;
   /** Retry these failed children of the source, or, without items, the whole source. */
   onRetry: (source: Source, options?: RetryOptions) => Promise<void>;
-  onDelete: (target: DeleteTarget) => Promise<void>;
+  prepareDelete: (targets: DeleteTarget[]) => () => Promise<void>;
   childLoad: Record<string, 'loading' | 'error'>;
   onLoadMoreChildren: (source: Source) => void;
 }
@@ -62,6 +62,19 @@ function documentToggleText(count: number, open: boolean) {
   return `${open ? 'Hide' : 'Show'} ${count} document${count === 1 ? '' : 's'}`;
 }
 
+function targetFor({ title, url, addedAt }: Source | Child, rootUrl?: string): DeleteTarget {
+  return { title, url, addedAt, rootUrl };
+}
+
+function selectionKey({ url, rootUrl, addedAt }: DeleteTarget) {
+  return JSON.stringify([rootUrl, url, addedAt]);
+}
+
+function visibleChildren(tree: ReturnType<typeof groupChildren>, parentId: string, expanded: Set<string>): Child[] {
+  return (tree.byParent.get(parentId) ?? []).flatMap((child) =>
+    expanded.has(child.id) ? [child, ...visibleChildren(tree, child.id, expanded)] : [child]);
+}
+
 export default function SourcesTable({
   sources,
   page,
@@ -70,7 +83,7 @@ export default function SourcesTable({
   hasNextPage,
   onPageChange,
   onRetry,
-  onDelete,
+  prepareDelete,
   childLoad,
   onLoadMoreChildren,
 }: Props) {
@@ -102,7 +115,62 @@ export default function SourcesTable({
     else next.add(id);
     return next;
   });
-  const [deleteTarget, selectDelete] = useState<DeleteTarget | null>(null);
+  const [deletePrompt, selectDelete] = useState<
+    ({ target: DeleteTarget } | { count: number }) & { submit: () => Promise<void> } | null
+  >(null);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const views = useMemo(() => sources.map((source) => {
+    const hasChildren = source.children.length > 0 || source.childrenTruncated || Boolean(source.childrenNextCursor);
+    const open = hasChildren && expanded.has(source.id);
+    const locked = source.status === 'crawl_in_progress' || sending?.source === source.id;
+    const deletionBusy = deletionPending(source.deletion) || source.children.some((child) => deletionPending(child.deletion));
+    return { source, hasChildren, open, locked, deletionBusy, tree: open ? groupChildren(source) : undefined };
+  }), [sources, expanded, sending?.source]);
+  const eligible = useMemo(() => {
+    const targets = new Map<string, DeleteTarget>();
+    for (const { source, hasChildren, locked, deletionBusy, tree } of views) {
+      if (locked) continue;
+      if (!hasChildren && !deletionBusy) {
+        const target = targetFor(source);
+        targets.set(selectionKey(target), target);
+      }
+      if (!tree) continue;
+      const visible = [source.id, ...tree.depthGroups.map(([, id]) => id).filter((id) => expanded.has(id))];
+      for (const id of visible) {
+        for (const child of visibleChildren(tree, id, expanded)) {
+          if (child.status === 'crawl_in_progress' || deletionPending(child.deletion)) continue;
+          const target = targetFor(child, source.url);
+          targets.set(selectionKey(target), target);
+        }
+      }
+    }
+    return targets;
+  }, [views, expanded]);
+  const selection = [...eligible].filter(([id]) => selected.has(id)).map(([, target]) => target);
+  useEffect(() => {
+    setSelected((previous) => {
+      const next = new Set([...previous].filter((id) => eligible.has(id)));
+      return next.size === previous.size ? previous : next;
+    });
+  }, [eligible]);
+  const checkboxFor = (target: DeleteTarget) => {
+    const id = selectionKey(target);
+    return eligible.has(id) && <SelectionCheckbox label={`Select ${target.title}`} checked={selected.has(id)}
+      onChange={(checked) => setSelected((previous) => {
+        const next = new Set(previous);
+        if (checked) next.add(id);
+        else next.delete(id);
+        return next;
+      })} />;
+  };
+  const deleteOne = (target: DeleteTarget) => selectDelete({ target, submit: prepareDelete([target]) });
+  const deleteSelection = () => {
+    const submit = prepareDelete(selection);
+    selectDelete({ count: selection.length, submit: async () => {
+      await submit();
+      setSelected(new Set());
+    } });
+  };
 
   if (sources.length === 0 && page === 0) {
     return <p className="card p-8 text-center text-sm text-[var(--color-text-secondary)]">No sources yet.</p>;
@@ -110,10 +178,23 @@ export default function SourcesTable({
 
   return (
     <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-end">
+        <span className="sr-only" role="status">{selection.length > 0 ? `${selection.length} selected` : ''}</span>
+        <button type="button" className="btn-secondary" aria-haspopup="dialog" disabled={selection.length === 0}
+          onClick={deleteSelection}>
+          <Trash2 size={14} aria-hidden="true" />
+          Delete selected{selection.length > 0 ? ` (${selection.length})` : ''}
+        </button>
+      </div>
       <div className="card overflow-x-auto">
         <table className="w-full border-collapse text-sm">
           <thead>
             <tr className="border-b border-[var(--color-border)] text-left text-[0.7rem] uppercase tracking-wider text-[var(--color-text-muted)]">
+              <th scope="col" className="w-11 pl-1">
+                <SelectionCheckbox label="Select all visible documents" checked={eligible.size > 0 && selection.length === eligible.size}
+                  mixed={selection.length > 0 && selection.length < eligible.size} disabled={eligible.size === 0}
+                  onChange={(checked) => setSelected(new Set(checked ? eligible.keys() : []))} />
+              </th>
               <th scope="col" className="w-[52%] min-w-64 px-5 py-3 font-semibold">Source</th>
               <th className="w-[14%] px-5 py-3 font-semibold">Type</th>
               <th className="w-[14%] px-5 py-3 font-semibold">Added</th>
@@ -121,17 +202,11 @@ export default function SourcesTable({
             </tr>
           </thead>
           <tbody>
-            {sources.map((source) => {
-              const hasChildren = source.children.length > 0 || source.childrenTruncated || Boolean(source.childrenNextCursor);
-              const open = hasChildren && expanded.has(source.id);
+            {views.map(({ source, hasChildren, open, locked, deletionBusy, tree }) => {
               const depth = source.crawlDepth === undefined ? '' : `Depth ${source.crawlDepth}`;
               const summary = [depth, childSummary(source)].filter(Boolean).join(' · ');
               const failed = source.children.filter((c) => FAILED_CHILD.includes(c.status)).length;
               const retryable = source.children.filter((c) => c.status === 'crawl_failed').length;
-              // No retries while it crawls, or while a retry of it is starting
-              const locked = source.status === 'crawl_in_progress' || sending?.source === source.id;
-              const deletionBusy = deletionPending(source.deletion) || source.children.some((child) => deletionPending(child.deletion));
-              const tree = open ? groupChildren(source) : undefined;
               const renderChildren = (parentId: string, ancestorLines: boolean[] = []): ReactNode =>
                 tree?.byParent.get(parentId)?.map((child, i, siblings) => {
                   const last = i === siblings.length - 1;
@@ -142,6 +217,7 @@ export default function SourcesTable({
                     <Fragment key={child.id}>
                       <ChildRow
                         child={child}
+                        selection={checkboxFor(targetFor(child, source.url))}
                         ancestorLines={ancestorLines}
                         last={last}
                         childCount={childCount}
@@ -156,7 +232,7 @@ export default function SourcesTable({
                           />
                           <DeleteButton title={child.title} deletion={child.deletion}
                             disabled={locked || child.status === 'crawl_in_progress' || deletionPending(child.deletion)}
-                            onClick={() => selectDelete({ ...child, rootUrl: source.url })} />
+                            onClick={() => deleteOne(targetFor(child, source.url))} />
                         </div>}
                       />
                       {childOpen && renderChildren(child.id, [...ancestorLines, !last])}
@@ -166,6 +242,7 @@ export default function SourcesTable({
               return (
                 <Fragment key={source.id}>
                   <tr className="border-b border-[var(--color-border-soft)]">
+                    <td className="pl-1">{checkboxFor(targetFor(source))}</td>
                     <td className="px-5 py-3.5">
                       <div className="flex items-start gap-1.5">
                         <RowToggle
@@ -208,10 +285,11 @@ export default function SourcesTable({
                         />
                         {!hasChildren && (
                           <DeleteButton title={source.title} deletion={source.deletion}
-                            disabled={locked || deletionBusy} onClick={() => selectDelete(source)} />
+                            disabled={locked || deletionBusy} onClick={() => deleteOne(targetFor(source))} />
                         )}
                         </div>
                       </div>
+                      <DeleteProgressMessage deletion={source.deletion} />
                       <DeleteFailure deletion={source.deletion} />
                     </td>
                   </tr>
@@ -222,6 +300,7 @@ export default function SourcesTable({
                     return (
                       <Fragment key={id}>
                         <tr className="border-b border-[var(--color-border-soft)]">
+                          <td />
                           <td className="px-5 py-2.5">
                             <div className="child-indent">
                               <span className="tree" aria-hidden="true" />
@@ -247,7 +326,7 @@ export default function SourcesTable({
                   })}
                   {open && (source.childrenTruncated || source.childrenNextCursor) && (
                     <tr className="border-b border-[var(--color-border-soft)]">
-                      <td colSpan={4} className="py-2.5 pl-16 pr-5 text-xs text-[var(--color-text-secondary)]">
+                      <td colSpan={5} className="py-2.5 pl-16 pr-5 text-xs text-[var(--color-text-secondary)]">
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                           {source.children.length > 0 && <span>Showing {source.children.length} documents.</span>}
                           {source.childrenNextCursor && (
@@ -287,7 +366,8 @@ export default function SourcesTable({
         </label>
         <Pager page={page} hasNext={hasNextPage} onChange={onPageChange} label="Sources" />
       </div>
-      {deleteTarget && <DeleteModal target={deleteTarget} onClose={() => selectDelete(null)} onSubmit={onDelete} />}
+      {deletePrompt && <DeleteModal {...('count' in deletePrompt ? { count: deletePrompt.count } : { target: deletePrompt.target })}
+        onClose={() => selectDelete(null)} onSubmit={deletePrompt.submit} />}
     </div>
   );
 }
@@ -484,8 +564,20 @@ function RowToggle({ label, open, onToggle, children }: {
   );
 }
 
-function ChildRow({ child, ancestorLines, last, childCount, open, onToggle, actions }: {
+function SelectionCheckbox({ label, checked, mixed = false, disabled = false, onChange }: {
+  label: string; checked: boolean; mixed?: boolean; disabled?: boolean; onChange: (checked: boolean) => void;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => { if (input.current) input.current.indeterminate = mixed; }, [mixed]);
+  return <label className="grid min-h-11 w-10 place-items-center">
+    <input ref={input} type="checkbox" className="selection-checkbox" aria-label={label} checked={checked}
+      disabled={disabled} onChange={(event) => onChange(event.currentTarget.checked)} />
+  </label>;
+}
+
+function ChildRow({ child, selection, ancestorLines, last, childCount, open, onToggle, actions }: {
   child: Child;
+  selection: ReactNode;
   ancestorLines: boolean[];
   last: boolean;
   childCount: number;
@@ -496,6 +588,7 @@ function ChildRow({ child, ancestorLines, last, childCount, open, onToggle, acti
   const action = documentToggleText(childCount, open);
   return (
     <tr className={`child-row ${last ? 'border-b border-[var(--color-border)]' : 'border-b border-[var(--color-border-soft)]'}`}>
+      <td className="pl-1">{selection}</td>
       <td className="py-2.5 pl-5 pr-5">
         <div className="child-indent">
           {ancestorLines.map((continues, depth) => (
@@ -524,6 +617,7 @@ function ChildRow({ child, ancestorLines, last, childCount, open, onToggle, acti
           {deletionPending(child.deletion) ? <DeleteProgress deletion={child.deletion} /> : <StatusBadge status={child.status} />}
           {actions}
         </div>
+        <DeleteProgressMessage deletion={child.deletion} />
         <DeleteFailure deletion={child.deletion} />
       </td>
     </tr>
@@ -543,10 +637,25 @@ function DeleteButton({ title, deletion, disabled, onClick }: {
 }
 
 function DeleteProgress({ deletion }: { deletion?: Deletion }) {
-  return <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs text-[var(--color-text-secondary)]">
-    <Loader2 size={13} aria-hidden="true" className="spin" />
-    {deletion?.checkFailed ? 'Checking deletion…' : deletion?.status === 'queued' ? 'Deletion queued' : 'Deleting…'}
-  </span>;
+  const label = deletion?.checkFailed ? 'Checking deletion…' : deletion?.status === 'queued' ? 'Deletion queued' : 'Deleting…';
+  const help = deletion?.unconfirmed ? 'We’ll check whether the server received this deletion request.' :
+    'You can close the dashboard. Deletion continues in the background.';
+  return <Tooltip text={help} centered>
+    {(descriptionId) => (
+      <button type="button" className="delete-progress text-xs text-[var(--color-text-secondary)]"
+        aria-describedby={descriptionId}>
+        <span className="flex items-center gap-1.5 whitespace-nowrap">
+          <Loader2 size={13} aria-hidden="true" className="spin" />
+          {label}
+        </span>
+      </button>
+    )}
+  </Tooltip>;
+}
+
+function DeleteProgressMessage({ deletion }: { deletion?: Deletion }) {
+  if (!deletionPending(deletion) || !deletion?.message) return null;
+  return <p className="mt-1.5 max-w-52 break-words text-xs text-[var(--color-text-secondary)]">{deletion.message}</p>;
 }
 
 function DeleteFailure({ deletion }: { deletion?: Deletion }) {

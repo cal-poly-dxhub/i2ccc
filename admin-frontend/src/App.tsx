@@ -27,7 +27,7 @@ export default function App() {
     ingestAll,
     startCrawl,
     retry,
-    remove,
+    prepareDelete,
     pendingDeletions,
     deletionCheckFailed,
     childLoad,
@@ -108,7 +108,7 @@ export default function App() {
             hasNextPage={hasNextPage}
             onPageChange={goToPage}
             onRetry={retry}
-            onDelete={remove}
+            prepareDelete={prepareDelete}
             childLoad={childLoad}
             onLoadMoreChildren={loadMoreChildren}
           />

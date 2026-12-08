@@ -282,6 +282,17 @@
   .retry-btn:focus-visible { outline: 2px solid var(--color-highlight); outline-offset: 1px; }
   .retry-btn:disabled { opacity: 0.4; cursor: default; }
   .delete-row-btn:hover:not(:disabled) { color: var(--color-destructive-text); }
+  .selection-checkbox {
+    width: 1rem;
+    height: 1rem;
+    accent-color: var(--color-highlight);
+  }
+  .selection-checkbox:focus-visible,
+  .delete-progress:focus-visible {
+    outline: 2px solid var(--color-highlight);
+    outline-offset: 3px;
+  }
+  .delete-progress { border-radius: 4px; }
   .more-documents {
     min-height: 1.75rem;
     color: var(--color-text-primary);

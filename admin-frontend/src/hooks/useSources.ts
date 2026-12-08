@@ -306,7 +306,7 @@ export function useSources(enabled: boolean) {
     ingestAll,
     startCrawl,
     retry,
-    remove: deletion.remove,
+    prepareDelete: deletion.prepareDelete,
     pendingDeletions: deletion.pendingCount,
     deletionCheckFailed: deletion.checkFailed,
     childLoad,
