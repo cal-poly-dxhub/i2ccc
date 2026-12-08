@@ -22,7 +22,7 @@ export interface RetryOptions {
 const ACTIVE_POLL_MS = 5_000;
 const IDLE_POLL_MS = 30_000;
 const STATUS_RETRY_MS = 2_000;
-const SUCCESS_NOTICE_MS = 5_000;
+export const SUCCESS_NOTICE_MS = 5_000;
 const BUSY_STATUSES: SourceStatus[] = ['crawl_in_progress', 'ingestion_started'];
 const FAILED_CHILD: Child['status'][] = ['crawl_failed', 'ingestion_failed'];
 const CHILD_PAGES_KEY = 'i2-child-pages';
@@ -196,13 +196,6 @@ export function useSources(enabled: boolean) {
     lastStatus.current = new Map(data.sources.map((s) => [s.id, s.status]));
     if (finished.length > 0) setNotice(finishedNotice(finished));
   }, [data]);
-
-  // The success message goes away by itself; a failure stays until the next click
-  useEffect(() => {
-    if (notice?.tone !== 'success') return;
-    const id = window.setTimeout(() => setNotice(null), SUCCESS_NOTICE_MS);
-    return () => window.clearTimeout(id);
-  }, [notice]);
 
   // Cursors belong to one page size, so start over from the first page
   const changePageSize = useCallback((size: number) => {

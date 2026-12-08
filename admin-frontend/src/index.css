@@ -97,6 +97,7 @@
 
   body {
     min-height: 100vh;
+    overflow-x: clip;
     background-color: var(--color-background);
     color: var(--color-text-primary);
   }
@@ -313,16 +314,46 @@
     pointer-events: none;
   }
   .toast {
+    position: relative;
+    overflow: hidden;
     display: flex;
     align-items: flex-start;
     gap: 0.625rem;
-    padding: 0.75rem 0.75rem 0.75rem 0.875rem;
+    padding: 0.75rem 0.75rem 0.875rem 0.875rem;
     box-shadow: var(--shadow-md);
     pointer-events: auto;
-    animation: toast-in 0.2s ease-out;
+    animation: toast-in 280ms cubic-bezier(0.16, 1, 0.3, 1);
   }
-  @keyframes toast-in { from { opacity: 0; transform: translateY(0.5rem); } to { opacity: 1; transform: none; } }
-  @media (prefers-reduced-motion: reduce) { .toast { animation: none; } }
+  .toast-exiting {
+    pointer-events: none;
+    animation: toast-out 240ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+  }
+  @keyframes toast-in {
+    from { opacity: 0; transform: translateX(calc(100% + 1.5rem)); }
+    to { opacity: 1; transform: none; }
+  }
+  @keyframes toast-out {
+    from { opacity: 1; transform: none; }
+    to { opacity: 0; transform: translateX(1.25rem); }
+  }
+  @keyframes toast-fade-out { from { opacity: 1; } to { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) {
+    .toast { animation: backdrop-in 140ms ease-out; }
+    .toast-exiting { animation: toast-fade-out 160ms ease-out forwards; }
+  }
+  .toast-progress {
+    position: absolute;
+    inset-inline: 0;
+    bottom: 0;
+    height: 2px;
+    background: var(--color-success);
+    opacity: 0.75;
+    transform-origin: left;
+    animation-name: toast-expire;
+    animation-timing-function: linear;
+    animation-fill-mode: forwards;
+  }
+  @keyframes toast-expire { from { transform: scaleX(1); } to { transform: scaleX(0); } }
   .toast-close {
     display: inline-flex;
     flex-shrink: 0;
