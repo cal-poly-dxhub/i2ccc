@@ -33,6 +33,9 @@
     --color-destructive-text: #b42318;
     --glass-nav: rgba(245, 245, 247, 0.84);
     --glass-bar: rgba(245, 245, 247, 0.92);
+    --tooltip-bg: #1d1d1f;
+    --tooltip-fg: #ffffff;
+    --tooltip-border: rgba(255, 255, 255, 0.08);
     --color-child-bg: color-mix(in srgb, var(--color-surface-muted) 42%, var(--color-surface));
     --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.07), 0 1px 2px rgba(0, 0, 0, 0.05);
     --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.08), 0 2px 4px rgba(0, 0, 0, 0.05);
@@ -60,6 +63,9 @@
     --color-destructive-text: #ff8177;
     --glass-nav: rgba(0, 0, 0, 0.84);
     --glass-bar: rgba(28, 28, 30, 0.92);
+    --tooltip-bg: #2c2c2e;
+    --tooltip-fg: #f5f5f5;
+    --tooltip-border: rgba(255, 255, 255, 0.14);
     --color-child-bg: rgba(255, 255, 255, 0.018);
     --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.25);
     --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.55), 0 2px 4px rgba(0, 0, 0, 0.30);
@@ -436,6 +442,71 @@
   .dark .row-selected:hover,
   .dark .child-row.row-selected:hover {
     background-color: color-mix(in srgb, var(--color-highlight) 18%, var(--color-surface));
+  }
+
+  /* Tooltips: bloom upward from the pointer tip, exit faster than entrance */
+  .tooltip-wrap {
+    pointer-events: none;
+    visibility: hidden;
+    transition: visibility 0s linear 110ms;
+  }
+  .tooltip-wrap[data-open="true"] {
+    visibility: visible;
+    transition: visibility 0s linear 0s;
+  }
+  .tooltip-bubble {
+    position: relative;
+    display: block;
+    border-radius: 7px;
+    border: 1px solid var(--tooltip-border);
+    background: var(--tooltip-bg);
+    color: var(--tooltip-fg);
+    padding: 0.3125rem 0.5625rem;
+    font-size: 0.75rem;
+    font-weight: 500;
+    line-height: 1.35;
+    white-space: pre-line;
+    box-shadow: var(--shadow-md);
+    opacity: 0;
+    transform: translateY(4px) scale(0.96);
+    transform-origin: var(--arrow-x, 50%) bottom;
+    transition:
+      opacity 110ms cubic-bezier(0.4, 0, 1, 1),
+      transform 110ms cubic-bezier(0.4, 0, 1, 1);
+  }
+  .tooltip-end .tooltip-bubble { transform-origin: calc(100% - 14px) bottom; }
+  .tooltip-wrap[data-open="true"] .tooltip-bubble {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    transition:
+      opacity 160ms cubic-bezier(0.16, 1, 0.3, 1),
+      transform 160ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .tooltip-arrow {
+    position: absolute;
+    bottom: -4px;
+    left: var(--arrow-x, 50%);
+    width: 7px;
+    height: 7px;
+    transform: translateX(-50%) rotate(45deg);
+    background: var(--tooltip-bg);
+    border-right: 1px solid var(--tooltip-border);
+    border-bottom: 1px solid var(--tooltip-border);
+  }
+  .tooltip-end .tooltip-arrow {
+    left: auto;
+    right: 11px;
+    transform: rotate(45deg);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .tooltip-bubble {
+      transform: none;
+      transition: opacity 100ms ease;
+    }
+    .tooltip-wrap[data-open="true"] .tooltip-bubble {
+      transform: none;
+      transition: opacity 120ms ease;
+    }
   }
 
   .source-select-btn {
