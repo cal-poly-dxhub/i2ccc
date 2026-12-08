@@ -7,6 +7,7 @@ import time
 
 import boto3
 import requests
+from botocore.exceptions import BotoCoreError, ClientError
 from add_video import process_video_data_and_add_to_opensearch
 from chunker import chunk_transcriptions
 from detect_scenes import run_scenedetect
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 # Get DynamoDB table name from environment variable
 PROCESSED_FILES_TABLE = os.getenv("PROCESSED_FILES_TABLE")
+SCRAPER_PREFIX = (os.getenv("SCRAPER_PREFIX") or "i2cc-scraper").rstrip("/") + "/"
 
 # Initialize DynamoDB client
 dynamodb = boto3.resource("dynamodb")
@@ -79,18 +81,17 @@ def get_s3_metadata(s3_uri):
     bucket, key = parse_s3_uri(s3_uri)
 
     try:
-        response = s3_client.head_object(Bucket=bucket, Key=key)
-        # Extract custom metadata (x-amz-meta-* headers)
-        custom_metadata = {
-            k.replace("x-amz-meta-", ""): v.replace("=", "-").replace("?", "")
-            if isinstance(v, str)
-            else v
-            for k, v in response.get("Metadata", {}).items()
-        }
-        return custom_metadata
-    except Exception as e:
-        logger.error(f"Error fetching S3 metadata for {s3_uri}: {str(e)}")
+        metadata = s3_client.head_object(Bucket=bucket, Key=key).get("Metadata", {})
+    except (BotoCoreError, ClientError) as exc:
+        if key.startswith(SCRAPER_PREFIX):
+            raise
+        logger.error("Error fetching S3 metadata for %s: %s", s3_uri, exc)
         return {}
+    scraper_key = metadata.get("scraper-key")
+    file_id = metadata.get("scraper-file-id")
+    if (key.startswith(SCRAPER_PREFIX) or scraper_key or file_id) and not (scraper_key and file_id):
+        raise ValueError(f"Missing scraper identifiers for {s3_uri}")
+    return metadata
 
 
 def main(media_file_uri, transcribe_uri, metadata):

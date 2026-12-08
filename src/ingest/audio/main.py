@@ -5,7 +5,7 @@ import time
 
 import boto3
 import requests
-from process_podcast import process_transcript_and_add_to_opensearch
+from process_podcast import get_s3_metadata, process_transcript_and_add_to_opensearch
 
 # Get DynamoDB table name from environment variable
 PROCESSED_FILES_TABLE = os.getenv("PROCESSED_FILES_TABLE")
@@ -38,35 +38,6 @@ def mark_file_processed(s3_uri):
         print(f"Marked {s3_uri} as processed in DynamoDB")
     except Exception as e:
         print(f"Error marking file as processed: {str(e)}")
-
-
-def get_s3_metadata(s3_uri):
-    """Extract metadata from S3 object custom metadata."""
-    s3_client = boto3.client("s3")
-
-    # Parse S3 URI
-    if s3_uri.startswith("s3://"):
-        path = s3_uri[5:]
-    else:
-        path = s3_uri
-
-    parts = path.split("/")
-    bucket = parts[0]
-    key = "/".join(parts[1:])
-
-    try:
-        response = s3_client.head_object(Bucket=bucket, Key=key)
-        # Extract custom metadata (x-amz-meta-* headers)
-        custom_metadata = {
-            k.replace("x-amz-meta-", ""): v.replace("=", "-").replace("?", "")
-            if isinstance(v, str)
-            else v
-            for k, v in response.get("Metadata", {}).items()
-        }
-        return custom_metadata
-    except Exception as e:
-        print(f"Error fetching S3 metadata for {s3_uri}: {str(e)}")
-        return {}
 
 
 def main(transcript_uri, media_file_uri, job_name, metadata):

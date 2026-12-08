@@ -5,6 +5,7 @@ from typing import List
 from urllib.parse import urlparse
 
 import boto3
+from botocore.exceptions import BotoCoreError, ClientError
 from opensearch_utils import bulk_add_to_opensearch, create_document
 
 REGION = os.getenv("AWS_REGION")
@@ -12,6 +13,7 @@ OPENSEARCH_ENDPOINT = os.getenv("OPENSEARCH_ENDPOINT")
 INDEX_NAME = os.getenv("INDEX_NAME")
 EMBEDDINGS_MODEL_ID = os.getenv("EMBEDDINGS_MODEL_ID")
 PROCESSED_FILES_TABLE = os.getenv("PROCESSED_FILES_TABLE")
+SCRAPER_PREFIX = (os.getenv("SCRAPER_PREFIX") or "i2cc-scraper").rstrip("/") + "/"
 
 # Get chunk size and overlap from environment variables, with fallback defaults
 CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "20000"))  # in characters
@@ -161,18 +163,17 @@ def get_s3_metadata(s3_uri):
     bucket, key = parse_s3_uri(s3_uri)
 
     try:
-        response = s3_client.head_object(Bucket=bucket, Key=key)
-        # Extract custom metadata (x-amz-meta-* headers)
-        custom_metadata = {
-            k.replace("x-amz-meta-", ""): v.replace("=", "-").replace("?", "")
-            if isinstance(v, str)
-            else v
-            for k, v in response.get("Metadata", {}).items()
-        }
-        return custom_metadata
-    except Exception as e:
-        print(f"Error fetching S3 metadata for {s3_uri}: {str(e)}")
+        metadata = s3_client.head_object(Bucket=bucket, Key=key).get("Metadata", {})
+    except (BotoCoreError, ClientError) as exc:
+        if key.startswith(SCRAPER_PREFIX):
+            raise
+        print(f"Error fetching S3 metadata for {s3_uri}: {exc}")
         return {}
+    scraper_key = metadata.get("scraper-key")
+    file_id = metadata.get("scraper-file-id")
+    if (key.startswith(SCRAPER_PREFIX) or scraper_key or file_id) and not (scraper_key and file_id):
+        raise ValueError(f"Missing scraper identifiers for {s3_uri}")
+    return metadata
 
 
 def is_file_processed(s3_uri):

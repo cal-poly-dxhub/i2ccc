@@ -33,6 +33,8 @@ def process_video_data_and_add_to_opensearch(
         if not scenes_data:
             raise ValueError("Scenes data is empty or None.")
 
+        relative_start_time = float(metadata.get("relative-start-time") or 0)
+
         logger.info(
             f"Successfully read JSON file. Found {len(scenes_data)} scenes."
         )
@@ -56,21 +58,16 @@ def process_video_data_and_add_to_opensearch(
             scene_number = scene.get("scene_number", 0)
             start_time = scene.get("start_time", 0)
             end_time = scene.get("end_time", 0)
-            relative_start_time = metadata.get("relative-start-time")
-
-            if not relative_start_time:
-                relative_start_time = 0
-
             # Common metadata for all documents from this scene
             combined_metadata = {
-                "start_time": start_time + int(relative_start_time),
-                "end_time": end_time,
+                **metadata,
+                "start_time": start_time + relative_start_time,
+                "end_time": end_time + relative_start_time,
                 "is_video": is_video,
                 "doc_id": video_id,
                 "slide_number": scene_number,
                 "special_instructions": special_instructions,
             }
-            combined_metadata.update(metadata)
 
             # If the scene has text process it
             if scene.get("ocr_text"):
@@ -143,6 +140,6 @@ if __name__ == "__main__":
         f"Adding video data from {json_file_path}, with s3_uri: {s3_uri}"
     )
     success = process_video_data_and_add_to_opensearch(
-        json_file_path, is_video, special_instructions, s3_uri, source_url
+        json_file_path, is_video, special_instructions, s3_uri, {"source-url": source_url}
     )
     logger.info("Success" if success else "Failure")

@@ -742,12 +742,12 @@ one of `crawl_into_store`, `expand`, `ingest`, returning `asdict(...)`.
   but not atomically together. A crash after a same-named file was replaced and before the Record
   is rewritten leaves the old Record over new bytes; the next run sees the source's version differs
   from the Record's and fetches again.
-- **i2ccc ingestion, as it is today.** Its routing Lambda reads only the first page of
-  `ListObjectsV2` (1000 keys) and its video chunker uploads chunks without object metadata, so
-  vectors of a video over 1.8 GB can't be found by `scraper-file-id`. Vectors indexed before a
-  metadata-only change (e.g. a newly known parent folder) keep the old values. OpenSearch
-  Serverless search lags indexing by up to a minute, so vectors indexed in that window can be
-  missed by invalidation.
+- **i2ccc ingestion.** Its routing Lambda reads only the first page of `ListObjectsV2` (1000 keys).
+  New video parts inherit the original object's metadata and carry both the original
+  `scraper-parent-file-id` and their own `scraper-file-id`. Older parts were uploaded without
+  metadata and need reconciliation before their vectors can be identified by scraper ID. Vectors
+  indexed before a metadata-only change (e.g. a newly known parent folder) keep the old values.
+  OpenSearch Serverless search lags indexing, which can delay visibility during invalidation.
 - **Captions after the window.** A recording still without captions 14 days after download
   is no longer checked (`--force` re-fetches it).
 - **Pages are always re-fetched** (internet2.edu offers no cheap change check); only the

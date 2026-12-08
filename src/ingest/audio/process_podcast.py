@@ -6,6 +6,7 @@ import time
 from typing import Any, Dict
 
 import boto3
+from botocore.exceptions import BotoCoreError, ClientError
 from langchain_aws import BedrockEmbeddings
 from llm_interface import generate_response
 from opensearch_utils import bulk_add_to_opensearch, create_document
@@ -15,10 +16,33 @@ INDEX_NAME = os.getenv("INDEX_NAME")
 REGION = os.getenv("AWS_REGION")
 EMBEDDINGS_MODEL_ID = os.getenv("EMBEDDINGS_MODEL_ID")
 PROCESSED_FILES_TABLE = os.getenv("PROCESSED_FILES_TABLE")
+SCRAPER_PREFIX = (os.getenv("SCRAPER_PREFIX") or "i2cc-scraper").rstrip("/") + "/"
 
 # Initialize DynamoDB client
 dynamodb = boto3.resource("dynamodb")
 processed_files_table = dynamodb.Table(PROCESSED_FILES_TABLE)
+
+
+def get_s3_metadata(s3_uri: str) -> dict[str, str]:
+    bucket, _, key = s3_uri.removeprefix("s3://").partition("/")
+    s3_client = boto3.client("s3")
+    try:
+        metadata = s3_client.head_object(Bucket=bucket, Key=key).get("Metadata", {})
+    except (BotoCoreError, ClientError) as exc:
+        if key.startswith(SCRAPER_PREFIX):
+            raise
+        print(f"Error fetching S3 metadata for {s3_uri}: {exc}")
+        return {}
+    validate_scraper_metadata(s3_uri, metadata)
+    return metadata
+
+
+def validate_scraper_metadata(s3_uri: str, metadata: dict[str, str]) -> None:
+    _, _, key = s3_uri.removeprefix("s3://").partition("/")
+    scraper_key = metadata.get("scraper-key")
+    file_id = metadata.get("scraper-file-id")
+    if (key.startswith(SCRAPER_PREFIX) or scraper_key or file_id) and not (scraper_key and file_id):
+        raise ValueError(f"Missing scraper identifiers for {s3_uri}")
 
 
 def is_file_processed(s3_uri):
@@ -201,11 +225,15 @@ def create_modified_transcript(
 
 
 def process_transcript_and_add_to_opensearch(
-    transcribe_json_file: str, s3_uri: str, source_url: str
+    transcribe_json_file: str, s3_uri: str, source_url: str | dict[str, str]
 ):
     print("Starting transcript processing...")
 
     try:
+        s3_metadata = {"source-url": source_url} if isinstance(source_url, str) else source_url.copy()
+        validate_scraper_metadata(s3_uri, s3_metadata)
+        # Older audio vectors stored a metadata object in this field.
+        s3_metadata.pop("url", None)
         labeled_segments = add_speaker_labels(transcribe_json_file)
         speaker_data = identify_speakers(
             "\n".join([segment[0] for segment in labeled_segments])
@@ -245,8 +273,8 @@ def process_transcript_and_add_to_opensearch(
 
                 # Create metadata dictionary with all additional fields
                 metadata = {
+                    **s3_metadata,
                     "doc_id": doc_id,
-                    "url": source_url,
                     "is_training_resource": False,
                     "special_instructions": "The above is a snippet from the following podcast episode: "
                     + podcast_id,
@@ -308,9 +336,10 @@ if __name__ == "__main__":
     if is_file_processed(s3_uri):
         print(f"File {s3_uri} has already been processed. Skipping.")
         sys.exit(0)
-    
+
+    metadata = {**get_s3_metadata(s3_uri), "source-url": source_url}
     success = process_transcript_and_add_to_opensearch(
-        transcribe_json_file, s3_uri, source_url
+        transcribe_json_file, s3_uri, metadata
     )
     
     if success:
