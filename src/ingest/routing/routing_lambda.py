@@ -142,6 +142,7 @@ def lambda_handler(event, context):
     response = s3.list_objects_v2(Bucket=bucket, Prefix=prefix)
 
     results = []
+    scraper_prefix = (os.environ.get('SCRAPER_PREFIX') or 'i2cc-scraper').rstrip('/') + '/'
 
     if "Contents" in response:
         for obj in response["Contents"]:
@@ -172,6 +173,7 @@ def lambda_handler(event, context):
                         "s3_uri": s3_uri,
                         "data_type": file_extension,
                         "timestamp": context.aws_request_id,
+                        "etag": obj.get("ETag", "") if key.startswith(scraper_prefix) else "",
                     }
                 )
             else:

@@ -3,7 +3,7 @@ Context (what a run shares: store, options, config, session, Drive client)."""
 import logging
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Optional, TYPE_CHECKING
@@ -142,9 +142,11 @@ class Context:
                  work_dir: Optional[Path | str] = None,
                  on_download: Optional[Callable[[], None]] = None,
                  budget: Optional[float] = None, reserve: float = 30.0,
-                 progress: Progress = NULL_PROGRESS):
+                 progress: Progress = NULL_PROGRESS,
+                 source_scope: Callable[[Iterable[str]], AbstractContextManager] = nullcontext):
         self.store = store
         self.progress = progress
+        self.source_scope = source_scope
         self.current_url = ''
         self.on_download = on_download
         self.options = options or Options()

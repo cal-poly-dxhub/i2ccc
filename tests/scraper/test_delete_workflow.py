@@ -12,7 +12,7 @@ from i2cc_scraper.aws.delete_worker import DeleteWorker, EMPTY_SEARCH_MESSAGE, V
 from i2cc_scraper.aws.deletion import DeletionConflict
 from i2cc_scraper.aws.invalidate import IngestInvalidator
 from i2cc_scraper.aws.s3store import file_id
-from i2cc_scraper.aws.writer_gate import scraper_run_finished, scraper_writer
+from i2cc_scraper.aws.writer_gate import SourceDeletionInProgress, scraper_run_finished, scraper_writer, source_writer
 from i2cc_scraper.downloader.commit import store_keys_for_url
 from i2cc_scraper.downloader.errors import TransientError
 from i2cc_scraper.store import Record
@@ -81,7 +81,8 @@ def workflow(aws_backend, documents, split_s3_store, monkeypatch):
         now += seconds
 
     worker = DeleteWorker(ddb, documents=documents.table.name, operations='deletions', locks='locks',
-                          store=split_s3_store, invalidator=invalidator, clock=clock, monotonic=clock)
+                          store=split_s3_store, invalidator=invalidator, clock=clock, monotonic=clock,
+                          source_scopes=api.SOURCE_SCOPED_DELETION)
     worker.sleep = sleep
     return worker, documents, ddb, request
 
@@ -102,6 +103,11 @@ def indexed_workflow(workflow):
         }}],
     )
     return workflow
+
+
+@pytest.fixture
+def enable_source_leases(monkeypatch):
+    monkeypatch.setenv('SOURCE_SCOPED_DELETION', 'enabled')
 
 
 def status(request, operation_id):
@@ -958,6 +964,114 @@ def test_root_waits_for_its_queued_children(indexed_workflow):
     assert status(request, root)['status'] == 'queued' and documents.get(ROOT)
     worker.run(root, CTX)
     assert status(request, root)['status'] == 'deleted' and documents.get(ROOT) is None
+
+
+def test_scoped_deletes_run_during_ingest_and_use_independent_source_leases(enable_source_leases, indexed_workflow,
+                                                                        monkeypatch):
+    from botocore.exceptions import ClientError
+    from src.ingest.writer_gate import writer as ingest_writer
+    from test_deletion import saved, put
+
+    worker, documents, ddb, request = indexed_workflow
+    monkeypatch.setenv('SCRAPER_PREFIX', worker.store.prefix)
+    ddb.put_item(TableName='locks', Item={'PK': {'S': 'ingest-lock'}, 'execution_arn': {'S': 'current-ingestion'}})
+    first_url, second_url = ROOT + '/first.pdf', ROOT + '/second.pdf'
+    files = {}
+    search = Search({})
+    worker.invalidator.opensearch = search
+    for url in (first_url, second_url):
+        key, object_key = saved(worker.store, url, name='Paper.pdf', marker=True)
+        put(worker.store, object_key)
+        etag = worker.store.client.head_object(Bucket=worker.store.bucket, Key=object_key)['ETag']
+        files[url] = key, f's3://{worker.store.bucket}/{object_key}', etag
+        search.docs[url] = {'type': 'pdf', 'metadata.scraper-key': key}
+        documents.table.put_item(Item={'item_url': url, 'root_url': ROOT, 'store_key': key, 'item_type': 'pdf',
+                                       'item_status': 'crawl_success', 'tracked_with_ingest_ids': True,
+                                       'ingest_identity_since_creation': True})
+    first_job = submit_group(request, first_url)['operation_id']
+    second_job = None
+    advance_clock = worker.sleep
+    elapsed = 0
+    worker.monotonic = lambda: elapsed
+
+    def lease(url):
+        key = {'PK': {'S': 'source-delete#' + files[url][0]}}
+        return ddb.get_item(TableName='locks', Key=key).get('Item', {})
+
+    def sleep(seconds):
+        nonlocal elapsed, second_job
+        elapsed += seconds
+        advance_clock(seconds)
+        if second_job is None:
+            assert lease(first_url)['delete_owner'] == {'S': CTX.aws_request_id}
+            with pytest.raises(ddb.exceptions.TransactionCanceledException):
+                with ingest_writer(60, *files[first_url][1:]):
+                    pytest.fail('ingestion acquired the deleting source')
+            with ingest_writer(60, *files[second_url][1:]):
+                pass
+            second_job = submit_group(request, second_url)['operation_id']
+        elif elapsed < 75:
+            assert lease(second_url)['delete_owner'] == {'S': CTX.aws_request_id}
+        search.refresh()
+
+    worker.sleep = sleep
+    worker.run(first_job, CTX)
+    assert elapsed < 150
+    assert all(status(request, job)['status'] == 'deleted' for job in (first_job, second_job))
+    assert all(documents.get(url) is None and 'delete_owner' not in lease(url) for url in files)
+    assert ddb.get_item(TableName='locks', Key={'PK': {'S': 'ingest-lock'}})['Item']['execution_arn'] == {
+        'S': 'current-ingestion'}
+    assert not search.docs
+    with pytest.raises(ClientError):
+        with ingest_writer(60, *files[first_url][1:]):
+            pytest.fail('a queued ingestion started after its source object was deleted')
+
+
+def test_old_crawl_cannot_republish_a_deleted_source(enable_source_leases, workflow, monkeypatch):
+    from i2cc_scraper.aws import writer_gate
+    from test_deletion import saved
+
+    worker, documents, _, request = workflow
+    url = ROOT + '/history.pdf'
+    key, _ = saved(worker.store, url, name='Paper.pdf', marker=True)
+    documents.table.put_item(Item={'item_url': url, 'root_url': ROOT, 'store_key': key, 'item_type': 'pdf',
+                                   'item_status': 'crawl_success', 'tracked_with_ingest_ids': True,
+                                   'ingest_identity_since_creation': True})
+    monkeypatch.setattr(writer_gate, 'time', SimpleNamespace(time=worker.clock))
+    with scraper_writer(CTX, 'old-crawl', start=True):
+        pass
+    job = submit(request, url, root_url=ROOT)
+    worker.run(job, CTX)
+    assert status(request, job)['status'] == 'deleted'
+    worker.sleep(1)
+
+    with scraper_writer(CTX, 'old-crawl'):
+        with pytest.raises(SourceDeletionInProgress):
+            with source_writer((key,)):
+                pytest.fail('a queued crawl acquired the deleted source')
+    with scraper_writer(CTX, 'new-crawl', start=True):
+        with source_writer((key,)):
+            pass
+
+
+def test_scoped_delete_preserves_a_source_being_written(enable_source_leases, workflow):
+    from test_deletion import saved
+
+    worker, documents, ddb, request = workflow
+    url = ROOT + '/busy.pdf'
+    key, _ = saved(worker.store, url, name='Paper.pdf', marker=True)
+    documents.table.put_item(Item={'item_url': url, 'root_url': ROOT, 'store_key': key, 'item_type': 'pdf',
+                                   'item_status': 'crawl_success', 'tracked_with_ingest_ids': True,
+                                   'ingest_identity_since_creation': True})
+    ddb.put_item(TableName='locks', Item={'PK': {'S': 'writer#ingest#busy'}, 'scope_safe': {'BOOL': True},
+                                         'source_keys': {'SS': [key]}, 'expires_at': {'N': str(int(worker.clock()) + 60)}})
+    job = submit(request, url, root_url=ROOT)
+    worker.run(job, CTX)
+    outcome = status(request, job)
+    assert outcome['status'] == 'delete_failed' and 'still being written' in outcome['message']
+    lease = ddb.get_item(TableName='locks', Key={'PK': {'S': 'source-delete#' + key}})['Item']
+    assert 'delete_owner' not in lease and 'crawl_after_ms' not in lease
+    assert documents.get(url) and worker.store.get(key)
 
 
 def test_queue_lookup_failure_preserves_stream_delivery(indexed_workflow, monkeypatch):

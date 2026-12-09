@@ -149,9 +149,10 @@ def get_filename_from_s3_uri(s3_uri):
 def lambda_handler(event, context):
     try:
         s3_uri = event["s3_uri"]
+        etag = event.get("etag", "")
 
         # Check if file has already been processed
-        if is_file_processed(processed_files_table, s3_uri):
+        if is_file_processed(processed_files_table, s3_uri, etag):
             print(f"File {s3_uri} has already been processed. Skipping.")
             return {
                 "statusCode": 200,
@@ -160,7 +161,7 @@ def lambda_handler(event, context):
                 ),
             }
 
-        metadata = get_s3_metadata(s3_uri)
+        metadata = get_s3_metadata(s3_uri, etag=etag)
 
         text = get_text_from_s3_uri(s3_uri)
 
@@ -189,7 +190,7 @@ def lambda_handler(event, context):
             }
 
         # Mark file as processed in DynamoDB
-        mark_file_processed(processed_files_table, s3_uri, "text_lambda")
+        mark_file_processed(processed_files_table, s3_uri, "text_lambda", etag)
 
         return {
             "statusCode": 200,

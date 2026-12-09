@@ -47,6 +47,7 @@ from ..config import Config
 from ..downloader import (Context, DeadlineExceeded, DownloadError, DownloadResult, Reason,
                           Source, classify_error, crawl_into_store, dedupe, expand,
                           failed_result, ingest as ingest_one)
+from ..downloader.commit import store_keys_for_url
 from ..downloader.models import FAILED
 from ..logs import setup_logging
 from ..netguard import validate_start_url
@@ -55,7 +56,7 @@ from ..url_classifier import classify_url
 from .documents import IN_PROGRESS, CrawlInProgress, DocumentsStore
 from .invalidate import IngestInvalidator, opensearch_client
 from .s3store import S3Store, read_json, write_json
-from .writer_gate import scraper_run_finished, scraper_writer
+from .writer_gate import scraper_run_finished, scraper_writer, source_writer
 
 log = logging.getLogger('i2cc_scraper.aws')
 
@@ -132,7 +133,7 @@ def _context(lambda_context, drive: bool = False, progress=NULL_PROGRESS) -> Con
 
         store.invalidator.check = check
     return Context(store, config=config, drive=_drive_client() if drive else None, budget=budget,
-                   progress=progress,
+                   progress=progress, source_scope=source_writer,
                    reserve=min(60.0, budget * 0.1))
 
 
@@ -330,7 +331,8 @@ def _ingest(event: dict, lambda_context, run_id: str) -> dict:
     item = Source.of(event['item'])
     with _context(lambda_context, drive=True, progress=_reporter(_root_url(event), run_id)) as ctx:
         try:
-            result = ingest_one(item, ctx)    # TransientError: raised, for the retry
+            with source_writer(store_keys_for_url(item.url)):
+                result = ingest_one(item, ctx)    # TransientError: raised, for the retry
         except DeadlineExceeded as exc:       # a retry would run out of time the same way
             result = failed_result(item.url, item.kind, exc, item.link_text)
             ctx.progress.content(item.url, 'failed', result=asdict(result),

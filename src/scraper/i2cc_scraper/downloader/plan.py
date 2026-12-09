@@ -5,9 +5,9 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, TYPE_CHECKING
 
 from .api import FETCHERS, as_store, ingest, save_page
-from .commit import _predict_key, deferred_result, failed_result
+from .commit import _predict_key, deferred_result, failed_result, page_key, store_keys_for_url
 from .drive import Expanded, expand, folder_result
-from .errors import DeadlineExceeded, DiskFullError, DownloadError, Reason, classify_error
+from .errors import DeadlineExceeded, DiskFullError, DownloadError, Reason, TransientError, classify_error
 from .google_urls import EXPORT_FORMATS, parse_google_url
 from .models import (DEFERRED, FAILED, _field, Context, DownloadResult, Options,
     Source)
@@ -257,7 +257,7 @@ def crawl_into_store(start_url: str, ctx: Context, max_depth: int = 1, *,
     """
     pages: list[DownloadResult] = []
 
-    def on_page(page: CrawlResult) -> None:
+    def store_page(page: CrawlResult) -> None:
         ctx.progress.discovered(page.url, page.type, title=page.title, depth=page.depth)
         if page.text:
             ctx.progress.content(page.url, 'checking')
@@ -277,6 +277,14 @@ def crawl_into_store(start_url: str, ctx: Context, max_depth: int = 1, *,
                                  result=asdict(result), error=result.error, reason=result.reason)
         else:
             ctx.progress.content(page.url, 'skipped', reason='no_text')
+
+    def on_page(page: CrawlResult) -> None:
+        keys = (*store_keys_for_url(page.url), page_key(page.url))
+        try:
+            with ctx.source_scope(keys):
+                store_page(page)
+        except TransientError as exc:
+            pages.append(failed_result(page.url, page.type, exc, page.title))
 
     left = ctx.time_left()
     if left is not None and crawl_options.get('time_limit') is None:

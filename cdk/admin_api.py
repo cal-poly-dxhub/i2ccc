@@ -29,6 +29,7 @@ class AdminApi(Construct):
         run_table: dynamodb.ITable,
         ingestion_state_machine: sfn.IStateMachine,
         scraper_state_machine: sfn.IStateMachine,
+        source_scoped_deletion: str = "disabled",
         # Fixed name, to avoid circular references with other constructs
         function_name: str = None,
         **kwargs,
@@ -96,6 +97,7 @@ class AdminApi(Construct):
             "LOCK_TABLE": lock_table.table_name,
             "RUN_TABLE": run_table.table_name,
             "DELETIONS_TABLE": deletions_table.table_name,
+            "SOURCE_SCOPED_DELETION": source_scoped_deletion,
             "STATE_MACHINE_ARN": ingestion_state_machine.state_machine_arn,
             "SCRAPER_MACHINE_ARN": scraper_state_machine.state_machine_arn
         }

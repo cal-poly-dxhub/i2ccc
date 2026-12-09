@@ -369,6 +369,7 @@ class RagIngest(Construct):
             environment={
                 "DEFAULT_BUCKET": input_assets_bucket.bucket_name,
                 "PROCESSED_FILES_TABLE": processed_files_table.table_name,
+                "SCRAPER_PREFIX": scraper_prefix.rstrip("/") + "/",
             },
         )
 
@@ -647,7 +648,7 @@ class RagIngest(Construct):
         def writer_permissions(principal):
             principal.add_to_policy(iam.PolicyStatement(
                 actions=["dynamodb:ConditionCheckItem"], resources=[lock_table.table_arn],
-                conditions={"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": [LOCK_KEY]},
+                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": [LOCK_KEY, "source-delete#*"]},
                             "Null": {"dynamodb:LeadingKeys": "false"}},
             ))
             principal.add_to_policy(iam.PolicyStatement(
@@ -659,7 +660,10 @@ class RagIngest(Construct):
         for fn in (routing_lambda, text_lambda, pdf_lambda, chunk_video_lambda, quarantine_lambda):
             fn.add_environment("LOCK_TABLE", lock_table.table_name)
             writer_permissions(fn.role)
-        for fn in (text_lambda, pdf_lambda, chunk_video_lambda):
+        routing_lambda.add_to_role_policy(iam.PolicyStatement(
+            actions=["dynamodb:Scan"], resources=[lock_table.table_arn],
+        ))
+        for fn in (text_lambda, pdf_lambda, chunk_video_lambda, quarantine_lambda):
             fn.add_environment("SCRAPER_PREFIX", scraper_prefix)
         for container in (audio_container, video_container):
             container.add_environment("LOCK_TABLE", lock_table.table_name)
@@ -814,6 +818,7 @@ class RagIngest(Construct):
                 "Settings": {"ShowSpeakerLabels": True, "MaxSpeakerLabels": 5},
             },
             iam_resources=["*"],
+            result_path="$.transcribe",
         )
 
         wait_audio_transcribe = sfn.Wait(
@@ -828,9 +833,10 @@ class RagIngest(Construct):
             service="transcribe",
             action="getTranscriptionJob",
             parameters={
-                "TranscriptionJobName.$": "$.TranscriptionJob.TranscriptionJobName"
+                "TranscriptionJobName.$": "$.transcribe.TranscriptionJob.TranscriptionJobName"
             },
             iam_resources=["*"],
+            result_path="$.transcribe",
         )
 
         audio_job_complete = sfn.Choice(self, "AudioJobComplete")
@@ -879,9 +885,10 @@ class RagIngest(Construct):
             service="transcribe",
             action="deleteTranscriptionJob",
             parameters={
-                "TranscriptionJobName.$": "$.TranscriptionJob.TranscriptionJobName"
+                "TranscriptionJobName.$": "$.transcribe.TranscriptionJob.TranscriptionJobName"
             },
             iam_resources=["*"],
+            result_path=sfn.JsonPath.DISCARD,
         )
 
         # Video branch - Start with file size check
@@ -925,6 +932,7 @@ class RagIngest(Construct):
                 "chunk_num.$": "$$.Map.Item.Value.chunk_num",
                 "start_time.$": "$$.Map.Item.Value.start_time",
                 "duration.$": "$$.Map.Item.Value.duration",
+                "etag.$": "$$.Map.Item.Value.etag",
             },
         )
 
@@ -942,6 +950,7 @@ class RagIngest(Construct):
                 "Settings": {"ShowSpeakerLabels": True, "MaxSpeakerLabels": 5},
             },
             iam_resources=["*"],
+            result_path="$.transcribe",
         )
 
         # Chunk transcription (for chunked videos)
@@ -958,6 +967,7 @@ class RagIngest(Construct):
                 "Settings": {"ShowSpeakerLabels": True, "MaxSpeakerLabels": 5},
             },
             iam_resources=["*"],
+            result_path="$.transcribe",
         )
 
         wait_video_transcribe = sfn.Wait(
@@ -972,9 +982,10 @@ class RagIngest(Construct):
             service="transcribe",
             action="getTranscriptionJob",
             parameters={
-                "TranscriptionJobName.$": "$.TranscriptionJob.TranscriptionJobName"
+                "TranscriptionJobName.$": "$.transcribe.TranscriptionJob.TranscriptionJobName"
             },
             iam_resources=["*"],
+            result_path="$.transcribe",
         )
 
         video_job_complete = sfn.Choice(self, "VideoJobComplete")
@@ -992,9 +1003,10 @@ class RagIngest(Construct):
             service="transcribe",
             action="getTranscriptionJob",
             parameters={
-                "TranscriptionJobName.$": "$.TranscriptionJob.TranscriptionJobName"
+                "TranscriptionJobName.$": "$.transcribe.TranscriptionJob.TranscriptionJobName"
             },
             iam_resources=["*"],
+            result_path="$.transcribe",
         )
 
         chunk_job_complete = sfn.Choice(self, "ChunkJobComplete")
@@ -1006,9 +1018,10 @@ class RagIngest(Construct):
             service="transcribe",
             action="deleteTranscriptionJob",
             parameters={
-                "TranscriptionJobName.$": "$.TranscriptionJob.TranscriptionJobName"
+                "TranscriptionJobName.$": "$.transcribe.TranscriptionJob.TranscriptionJobName"
             },
             iam_resources=["*"],
+            result_path=sfn.JsonPath.DISCARD,
         )
 
         process_video = tasks.EcsRunTask(
@@ -1119,9 +1132,9 @@ class RagIngest(Construct):
             payload=sfn.TaskInput.from_object(
                 {
                     "s3_uri": sfn.JsonPath.string_at(
-                        "$.TranscriptionJob.Media.MediaFileUri"
+                        "$.s3_uri"
                     ),
-                    "error": sfn.JsonPath.string_at("$.TranscriptionJob.FailureReason"),
+                    "error": sfn.JsonPath.string_at("$.transcribe.TranscriptionJob.FailureReason"),
                     "cause": "Audio transcription job failed",
                     "original_data": sfn.JsonPath.entire_payload,
                 }
@@ -1135,13 +1148,13 @@ class RagIngest(Construct):
 
         audio_job_complete.when(
             sfn.Condition.string_equals(
-                "$.TranscriptionJob.TranscriptionJobStatus", "COMPLETED"
+                "$.transcribe.TranscriptionJob.TranscriptionJobStatus", "COMPLETED"
             ),
             process_audio,
         )
         audio_job_complete.when(
             sfn.Condition.string_equals(
-                "$.TranscriptionJob.TranscriptionJobStatus", "FAILED"
+                "$.transcribe.TranscriptionJob.TranscriptionJobStatus", "FAILED"
             ),
             quarantine_failed_audio,
         )
@@ -1180,9 +1193,9 @@ class RagIngest(Construct):
             payload=sfn.TaskInput.from_object(
                 {
                     "s3_uri": sfn.JsonPath.string_at(
-                        "$.TranscriptionJob.Media.MediaFileUri"
+                        "$.s3_uri"
                     ),
-                    "error": sfn.JsonPath.string_at("$.TranscriptionJob.FailureReason"),
+                    "error": sfn.JsonPath.string_at("$.transcribe.TranscriptionJob.FailureReason"),
                     "cause": "Chunk transcription job failed",
                     "original_data": sfn.JsonPath.entire_payload,
                 }
@@ -1202,13 +1215,13 @@ class RagIngest(Construct):
 
         chunk_job_complete.when(
             sfn.Condition.string_equals(
-                "$.TranscriptionJob.TranscriptionJobStatus", "COMPLETED"
+                "$.transcribe.TranscriptionJob.TranscriptionJobStatus", "COMPLETED"
             ),
             process_video_chunk,
         )
         chunk_job_complete.when(
             sfn.Condition.string_equals(
-                "$.TranscriptionJob.TranscriptionJobStatus", "FAILED"
+                "$.transcribe.TranscriptionJob.TranscriptionJobStatus", "FAILED"
             ),
             quarantine_failed_chunk,
         )
@@ -1236,9 +1249,9 @@ class RagIngest(Construct):
             payload=sfn.TaskInput.from_object(
                 {
                     "s3_uri": sfn.JsonPath.string_at(
-                        "$.TranscriptionJob.Media.MediaFileUri"
+                        "$.s3_uri"
                     ),
-                    "error": sfn.JsonPath.string_at("$.TranscriptionJob.FailureReason"),
+                    "error": sfn.JsonPath.string_at("$.transcribe.TranscriptionJob.FailureReason"),
                     "cause": "Video transcription job failed",
                     "original_data": sfn.JsonPath.entire_payload,
                 }
@@ -1252,13 +1265,13 @@ class RagIngest(Construct):
 
         video_job_complete.when(
             sfn.Condition.string_equals(
-                "$.TranscriptionJob.TranscriptionJobStatus", "COMPLETED"
+                "$.transcribe.TranscriptionJob.TranscriptionJobStatus", "COMPLETED"
             ),
             process_video,
         )
         video_job_complete.when(
             sfn.Condition.string_equals(
-                "$.TranscriptionJob.TranscriptionJobStatus", "FAILED"
+                "$.transcribe.TranscriptionJob.TranscriptionJobStatus", "FAILED"
             ),
             quarantine_failed_video,
         )

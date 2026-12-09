@@ -102,6 +102,8 @@ Cognito emails a temporary password to that address; sign in on the Cognito UI a
 cdk deploy
 ```
 
+For an existing deployment, leave `SourceScopedDeletion` disabled during the first deployment of the updated scraper and ingestion writers. After earlier crawl and ingestion executions and their media tasks have finished, deploy with `--parameters SourceScopedDeletion=enabled`. Eligible single-document deletes can then run during unrelated ingestion. Parent and bulk deletions continue to use the exclusive lease.
+
 ### 4. Deploy the frontend
 
 From the repository root:

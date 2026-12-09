@@ -649,7 +649,7 @@ def insert_document(doc: dict, metadata: Dict[str, str]):
         return False
 
 
-def process_pdf(s3_uri, metadata, bucket_name, s3_file_path):
+def process_pdf(s3_uri, metadata, bucket_name, s3_file_path, etag=""):
     print(f"Processing {os.path.basename(s3_file_path)}")
 
     document, local_pdf_path = extract_textract_data(s3, s3_uri, bucket_name)
@@ -668,7 +668,7 @@ def process_pdf(s3_uri, metadata, bucket_name, s3_file_path):
         )
 
         # Mark file as processed in DynamoDB
-        mark_file_processed(processed_files_table, s3_uri, "pdf_processor")
+        mark_file_processed(processed_files_table, s3_uri, "pdf_processor", etag)
 
         return {
             "statusCode": 200,
@@ -694,9 +694,10 @@ def lambda_handler(event, context):
         print(f"Event: {json.dumps(event)}")
 
         s3_uri = event["s3_uri"]
+        etag = event.get("etag", "")
         
         # Check if file has already been processed
-        if is_file_processed(processed_files_table, s3_uri):
+        if is_file_processed(processed_files_table, s3_uri, etag):
             print(f"File {s3_uri} has already been processed. Skipping.")
             return {
                 "statusCode": 200,
@@ -704,9 +705,9 @@ def lambda_handler(event, context):
             }
         
         bucket_name, s3_file_path = parse_s3_uri(s3_uri)
-        metadata = get_s3_metadata(s3_uri, s3_client=s3)
+        metadata = get_s3_metadata(s3_uri, s3_client=s3, etag=etag)
 
-        return process_pdf(s3_uri, metadata, bucket_name, s3_file_path)
+        return process_pdf(s3_uri, metadata, bucket_name, s3_file_path, etag)
 
     except Exception as e:
         print(f"Error processing PDF: {str(e)}")

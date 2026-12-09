@@ -16,9 +16,9 @@ dynamodb = boto3.resource("dynamodb")
 processed_files_table = dynamodb.Table(PROCESSED_FILES_TABLE)
 
 
-def main(transcript_uri, media_file_uri, job_name, metadata):
+def main(transcript_uri, media_file_uri, job_name, metadata, etag=""):
     # Check if file has already been processed
-    if is_file_processed(processed_files_table, media_file_uri):
+    if is_file_processed(processed_files_table, media_file_uri, etag):
         print(f"File {media_file_uri} has already been processed. Skipping.")
         return {
             "statusCode": 200,
@@ -42,7 +42,7 @@ def main(transcript_uri, media_file_uri, job_name, metadata):
     
     if success:
         # Mark file as processed in DynamoDB
-        mark_file_processed(processed_files_table, media_file_uri, "audio_main")
+        mark_file_processed(processed_files_table, media_file_uri, "audio_main", etag)
         print(
             f"Processed and added {os.path.basename(media_file_uri)} to OpenSearch successfully."
         )
@@ -80,26 +80,26 @@ def run():
     input_data = json.loads(step_function_input)
 
     try:
-        transcript_uri = input_data["TranscriptionJob"]["Transcript"][
+        job = input_data.get("transcribe", input_data)["TranscriptionJob"]
+        etag = input_data.get("etag", "")
+        transcript_uri = job["Transcript"][
             "TranscriptFileUri"
         ]
 
-        job_name = input_data["TranscriptionJob"]["TranscriptionJobName"]
-        media_file_uri = input_data["TranscriptionJob"]["Media"]["MediaFileUri"]
-
-        # Get metadata from S3 custom metadata instead of transcribe tags
-        metadata = get_s3_metadata(media_file_uri)
+        job_name = job["TranscriptionJobName"]
+        media_file_uri = job["Media"]["MediaFileUri"]
 
     except Exception as e:
         print(f"Error processing step function input: {e}")
         sys.exit(1)
 
-    result = main(transcript_uri, media_file_uri, job_name, metadata)
+    with media_writer(media_file_uri, etag):
+        metadata = get_s3_metadata(media_file_uri, etag=etag)
+        result = main(transcript_uri, media_file_uri, job_name, metadata, etag)
     print(result)
 
     sys.exit(0 if result.get("statusCode") == 200 else 1)
 
 
 if __name__ == "__main__":
-    with media_writer():
-        run()
+    run()

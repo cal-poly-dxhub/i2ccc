@@ -122,6 +122,9 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
         }},
     })
     resources = template.to_json()['Resources']
+    template.has_parameter('SourceScopedDeletion', {
+        'Type': 'String', 'Default': 'disabled', 'AllowedValues': ['disabled', 'enabled'],
+    })
     template.has_resource_properties('AWS::Lambda::Function', {
         'ImageConfig': {'Command': ['i2cc_scraper.aws.handlers.delete']},
         'ReservedConcurrentExecutions': 1,
@@ -130,6 +133,7 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
             'LOCK_TABLE': stack.resolve(ingest.lock_table.table_name),
             'DELETIONS_TABLE': stack.resolve(admin.deletions_table.table_name),
             'DELETION_QUEUE_INDEX': 'queued_deletions',
+            'SOURCE_SCOPED_DELETION': {'Ref': 'SourceScopedDeletion'},
         }},
     })
     template.has_resource_properties('AWS::Lambda::EventSourceMapping', {
@@ -169,6 +173,7 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
     assert 'quarantine/custom/scraper/' in worker_policies and '/data/' not in worker_policies
     assert 'custom/scraper/pages/*.metadata.json' in worker_policies
     assert '/index/queued_deletions' in worker_policies and 'dynamodb:Query' in worker_policies
+    assert 'source-delete#*' in worker_policies
     processed_policy = [statement for key, policy in resources.items()
                         if policy['Type'] == 'AWS::IAM::Policy' and 'DocumentDeletionWorker' in key
                         for statement in policy['Properties']['PolicyDocument']['Statement']

@@ -15,6 +15,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 SCRAPER_PREFIX = (os.getenv("SCRAPER_PREFIX") or "i2cc-scraper").rstrip("/") + "/"
+INDEXING_PROCESSORS = {"audio_main", "pdf_processor", "text_lambda", "video_processor"}
 
 
 def parse_s3_uri(s3_uri):
@@ -42,15 +43,16 @@ def validate_scraper_metadata(s3_uri, metadata):
         raise ValueError(f"Missing scraper identifiers for {s3_uri}")
 
 
-def get_s3_metadata(s3_uri, s3_client=None):
+def get_s3_metadata(s3_uri, s3_client=None, *, etag=""):
     """Keep scraper metadata exact and normalize legacy metadata."""
     s3_client = s3_client or boto3.client("s3")
     bucket, key = parse_s3_uri(s3_uri)
 
     try:
-        metadata = s3_client.head_object(Bucket=bucket, Key=key).get("Metadata", {})
+        condition = {"IfMatch": etag} if etag else {}
+        metadata = s3_client.head_object(Bucket=bucket, Key=key, **condition).get("Metadata", {})
     except (BotoCoreError, ClientError) as exc:
-        if key.startswith(SCRAPER_PREFIX):
+        if etag or key.startswith(SCRAPER_PREFIX):
             raise
         logger.error("Error fetching S3 metadata for %s: %s", s3_uri, exc)
         return {}
@@ -64,33 +66,40 @@ def get_s3_metadata(s3_uri, s3_client=None):
     }
 
 
-def is_file_processed(table, s3_uri):
+def is_file_processed(table, s3_uri, etag=""):
     """Return True if s3_uri is recorded in the processed-files DynamoDB table.
 
     Returns False on lookup errors, so the file is processed again.
     """
     try:
-        response = table.get_item(Key={"s3_uri": s3_uri})
-        return "Item" in response
+        item = table.get_item(Key={"s3_uri": s3_uri}, ConsistentRead=bool(etag)).get("Item")
+        return bool(item and (not etag or
+                    (item.get("etag") == etag and item.get("processor") in INDEXING_PROCESSORS)))
     except Exception as e:
         logger.error(f"Error checking if file is processed: {str(e)}")
         return False
 
 
-def mark_file_processed(table, s3_uri, processor):
+def mark_file_processed(table, s3_uri, processor, etag=""):
     """Record s3_uri in the processed-files DynamoDB table.
 
     ``processor`` names the component that handled the file. Errors are
     logged and swallowed.
     """
+    if etag:
+        bucket, key = parse_s3_uri(s3_uri)
+        boto3.client("s3").head_object(Bucket=bucket, Key=key, IfMatch=etag)
     try:
         table.put_item(
             Item={
                 "s3_uri": s3_uri,
                 "timestamp": int(time.time()),
                 "processor": processor,
+                **({"etag": etag} if etag else {}),
             }
         )
         logger.info(f"Marked {s3_uri} as processed in DynamoDB")
     except Exception as e:
+        if etag:
+            raise
         logger.error(f"Error marking file as processed: {str(e)}")

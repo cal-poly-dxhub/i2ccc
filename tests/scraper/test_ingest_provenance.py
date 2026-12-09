@@ -144,7 +144,8 @@ def test_split_video_preserves_original_and_part_ids_and_offsets(s3, video, vect
     monkeypatch.setattr(chunker, "get_video_duration", lambda path: 3_601.5)
     monkeypatch.setattr(chunker, "create_video_chunk", lambda src, dest, start, duration: Path(dest).write_bytes(b"part"))
 
-    result = chunker.lambda_handler({"s3_uri": original_uri, "file_size_bytes": 3 * 1024**3}, None)
+    etag = s3.head_object(Bucket=BUCKET, Key=original_key)["ETag"]
+    result = chunker.lambda_handler({"s3_uri": original_uri, "file_size_bytes": 3 * 1024**3, "etag": etag}, None)
     first, second = result["chunks"]
     assert result["original_deleted"] is True
     with pytest.raises(ClientError):
@@ -153,6 +154,7 @@ def test_split_video_preserves_original_and_part_ids_and_offsets(s3, video, vect
     for part in result["chunks"]:
         head = s3.head_object(Bucket=BUCKET, Key=part["key"])
         assert head["ContentType"] == "video/mp4"
+        assert part["etag"] == head["ETag"]
         assert head["Metadata"] == {
             **source_metadata,
             "scraper-file-id": file_id(part["key"]),
