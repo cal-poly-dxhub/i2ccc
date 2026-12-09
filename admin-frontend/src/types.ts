@@ -46,6 +46,8 @@ export type SourceStatus =
   | 'ingestion_started'
   | 'ingestion_complete';
 
+export type IngestionStatus = 'in_progress' | 'completed';
+
 /** Child item status, as stored in the documents table (item_status). */
 export type ChildStatus =
   | 'crawl_in_progress'
@@ -79,6 +81,8 @@ export interface Source {
   url: string;
   type: SourceType;
   status: SourceStatus;
+  ingestionStatus?: IngestionStatus;
+  ingestionError?: string;
   addedAt: string; // crawl_ts, ISO timestamp
   /** Configured depth of the crawl, when recorded. */
   crawlDepth?: number;

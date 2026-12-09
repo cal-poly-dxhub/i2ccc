@@ -196,6 +196,7 @@ class ScraperPipeline(Construct):
         # changed with conditional UpdateItem only; Plan also drops the row of a link that
         # turned out to be a folder, and the steps that finish a run query its indexes.
         def documents_access(fn, *, delete=False, indexes=()):
+            fn.add_environment("TRACK_SOURCE_INGESTION", "true")
             fn.add_to_role_policy(iam.PolicyStatement(
                 actions=["dynamodb:GetItem", "dynamodb:UpdateItem"]
                 + (["dynamodb:DeleteItem"] if delete else []),

@@ -364,7 +364,7 @@ class RagIngest(Construct):
             runtime=lambda_.Runtime.PYTHON_3_13,
             handler="routing.routing_lambda.lambda_handler",
             code=lambda_.Code.from_asset(INGEST_DIR),
-            timeout=Duration.minutes(1),
+            timeout=Duration.minutes(5),
             memory_size=1024,
             environment={
                 "DEFAULT_BUCKET": input_assets_bucket.bucket_name,
@@ -372,6 +372,29 @@ class RagIngest(Construct):
                 "SCRAPER_PREFIX": scraper_prefix.rstrip("/") + "/",
             },
         )
+        status_table = dynamodb.Table(
+            self, "IngestionStatus",
+            partition_key=dynamodb.Attribute(name="pk", type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name="sk", type=dynamodb.AttributeType.STRING),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            time_to_live_attribute="expires_at",
+            removal_policy=RemovalPolicy.RETAIN,
+        )
+        status_fn = lambda_.Function(
+            self, "IngestionStatusHandler",
+            runtime=lambda_.Runtime.PYTHON_3_13,
+            handler="routing.ingestion_status.handler",
+            code=lambda_.Code.from_asset(INGEST_DIR),
+            timeout=Duration.minutes(5),
+            environment={"INGESTION_STATUS_TABLE": status_table.table_name,
+                         "PROCESSED_FILES_TABLE": processed_files_table.table_name},
+        )
+        routing_lambda.add_environment("INGESTION_STATUS_TABLE", status_table.table_name)
+        for fn in (routing_lambda, status_fn):
+            status_table.grant_read_write_data(fn)
+        status_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["dynamodb:GetItem"], resources=[processed_files_table.table_arn],
+        ))
 
         text_lambda = lambda_.DockerImageFunction(
             self,
@@ -670,6 +693,12 @@ class RagIngest(Construct):
             container.add_environment("SCRAPER_PREFIX", scraper_prefix)
             container.add_environment("MEDIA_RUNTIME_SECONDS", str(step_function_timeout_hours * 3600))
         writer_permissions(task_role)
+        status_fn.add_environment("LOCK_TABLE", lock_table.table_name)
+        status_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["dynamodb:ConditionCheckItem"], resources=[lock_table.table_arn],
+            conditions={"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": [LOCK_KEY]},
+                        "Null": {"dynamodb:LeadingKeys": "false"}},
+        ))
 
         # One row per execution with its progress counters (total, completed, failed).
         # The unlock function sets expires_at when the execution ends.
@@ -705,6 +734,33 @@ class RagIngest(Construct):
         # A document reached the end of its branch / was quarantined or its task failed
         count_completed = count_state("CountCompleted", "completed")
         count_failed = count_state("CountFailed", "failed")
+        def record_outcome(construct_id, success, next_state):
+            return tasks.LambdaInvoke(
+                self, construct_id, lambda_function=status_fn,
+                payload=sfn.TaskInput.from_object({
+                    "execution": sfn.JsonPath.string_at("$$.Execution.Id"),
+                    "s3_uri": sfn.JsonPath.string_at("$.s3_uri"),
+                    "success": success,
+                }),
+                result_path=sfn.JsonPath.DISCARD,
+            ).next(next_state)
+
+        document_complete = record_outcome("RecordDocumentIngested", True, count_completed)
+        document_failed = record_outcome("RecordDocumentIngestFailed", False, count_failed)
+
+        def verify_media(construct_id, success, failure):
+            verify = tasks.LambdaInvoke(
+                self, construct_id, lambda_function=status_fn,
+                payload=sfn.TaskInput.from_object({
+                    "verify": True, "s3_uri": sfn.JsonPath.string_at("$.s3_uri"),
+                    "etag": sfn.JsonPath.string_at("$.etag"),
+                }),
+                result_path="$.verified_ingestion",
+            )
+            verify.add_catch(failure, errors=["States.ALL"], result_path=sfn.JsonPath.DISCARD)
+            return verify.next(sfn.Choice(self, construct_id + "Result").when(
+                sfn.Condition.boolean_equals("$.verified_ingestion.Payload", True), success,
+            ).otherwise(failure))
         count_failed.next(
             sfn.Succeed(
                 self,
@@ -789,7 +845,8 @@ class RagIngest(Construct):
             self,
             "routing-task",
             lambda_function=routing_lambda,
-            payload=sfn.TaskInput.from_json_path_at("$"),
+            payload=sfn.TaskInput.from_object({"input": sfn.JsonPath.entire_payload,
+                                               "execution": sfn.JsonPath.string_at("$$.Execution.Id")}),
             result_path="$.routing_result",
             retry_on_service_exceptions=True,
         )
@@ -876,7 +933,7 @@ class RagIngest(Construct):
         # input file, so leave it in place for next run rather than quarantining it.
         # Counted as failed.
         process_audio.add_catch(
-            count_failed, errors=["States.ALL"], result_path="$.task_error"
+            document_failed, errors=["States.ALL"], result_path="$.task_error"
         )
 
         delete_transcription_job = tasks.CallAwsService(
@@ -912,7 +969,6 @@ class RagIngest(Construct):
             lambda_function=chunk_video_lambda,
             payload=sfn.TaskInput.from_json_path_at("$"),
             result_path="$.chunking_result",
-            output_path="$.chunking_result.Payload",
             retry_on_service_exceptions=True,
         )
 
@@ -921,7 +977,9 @@ class RagIngest(Construct):
             self,
             "ProcessVideoChunks",
             max_concurrency=3,
-            items_path="$.chunks",
+            items_path="$.chunking_result.Payload.chunks",
+            result_path="$.chunk_outcomes",
+            result_selector={"failed.$": "States.ArrayContains($[*].success, false)"},
             parameters={
                 "s3_uri.$": "$$.Map.Item.Value.s3_uri",
                 "bucket.$": "$$.Map.Item.Value.bucket",
@@ -1056,7 +1114,7 @@ class RagIngest(Construct):
         )
         # Video container failed after retries; file left for next run. Counted as failed.
         process_video.add_catch(
-            count_failed, errors=["States.ALL"], result_path="$.task_error"
+            document_failed, errors=["States.ALL"], result_path="$.task_error"
         )
 
         # Separate task for processing video chunks (same task definition, different state)
@@ -1090,10 +1148,11 @@ class RagIngest(Construct):
             max_attempts=2,
             backoff_rate=2.0,
         )
-        video_chunk_task_failed = sfn.Succeed(
-            self,
-            "VideoChunkTaskFailedNonFatal",
-            comment="Video chunk ingestion container failed after retries; chunk left for next run",
+        video_chunk_task_failed = sfn.Pass(
+            self, "VideoChunkFailed", result=sfn.Result.from_object({"success": False}),
+        )
+        video_chunk_task_complete = sfn.Pass(
+            self, "VideoChunkComplete", result=sfn.Result.from_object({"success": True}),
         )
         process_video_chunk.add_catch(
             video_chunk_task_failed, errors=["States.ALL"], result_path="$.task_error"
@@ -1144,7 +1203,7 @@ class RagIngest(Construct):
         )
 
         # Succeed state after quarantine (don't fail the entire workflow)
-        quarantine_failed_audio.next(count_failed)
+        quarantine_failed_audio.next(document_failed)
 
         audio_job_complete.when(
             sfn.Condition.string_equals(
@@ -1162,10 +1221,15 @@ class RagIngest(Construct):
 
         process_audio.next(delete_transcription_job)
         # End of the audio and non-chunked video branches
-        delete_transcription_job.next(count_completed)
+        media_result = verify_media("VerifyIndexedMedia", document_complete, document_failed)
+        delete_transcription_job.next(media_result)
+        delete_transcription_job.add_catch(media_result, errors=["States.ALL"], result_path=sfn.JsonPath.DISCARD)
         # End of the text and PDF branches
-        process_text.next(count_completed)
-        process_pdf.next(count_completed)
+        for processor, result, state in ((process_text, "text", "Text"), (process_pdf, "pdf", "Pdf")):
+            processor.next(sfn.Choice(self, f"Check{state}Indexed").when(
+                sfn.Condition.number_equals(f"$.{result}_result.Payload.statusCode", 200),
+                document_complete,
+            ).otherwise(document_failed))
 
         # Connect video branch - NEW WORKFLOW
         # Step 1: Check file size
@@ -1204,14 +1268,7 @@ class RagIngest(Construct):
             retry_on_service_exceptions=True,
         )
 
-        # Succeed state after quarantine (don't fail the entire workflow)
-        chunk_quarantine_success = sfn.Succeed(
-            self,
-            "ChunkQuarantineSuccess",
-            comment="Failed chunk moved to quarantine folder",
-        )
-
-        quarantine_failed_chunk.next(chunk_quarantine_success)
+        quarantine_failed_chunk.next(video_chunk_task_failed)
 
         chunk_job_complete.when(
             sfn.Condition.string_equals(
@@ -1229,12 +1286,21 @@ class RagIngest(Construct):
 
         # Process each chunk with video processor
         process_video_chunk.next(delete_chunk_transcription_job)
+        chunk_result = verify_media("VerifyIndexedChunk", video_chunk_task_complete, video_chunk_task_failed)
+        delete_chunk_transcription_job.next(chunk_result)
+        delete_chunk_transcription_job.add_catch(
+            chunk_result, errors=["States.ALL"], result_path=sfn.JsonPath.DISCARD,
+        )
+        for task in (start_chunk_transcription, get_chunk_transcription, quarantine_failed_chunk):
+            task.add_catch(video_chunk_task_failed, errors=["States.ALL"], result_path=sfn.JsonPath.DISCARD)
 
         # Connect chunk map state
         process_video_chunks_map.item_processor(start_chunk_transcription)
         chunk_large_video.next(process_video_chunks_map)
         # Once per document, after all its chunks
-        process_video_chunks_map.next(count_completed)
+        process_video_chunks_map.next(sfn.Choice(self, "CheckAllVideoChunksIndexed").when(
+            sfn.Condition.boolean_equals("$.chunk_outcomes.failed", False), document_complete,
+        ).otherwise(document_failed))
 
         # Connect regular (non-chunked) video workflow
         start_video_transcription.next(wait_video_transcribe)
@@ -1261,7 +1327,7 @@ class RagIngest(Construct):
         )
 
         # Counted as failed, then the run continues (don't fail the entire workflow)
-        quarantine_failed_video.next(count_failed)
+        quarantine_failed_video.next(document_failed)
 
         video_job_complete.when(
             sfn.Condition.string_equals(
@@ -1278,6 +1344,11 @@ class RagIngest(Construct):
         video_job_complete.otherwise(wait_video_transcribe)
 
         process_video.next(delete_transcription_job)
+        for task in (start_audio_transcription, get_audio_transcription, quarantine_failed_audio,
+                     check_video_file_size, chunk_large_video, process_video_chunks_map,
+                     start_video_transcription, get_video_transcription, quarantine_failed_video,
+                     process_text, process_pdf):
+            task.add_catch(document_failed, errors=["States.ALL"], result_path=sfn.JsonPath.DISCARD)
 
         # Connect the branches to the choice state
         choice.when(
@@ -1301,6 +1372,7 @@ class RagIngest(Construct):
             max_concurrency=max_concurrency,
             input_path="$",
             items_path="$.routing_result.Payload",
+            result_path=sfn.JsonPath.DISCARD,
         ).item_processor(choice)
 
         # Rejected when another execution holds the lock. This must be attached
@@ -1369,6 +1441,7 @@ class RagIngest(Construct):
                 retry_attempts=2,
             )
         )
+        rule.add_target(targets.LambdaFunction(status_fn, max_event_age=Duration.hours(2), retry_attempts=2))
 
         state_machine.add_to_role_policy(transcribe_policy)
 
@@ -1388,6 +1461,9 @@ class RagIngest(Construct):
         self.state_machine = state_machine
         self.lock_table = lock_table
         self.run_table = run_table
+        self.status_table = status_table
+        self.status_handler = status_fn
+        self.routing_handler = routing_lambda
 
         CfnOutput(
             self,
@@ -1408,3 +1484,16 @@ class RagIngest(Construct):
             value=processed_files_table.table_name,
             description="DynamoDB table for tracking processed files",
         )
+
+    def configure_source_status(self, documents_table, metadata_bucket, scraper_prefix):
+        self.routing_handler.add_environment("SCRAPER_METADATA_BUCKET", metadata_bucket.bucket_name)
+        self.routing_handler.add_to_role_policy(iam.PolicyStatement(
+            actions=["s3:GetObject"], resources=[metadata_bucket.arn_for_objects(
+                scraper_prefix.rstrip("/") + "/*.metadata.json")],
+        ))
+        for fn, actions in (
+            (self.routing_handler, ["dynamodb:Scan", "dynamodb:GetItem", "dynamodb:UpdateItem"]),
+            (self.status_handler, ["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:ConditionCheckItem"]),
+        ):
+            fn.add_environment("DOCUMENTS_TABLE", documents_table.table_name)
+            fn.add_to_role_policy(iam.PolicyStatement(actions=actions, resources=[documents_table.table_arn]))

@@ -466,8 +466,11 @@ export default function SourcesTable({
                       <td className="py-3.5 pl-5 pr-3">
                         <div className="flex items-center gap-2">
                           {deletionPending(source.deletion) ? <DeleteProgress deletion={source.deletion} /> : (
-                            <StatusBadge status={source.status} failedCount={failed} childrenTruncated={source.childrenTruncated} />
-                          )}
+                            <div className="flex min-w-0 flex-col items-start gap-1">
+                              <StatusBadge status={source.ingestionStatus ?? source.status} failedCount={failed} childrenTruncated={source.childrenTruncated} />
+                              {source.ingestionError && (
+                                <p className="text-xs text-[var(--color-destructive-text)]">{source.ingestionError}</p>
+                              )}
                             </div>
                           )}
                           {!selectMode && (

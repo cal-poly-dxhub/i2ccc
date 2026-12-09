@@ -68,8 +68,8 @@ export default function CrawlModal({ open, onClose, onSubmit }: CrawlModalProps)
       await onSubmit(trimmed, parsedDepth);
     } catch (err) {
       setError(
-        err instanceof ApiError && err.status === 409
-          ? 'A crawl of this link is already running.'
+        err instanceof ApiError && [409, 502, 503].includes(err.status)
+          ? err.message
           : 'The crawl could not be started. Please try again.',
       );
     } finally {

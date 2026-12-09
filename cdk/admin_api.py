@@ -29,6 +29,7 @@ class AdminApi(Construct):
         run_table: dynamodb.ITable,
         ingestion_state_machine: sfn.IStateMachine,
         scraper_state_machine: sfn.IStateMachine,
+        ingestion_status_table: dynamodb.ITable | None = None,
         source_scoped_deletion: str = "disabled",
         # Fixed name, to avoid circular references with other constructs
         function_name: str = None,
@@ -140,6 +141,13 @@ class AdminApi(Construct):
         )
         lock_table.grant_read_data(function)
         run_table.grant_read_data(function)
+        if ingestion_status_table is not None:
+            function.add_environment("INGESTION_STATUS_TABLE", ingestion_status_table.table_name)
+            function.add_to_role_policy(iam.PolicyStatement(
+                actions=["dynamodb:GetItem", "dynamodb:Query"], resources=[ingestion_status_table.table_arn],
+                conditions={"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["completions"]},
+                            "Null": {"dynamodb:LeadingKeys": "false"}},
+            ))
 
         api = apigw.RestApi(
             self,
@@ -168,6 +176,7 @@ class AdminApi(Construct):
         ingest.add_method("POST", integration, **auth)
         ingest.add_resource("status").add_method("GET", integration, **auth)
         ingest.add_resource("progress").add_method("GET", integration, **auth)
+        ingest.add_resource("completions").add_method("GET", integration, **auth)
         sources = api.root.add_resource("sources")
         sources.add_method("GET", integration, **auth)
         sources.add_resource("retry").add_method("POST", integration, **auth)

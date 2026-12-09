@@ -40,6 +40,7 @@ LOCK_TABLE = os.environ["LOCK_TABLE"]
 RUN_TABLE = os.environ["RUN_TABLE"]
 DELETIONS_TABLE = os.environ.get("DELETIONS_TABLE")
 SOURCE_SCOPED_DELETION = os.environ.get("SOURCE_SCOPED_DELETION") == "enabled"
+INGESTION_STATUS_TABLE = os.environ.get("INGESTION_STATUS_TABLE")
 ROOT_QUERY_GSI_NAME = os.environ["ROOT_QUERY_GSI_NAME"]
 # Children of a root, keyed on root_url and sorted by crawl_ts (docs/admin-table-design.md)
 CHILDREN_GSI_NAME = os.environ.get("CHILDREN_GSI_NAME", "sort_children_within_root")
@@ -51,6 +52,7 @@ MAX_CRAWL_DEPTH = 3
 MAX_URL_LENGTH = 2048
 CRAWL_IN_PROGRESS = "crawl_in_progress"
 CRAWL_FAILED = "crawl_failed"
+CRAWL_START_FAILED = "The crawl could not be started. Please try again."
 MAX_RETRY_ITEMS = 100
 BATCH_GET_LIMIT = 100
 DEFAULT_CRAWL_DEPTH = 1
@@ -60,6 +62,8 @@ DELETE_QUEUE_SECONDS = 3600
 DELETE_RETENTION_SECONDS = 7 * 86400
 DELETE_ACTIVE = ("queued", "deleting")
 DELETE_FIELDS = ("delete_operation_id", "delete_status", "delete_message", "delete_deadline")
+INGESTION_FIELDS = ("ingestion_status", "ingestion_error", "ingestion_display_revision",
+                    "ingestion_content_revision", "ingestion_snapshot", "ingestion_revision")
 DELETE_GENERATION = ("run_id", "crawl_ts", "updated_at", "list_key", "root_url", "item_status")
 MAX_DELETE_ITEMS = 25
 DELETE_NOT_FOUND = "This crawl document was not found."
@@ -163,35 +167,86 @@ class RetryRequest(BaseModel):
         return self
 
 
-def crawl_in_progress(url: str) -> bool:
-    item = ddb.get_item(
-        TableName=DOCUMENTS_TABLE,
-        Key={"item_url": {"S": url}},
-        ConsistentRead=True,
-    ).get("Item")
-    return bool(item) and item.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS
-
-
 @app.post("/crawl")
 def start_crawl(request: Annotated[CrawlRequest, Body()]):
-    if deletion_lock_held():
+    url, depth = request.url, request.depth
+    current = ddb.get_item(TableName=DOCUMENTS_TABLE, Key={"item_url": {"S": url}},
+                           ConsistentRead=True).get("Item", {})
+    if deletion_lock_held() or deletion_active(current):
         audit("start_crawl", "deletion_running", url=request.url)
         return {"message": "Document deletion is in progress. Try again when it finishes."}, 409
-    if crawl_in_progress(request.url):
-        audit("start_crawl", "already_running", url=request.url, depth=request.depth)
+    if current.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS:
+        audit("start_crawl", "already_running", url=url, depth=depth)
         return {"message": "A crawl of this URL is already running"}, 409
 
-    # The execution's generated name (a UUID) becomes the scraper's run ID
-    response = sfn.start_execution(
-        stateMachineArn=SCRAPER_MACHINE_ARN,
-        input=json.dumps({"url": request.url, "depth": request.depth}),
-    )
-    audit("start_crawl", "started", url=request.url, depth=request.depth,
-          execution_arn=response["executionArn"])
-    return {
-        "executionArn": response["executionArn"],
-        "message": "Crawl started successfully",
-    }, 202
+    run_id = str(uuid.uuid4())
+    added = reserve_new_source(url, depth, run_id) if not current else None
+    existing_root = current.get("list_key") == {"S": "ROOT"}
+    if (not current and added is None) or (existing_root and not claim_for_run(url, run_id)):
+        audit("start_crawl", "already_running", url=url, depth=depth)
+        return {"message": "A crawl of this URL is already running"}, 409
+
+    try:
+        response = sfn.start_execution(stateMachineArn=SCRAPER_MACHINE_ARN, name=run_id,
+                                       input=json.dumps({"url": url, "depth": depth}))
+    except (ClientError, BotoCoreError) as exc:
+        rejected = (isinstance(exc, ClientError)
+                    and 400 <= exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) < 500
+                    and exc.response["Error"]["Code"] != "ExecutionAlreadyExists")
+        if rejected and added:
+            fail_new_source(url, run_id)
+        elif rejected and existing_root:
+            release_claim(url, run_id, current)
+        audit("start_crawl", "start_failed" if rejected else "start_unconfirmed", url=url, depth=depth)
+        logger.exception("Could not start crawl execution %s", run_id)
+        if rejected:
+            return {"message": CRAWL_START_FAILED}, 502
+        return {"message": "Could not confirm that the crawl started. Check the Sources list."}, 503
+
+    audit("start_crawl", "started", url=url, depth=depth, execution_arn=response["executionArn"])
+    result = {"executionArn": response["executionArn"], "message": "Crawl started successfully"}
+    if added:
+        result["source"] = added
+    return result, 202
+
+
+def reserve_new_source(url: str, depth: int, run_id: str) -> dict | None:
+    now = now_iso()
+    fields = {
+        "list_key": {"S": "ROOT"}, "level": {"N": "0"}, "title": {"S": url},
+        "item_type": {"S": "page"}, "item_status": {"S": CRAWL_IN_PROGRESS},
+        "crawl_ts": {"S": now}, "updated_at": {"S": now}, "crawl_depth": {"N": str(depth)},
+        "run_id": {"S": run_id}, "tracked_with_ingest_ids": {"BOOL": True},
+    }
+    key = {"item_url": {"S": url}}
+    try:
+        ddb.update_item(
+            TableName=DOCUMENTS_TABLE, Key=key, ConditionExpression="attribute_not_exists(item_url)",
+            UpdateExpression="SET " + ", ".join(f"#{field} = :{field}" for field in fields),
+            ExpressionAttributeNames={f"#{field}": field for field in fields},
+            ExpressionAttributeValues={f":{field}": value for field, value in fields.items()},
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return None
+        raise
+    return {**key, **fields}
+
+
+def fail_new_source(url: str, run_id: str) -> None:
+    try:
+        ddb.update_item(
+            TableName=DOCUMENTS_TABLE, Key={"item_url": {"S": url}},
+            ConditionExpression="run_id = :run AND item_status = :busy",
+            UpdateExpression="SET item_status = :failed, error_reason = :reason, error_message = :message, "
+                             "finished_at = :now, updated_at = :now",
+            ExpressionAttributeValues={
+                ":run": {"S": run_id}, ":busy": {"S": CRAWL_IN_PROGRESS}, ":failed": {"S": CRAWL_FAILED},
+                ":reason": {"S": "start_failed"}, ":message": {"S": CRAWL_START_FAILED}, ":now": {"S": now_iso()},
+            },
+        )
+    except (ClientError, BotoCoreError):
+        logger.exception("Could not mark crawl %s as failed", run_id)
 
 
 @app.post("/sources/retry")
@@ -377,6 +432,33 @@ def ingest_status():
     """Reports whether an ingestion is running via the lock."""
     running = ingest_lock_held()
     return {"running": running}
+
+
+@app.get("/ingest/completions")
+def ingestion_completions(cursor: Annotated[str | None, Query(pattern=r"^\d{1,38}$")] = None):
+    if not INGESTION_STATUS_TABLE:
+        return {"events": [], "cursor": cursor or "0", "has_more": False}
+    feed = {"S": "completions"}
+    if cursor is None:
+        head = ddb.get_item(
+            TableName=INGESTION_STATUS_TABLE, Key={"pk": feed, "sk": {"S": "HEAD"}}, ConsistentRead=True,
+        ).get("Item", {})
+        return {"events": [], "cursor": head.get("sequence", {}).get("N", "0"), "has_more": False}
+    sequence = int(cursor)
+    if sequence == 10**38 - 1:
+        return {"events": [], "cursor": cursor, "has_more": False}
+    page = ddb.query(
+        TableName=INGESTION_STATUS_TABLE, ConsistentRead=True, Limit=50,
+        KeyConditionExpression="pk = :feed AND sk BETWEEN :next AND :end",
+        ExpressionAttributeValues={":feed": feed, ":next": {"S": f"EVENT#{sequence + 1:038d}"},
+                                   ":end": {"S": "EVENT#" + "9" * 38}},
+    )
+    events = [{"id": str(int(item["sk"]["S"].removeprefix("EVENT#"))),
+               "url": item["url"]["S"], "title": item["title"]["S"],
+               "completed_at": item["completed_at"]["S"]} for item in page["Items"]]
+    return {"events": events, "cursor": events[-1]["id"] if events else cursor,
+            "has_more": bool(page.get("LastEvaluatedKey"))}
+
 
 @app.get("/ingest/progress")
 def ingest_progress():
@@ -744,18 +826,23 @@ def list_sources(
 
     roots = result["Items"]
     # The root index orders runs by time. The configured depth lives on the base item.
-    run_details = document_items([root["item_url"]["S"] for root in roots],
-                                 "item_url, list_key, crawl_ts, crawl_depth, " + ", ".join(DELETE_FIELDS),
-                                 consistent=bool(DELETIONS_TABLE))
+    base_fields = ("item_url", "list_key", "crawl_ts", "crawl_depth", "item_status", *DELETE_FIELDS)
+    if INGESTION_STATUS_TABLE:
+        base_fields += (*INGESTION_FIELDS, "run_id", "updated_at", "store_key",
+                        "content_sha256", "source_version")
+    run_details = document_items([root["item_url"]["S"] for root in roots], ", ".join(base_fields),
+                                 consistent=bool(DELETIONS_TABLE or INGESTION_STATUS_TABLE))
     if DELETIONS_TABLE:
         roots = [root for root in roots if run_details.get(root["item_url"]["S"], {}).get("list_key") == {"S": "ROOT"}]
     with ThreadPoolExecutor(max_workers=CHILD_QUERY_WORKERS) as pool:
         for root, (children, truncated, continuation) in zip(roots, pool.map(root_children, roots)):
             details = run_details.get(root["item_url"]["S"], {})
             if details.get("list_key") == root.get("list_key") and details.get("crawl_ts") == root.get("crawl_ts"):
-                if "crawl_depth" in details:
-                    root["crawl_depth"] = details["crawl_depth"]
+                for field in ("crawl_depth", "item_status"):
+                    if field in details:
+                        root[field] = details[field]
                 add_delete_fields(root, details)
+                add_ingestion_fields(root, details)
             root["children"] = children
             root["children_truncated"] = truncated
             if continuation:
@@ -765,6 +852,26 @@ def list_sources(
         "items": roots,
         "next_token": result.get("NextToken"),
     }
+
+
+def add_ingestion_fields(root, details):
+    status = details.get("ingestion_status", {}).get("S")
+    if details.get("item_status") == {"S": CRAWL_IN_PROGRESS}:
+        return
+    if status == "in_progress":
+        saved = details.get("ingestion_snapshot", {}).get("M", {})
+        fields = ("list_key", "run_id", "crawl_ts", "updated_at", "item_status", "store_key",
+                  "content_sha256", "source_version", "delete_operation_id", "delete_status",
+                  "ingestion_revision", "ingestion_content_revision")
+        if all(saved.get(key) == details.get(key) for key in fields):
+            root["ingestion_status"] = {"S": status}
+        return
+    revision = details.get("ingestion_content_revision", {"S": "0"})
+    if revision == details.get("ingestion_display_revision"):
+        if status == "completed":
+            root["ingestion_status"] = {"S": status}
+        if status == "failed" and "ingestion_error" in details:
+            root["ingestion_error"] = details["ingestion_error"]
 
 
 def root_children(root: dict) -> tuple[list[dict], bool, str | None]:

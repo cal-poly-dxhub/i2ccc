@@ -72,12 +72,15 @@ function toChild(item: DdbItem): Child {
 function toSource(item: RootItem): Source {
   const url = str(item, 'item_url');
   const depth = item.crawl_depth?.N;
+  const ingestionStatus = str(item, 'ingestion_status');
   return {
     id: url,
     url,
     title: str(item, 'title') || url,
     type: str(item, 'item_type') as Source['type'],
     status: str(item, 'item_status') as Source['status'],
+    ingestionStatus: ingestionStatus === 'in_progress' || ingestionStatus === 'completed' ? ingestionStatus : undefined,
+    ingestionError: item.ingestion_error?.S,
     addedAt: str(item, 'crawl_ts'),
     crawlDepth: depth === undefined ? undefined : Number(depth),
     children: (item.children ?? []).map(toChild),
@@ -190,6 +193,16 @@ export interface IngestStatus {
 /** GET /ingest/status: whether an ingestion is running right now, and how the latest one ended. */
 export const getIngestStatus = () => request<IngestStatus>('GET', 'ingest/status');
 
+interface IngestionCompletions {
+  events: { id: string; url: string; title: string }[];
+  cursor: string;
+  has_more: boolean;
+}
+
+export const getIngestionCompletions = (cursor: string | undefined, signal: AbortSignal) =>
+  request<IngestionCompletions>('GET', cursor === undefined ? 'ingest/completions' :
+    `ingest/completions?${new URLSearchParams({ cursor })}`, undefined, signal);
+
 export interface IngestProgress {
   /** Documents the run found; null until it has listed them. */
   total: number | null;
@@ -206,8 +219,12 @@ export const getIngestProgress = async () =>
 export const MAX_CRAWL_DEPTH = 3;
 
 /** POST /crawl: starts a crawl from url. depth defaults to 1 on the server when omitted. */
-export const startCrawl = (url: string, depth?: number) =>
-  request<{ executionArn: string }>('POST', 'crawl', depth === undefined ? { url } : { url, depth });
+export async function startCrawl(url: string, depth?: number) {
+  const result = await request<{ executionArn: string; source?: RootItem }>(
+    'POST', 'crawl', depth === undefined ? { url } : { url, depth },
+  );
+  return { executionArn: result.executionArn, source: result.source && toSource(result.source) };
+}
 
 export type RetryResult =
   | { executionArn: string; mode: 'retry'; items: number; remaining: number }

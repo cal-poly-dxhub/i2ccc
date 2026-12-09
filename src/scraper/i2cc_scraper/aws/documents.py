@@ -18,7 +18,10 @@ below the page that linked it.
 Fencing. Writes to owned rows are conditioned on run_id, so a late task from an earlier crawl
 can't overwrite a newer one, and only one crawl of a root runs at a time (claim_root).
 """
+from copy import deepcopy
+import os
 import time
+import uuid
 from datetime import datetime, timezone
 from functools import wraps
 
@@ -44,6 +47,8 @@ AUDIO_EXTENSIONS = {'mp3', 'm4a', 'wav', 'flac', 'aac', 'ogg'}
 CHANGED = ('new', 'updated')
 STORED = (*CHANGED, 'unchanged')
 MESSAGE_LIMIT = 500
+INGESTION_REVISION = 'ingestion_revision'
+INGESTION_CONTENT_REVISION = 'ingestion_content_revision'
 
 
 def timestamp(epoch: float) -> str:
@@ -146,9 +151,39 @@ class DocumentsStore:
     @source_row_write
     def _update(self, url: str, sets: dict, *, condition: str, values: dict | None = None,
                 remove: tuple[str, ...] = (), names: dict | None = None,
-                track_new: bool = False) -> bool:
+                track_new: bool = False, content_changed: bool = False) -> bool:
         """One conditional UpdateItem. False when the condition didn't hold."""
         names = dict(names or {})
+        values = dict(values or {})
+        before = None
+        parents = set()
+        track_ingestion = os.environ.get('TRACK_SOURCE_INGESTION') == 'true'
+        ingestion_fields = ('root_url', 'run_id', 'item_status', 'store_key', 'content_sha256', 'source_version')
+        revision = uuid.uuid4().hex if track_ingestion and (
+            content_changed or any(field in sets or field in remove for field in ingestion_fields)
+        ) else None
+        if revision:
+            before = self.get(url) or {}
+            old_parent = before.get('root_url')
+            new_parent = sets.get('root_url', old_parent) if 'root_url' not in remove else None
+            parent_changed = old_parent != new_parent
+            parents = {parent for parent in (old_parent, new_parent) if parent and parent != url}
+            parents = {parent for parent in parents if (self.get(parent) or {}).get('list_key') == ROOT}
+            content_changed = content_changed or parent_changed or any(
+                field in sets and sets[field] != before.get(field) for field in ('content_sha256', 'store_key')
+            )
+            if sets.get('list_key', before.get('list_key')) == ROOT:
+                sets = {**sets, INGESTION_REVISION: revision}
+                if content_changed:
+                    sets[INGESTION_CONTENT_REVISION] = revision
+            condition = f'({condition})'
+            for alias, field in (('#previous_parent', 'root_url'), ('#previous_type', 'list_key')):
+                names[alias] = field
+                if field in before:
+                    values[f':{field}'] = before[field]
+                    condition += f' AND {alias} = :{field}'
+                else:
+                    condition += f' AND attribute_not_exists({alias})'
         assignments = []
         for i, (attribute, value) in enumerate(sets.items()):
             names[f'#a{i}'] = attribute
@@ -157,23 +192,48 @@ class DocumentsStore:
                 value = value[1]
             else:
                 assignments.append(f'#a{i} = :v{i}')
-            values = {**(values or {}), f':v{i}': value}
+            values[f':v{i}'] = value
         expression = 'SET ' + ', '.join(assignments)
         if remove:
             for j, attribute in enumerate(remove):
                 names[f'#r{j}'] = attribute
             expression += ' REMOVE ' + ', '.join(f'#r{j}' for j in range(len(remove)))
         try:
-            response = self.table.update_item(
-                Key={'item_url': url}, UpdateExpression=expression, ConditionExpression=condition,
-                ExpressionAttributeNames=names, ExpressionAttributeValues=values or {},
-                ReturnValues='ALL_OLD' if track_new else 'NONE',
-            )
+            request = dict(Key={'item_url': url}, UpdateExpression=expression, ConditionExpression=condition,
+                           ExpressionAttributeNames=names, ExpressionAttributeValues=values)
+            if parents:
+                parent_update = 'SET ingestion_revision = :revision'
+                if content_changed:
+                    parent_update += ', ingestion_content_revision = :revision'
+                actions = [
+                    {'Update': {'TableName': self.table.name, **request}},
+                    *[{'Update': {'TableName': self.table.name, 'Key': {'item_url': parent},
+                                  'UpdateExpression': parent_update, 'ConditionExpression': 'list_key = :root',
+                                  'ExpressionAttributeValues': {':revision': revision, ':root': ROOT}}}
+                      for parent in sorted(parents)],
+                ]
+                client = self.table.meta.client
+                for attempt in range(8):
+                    try:
+                        client.transact_write_items(TransactItems=deepcopy(actions))
+                        break
+                    except client.exceptions.TransactionCanceledException as exc:
+                        reasons = {reason.get('Code') for reason in exc.response.get('CancellationReasons', [])}
+                        if reasons - {'None', 'TransactionConflict'} or attempt == 7:
+                            raise
+                        time.sleep(0.02 * (attempt + 1))
+            else:
+                response = self.table.update_item(**request, ReturnValues='ALL_OLD' if track_new else 'NONE')
+                before = response.get('Attributes')
         except ClientError as exc:
             if _failed_check(exc):
                 return False
+            if exc.response.get('Error', {}).get('Code') == 'TransactionCanceledException' and any(
+                reason.get('Code') == 'ConditionalCheckFailed' for reason in exc.response.get('CancellationReasons', [])
+            ):
+                return False
             raise
-        if track_new and not response.get('Attributes'):
+        if track_new and not before:
             self._update(url, {'tracked_with_ingest_ids': True}, condition='run_id = :owner',
                          values={':owner': sets['run_id']})
         return True
@@ -392,26 +452,27 @@ class DocumentsProgress:
                 remove.append('note')
         if url == self.root:
             # The root stays in progress until the run finishes; finish() reads its error.
-            self._own(url, sets, remove=tuple(remove))
+            self._own(url, sets, remove=tuple(remove), content_changed=result.get('status') in CHANGED)
             return
         sets['item_status'] = CHILD_FAILED if failed else CHILD_SUCCESS
-        if self._own(url, sets, remove=tuple(remove)):
+        if self._own(url, sets, remove=tuple(remove), content_changed=result.get('status') in CHANGED):
             return
         # Another root's row: only a real change (or a failure) is worth recording on it.
         if failed or result.get('status') in CHANGED:
-            self._foreign(url, sets, remove=tuple(remove))
+            self._foreign(url, sets, remove=tuple(remove), content_changed=result.get('status') in CHANGED)
         elif 'store_key' in sets:
             self.store._update(url, {k: sets[k] for k in ('store_key', 'ingest_identity_since_creation')},
                                condition='attribute_exists(item_url) AND attribute_not_exists(store_key) '
                                          'AND item_status <> :busy', values={':busy': IN_PROGRESS})
 
-    def _own(self, url, sets, *, remove=()) -> bool:
+    def _own(self, url, sets, *, remove=(), content_changed=False) -> bool:
         condition = ('run_id = :run' if url == self.root
                      else 'run_id = :run AND root_url = :root')
         values = {':run': self.run} if url == self.root else {':run': self.run, ':root': self.root}
-        return self.store._update(url, sets, condition=condition, values=values, remove=remove)
+        return self.store._update(url, sets, condition=condition, values=values, remove=remove,
+                                  content_changed=content_changed)
 
-    def _foreign(self, url, sets, *, remove=()):
+    def _foreign(self, url, sets, *, remove=(), content_changed=False):
         """Status, hash and change marker only, and never while its own crawl is running. A root's
         status has its own vocabulary, so a root found by another crawl gets its hash updated only."""
         keep = {k: v for k, v in sets.items() if k in (
@@ -421,9 +482,9 @@ class DocumentsProgress:
         if self.store._update(url, keep, remove=remove,
                               condition='attribute_exists(item_url) AND attribute_not_exists(list_key) '
                                         'AND item_status <> :busy',
-                              values={':busy': IN_PROGRESS}):
+                              values={':busy': IN_PROGRESS}, content_changed=content_changed):
             return
         hashes = {k: v for k, v in keep.items() if k in ('store_key', 'ingest_identity_since_creation',
                                                        'content_sha256', 'source_version', 'updated_at')}
         self.store._update(url, hashes, condition='list_key = :root_list AND item_status <> :busy',
-                           values={':root_list': ROOT, ':busy': IN_PROGRESS})
+                           values={':root_list': ROOT, ':busy': IN_PROGRESS}, content_changed=content_changed)

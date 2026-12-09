@@ -1,6 +1,6 @@
 import { AlertTriangle, Check, Loader2 } from 'lucide-react';
 import { STATUS_META, type StatusTone } from '../data/sourceMeta';
-import type { ChildStatus, SourceStatus } from '../types';
+import type { ChildStatus, IngestionStatus, SourceStatus } from '../types';
 import Tooltip from './Tooltip';
 
 const TONE_CLASS: Record<StatusTone, string> = {
@@ -11,7 +11,7 @@ const TONE_CLASS: Record<StatusTone, string> = {
 };
 
 interface Props {
-  status: SourceStatus | ChildStatus;
+  status: SourceStatus | ChildStatus | IngestionStatus;
   /** Documents under this source that failed. A successful status with failures is shown as a warning. */
   failedCount?: number;
   childrenTruncated?: boolean;
