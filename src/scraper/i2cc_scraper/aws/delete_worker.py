@@ -296,6 +296,7 @@ class DeleteWorker:
                 total = 1 + sum(map(len, layers))
                 report_progress()
                 aliases, shared_content_kept = branch_aliases(parent_row, layers, rows.values(), check)
+            branch_alias_keys = frozenset(aliases.values())
             if layers:
                 # A branch can have more documents than will fit in an exact DynamoDB filter.
                 prefixes = (self.store.uri(''), f's3://{self.store.bucket}/quarantine/{self.store.prefix}')
@@ -357,8 +358,9 @@ class DeleteWorker:
                 def prepare(member):
                     member.prepared = prepare_document(self.store, self.invalidator, current_row(member),
                                                        other_rows=rows.values(),
-                                                       inventory=inventory, check=check)
-                    if not descendants and member.prepared.first_empty:
+                                                       inventory=inventory, check=check, now=self.clock(),
+                                                       branch_alias_keys=branch_alias_keys)
+                    if not descendants and member.prepared.first_empty and not member.prepared.verified_empty:
                         self.set_recheck_message(op_key, member, lock_key, owner, True)
 
                 def complete_prepared(member):
@@ -370,6 +372,8 @@ class DeleteWorker:
                         self.complete(op_key, member, lock_key, owner, empty)
 
                 prepared = run_phase([member for member in batch if member.data['url']['S'] not in aliases], prepare)
+                run_phase([member for member in prepared if member.prepared.verified_empty], complete_prepared)
+                prepared = [member for member in prepared if not member.prepared.verified_empty]
                 if prepared:
                     if visibility_deadline > self.monotonic():
                         report_progress('waiting_for_search')

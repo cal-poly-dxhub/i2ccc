@@ -610,6 +610,8 @@ def submit_group(request, *urls, request_id=None):
 
 def test_delete_failed_crawls_without_a_save_keeps_other_search_entries(workflow):
     worker, documents, _, request = workflow
+    failed_at = worker.clock() - 120
+    documents.clock = lambda: failed_at
     documents.claim_root(ROOT, 'failed-run')
     progress = documents.reporter(ROOT, 'failed-run')
     urls = [ROOT + '/never-saved.pdf', ROOT + '/cited.pdf']
@@ -622,6 +624,7 @@ def test_delete_failed_crawls_without_a_save_keeps_other_search_entries(workflow
     # An index populated only by earlier ingest versions.
     search.capabilities = {k: v for k, v in search.capabilities.items() if 'scraper-' not in k}
     worker.invalidator.opensearch = search
+    worker.sleep = lambda _: pytest.fail('a verified failed fetch should not wait for search')
     job = submit_group(request, *urls)['operation_id']
     worker.run(job, CTX)
     deleted, unresolved = status(request, job)['items']
@@ -646,10 +649,49 @@ def test_delete_failed_root_before_index_creation(workflow, monkeypatch, error, 
 
     for method in ('field_caps', 'search'):
         monkeypatch.setattr(worker.invalidator.opensearch, method, missing)
+    worker.sleep = lambda _: pytest.fail('an absent index should not require a search refresh')
     job = submit(request, url)
     worker.run(job, CTX)
     assert status(request, job)['status'] == expected
     assert (documents.get(url) is None) == (expected == 'deleted')
+
+
+@pytest.mark.parametrize('reason, age', [('fetch_error', 0), ('error', 120)])
+def test_failed_fetch_finishes_ahead_of_documents_that_still_need_a_refresh(workflow, reason, age):
+    worker, documents, _, request = workflow
+    now = worker.clock()
+    documents.claim_root(ROOT, 'failed-run')
+    progress = documents.reporter(ROOT, 'failed-run')
+    empty, late = ROOT + '/no-content', ROOT + '/late.pdf'
+    for url, failure_reason, failed_at in ((empty, 'fetch_error', now - 120), (late, reason, now - age)):
+        documents.clock = lambda: failed_at
+        progress.discovered(url, 'file', parent=ROOT, depth=1)
+        progress.content(url, 'failed', reason=failure_reason)
+    documents.clock = lambda: now
+    documents.finish(ROOT, 'failed-run')
+
+    key, = store_keys_for_url(late)
+    search = Search({})
+    search.published['late'] = {'type': 'pdf', 'metadata.scraper-key': key}
+    worker.invalidator.opensearch = search
+    job = submit_group(request, empty, late)['operation_id']
+    advance_clock = worker.sleep
+    first_wait = []
+
+    def refresh(seconds):
+        if not first_wait:
+            first_wait.extend(status(request, job)['items'])
+            assert documents.get(empty) is None and documents.get(late)
+        advance_clock(seconds)
+        search.refresh()
+
+    worker.sleep = refresh
+    worker.run(job, CTX)
+    assert [item['status'] for item in first_wait] == ['deleted', 'deleting']
+    assert first_wait[0]['message'] == VERIFIED_EMPTY_MESSAGE
+    assert first_wait[1]['message'] == EMPTY_SEARCH_MESSAGE
+    assert status(request, job)['status'] == 'deleted'
+    assert documents.get(late) is None and search.batches == [['late']] and not search.docs
 
 
 def test_group_keeps_per_document_results_across_failures_and_replays(workflow, monkeypatch):
