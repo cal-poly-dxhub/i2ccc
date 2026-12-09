@@ -976,6 +976,44 @@ def test_queue_lookup_failure_preserves_stream_delivery(indexed_workflow, monkey
     assert status(request, second)['status'] == 'deleted'
 
 
+def test_transient_queue_lookup_failure_does_not_serialize_deletions(indexed_workflow, monkeypatch):
+    worker, documents, ddb, request = indexed_workflow
+    sibling = ROOT + '/other'
+    documents.table.put_item(Item={'item_url': sibling, 'root_url': ROOT, 'item_type': 'page',
+                                   'item_status': 'crawl_success'})
+    first = submit_group(request, CHILD)['operation_id']
+    query = ddb.query
+    advance_clock = worker.sleep
+    unavailable = True
+    elapsed = 0
+    waiting_jobs = []
+    overlap = []
+
+    def lookup(**kwargs):
+        nonlocal unavailable
+        if unavailable and kwargs.get('IndexName') == worker.queue_index:
+            unavailable = False
+            raise ddb.exceptions.ResourceNotFoundException(
+                {'Error': {'Code': 'ResourceNotFoundException'}}, 'Query',
+            )
+        return query(**kwargs)
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+        if not waiting_jobs:
+            waiting_jobs.extend(submit_group(request, url)['operation_id'] for url in (GRANDCHILD, sibling))
+        if elapsed == 10:
+            overlap.extend(status(request, job)['status'] for job in (first, *waiting_jobs))
+        advance_clock(seconds)
+
+    monkeypatch.setattr(ddb, 'query', lookup)
+    worker.sleep = sleep
+    worker.run(first, CTX)
+    assert overlap == ['deleting', 'deleting', 'deleting']
+    assert all(status(request, job)['status'] == 'deleted' for job in (first, *waiting_jobs))
+
+
 def test_twenty_five_documents_and_following_selection_use_separate_jobs(indexed_workflow):
     worker, documents, ddb, request = indexed_workflow
     urls = [ROOT + f'/agenda-{i}.pdf' for i in range(26)]

@@ -320,9 +320,9 @@ class DeleteWorker:
                                 slots -= 1
                                 if not slots:
                                     break
-                    except (BotoCoreError, ClientError):
-                        log.exception('Could not pick up additional queued deletions')
-                        slots = 0  # Leave other queued jobs for their normal stream deliveries.
+                    except (BotoCoreError, ClientError) as exc:
+                        code = exc.response['Error']['Code'] if isinstance(exc, ClientError) else type(exc).__name__
+                        log.warning('Could not pick up additional queued deletions (%s). Retrying on the next poll.', code)
 
                 waiting = []
                 for ready_at, op, steps in pending:
