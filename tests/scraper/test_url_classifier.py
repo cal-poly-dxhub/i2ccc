@@ -104,6 +104,11 @@ def test_file_extension(url, ext):
 @pytest.mark.parametrize('url, identity', [
     ('https://www.youtube.com/watch?v=abc&list=PL1', 'youtube:abc'),
     ('https://youtu.be/abc?t=30', 'youtube:abc'),
+    ('https://www.youtube.com/watch?v=abc', 'youtube:abc'),
+    ('https://music.youtube.com/watch?v=abc', 'youtube:abc'),
+    ('https://www.youtube.com/v/abc', 'youtube:abc'),
+    ('https://www.youtube.com/watch/?v=abc&list=PL1&index=2', 'youtube:abc'),
+    ('https://www.youtube.com/embed/abc', 'youtube:abc'),
     ('https://www.youtube.com/embed/abc?autoplay=1', 'youtube:abc'),
     ('https://www.youtube.com/shorts/abc', 'youtube:abc'),
     (f'https://internet2.hosted.panopto.com/Panopto/Pages/Embed.aspx?id={PANOPTO_ID.upper()}',
@@ -128,12 +133,3 @@ def test_asset_id(url, identity):
 ])
 def test_is_youtube_host(url, expected):
     assert is_youtube_host(url) is expected
-
-
-@pytest.mark.parametrize('url', [
-    'https://www.youtube.com/watch?v=abc', 'https://youtu.be/abc?t=30', 'https://music.youtube.com/watch?v=abc',
-    'https://www.youtube.com/v/abc', 'https://www.youtube.com/watch/?v=abc&list=PL1&index=2',
-    'https://www.youtube.com/embed/abc', 'https://www.youtube.com/shorts/abc',
-])
-def test_every_form_of_one_video_has_the_same_identity(url):
-    assert asset_id(url) == 'youtube:abc'

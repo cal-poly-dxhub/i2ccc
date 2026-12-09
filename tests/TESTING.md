@@ -10,7 +10,7 @@ Test against prior ingest utils output:
 pip install -r requirements-dev.txt
 pytest tests/ingest_utils/test_collector_golden.py
 ```
-This compares what will land in S3 against `tests/ingest_utils/golden/collector_fresh_bucket.json` or `tests/ingest_utils/golden/collector_fresh_bucket.json` with skip_existing enabled.
+This compares what will land in S3 against `tests/ingest_utils/golden/collector_fresh_bucket.json` or `tests/ingest_utils/golden/collector_skip_existing.json` with skip_existing enabled.
 
 Reset the golden after an intentional behavior change:
 
@@ -27,7 +27,7 @@ Tests for `src/admin_api` (the admin UI backend), using moto plus fakes for Open
 pytest tests/admin_api
 ```
 
-`test_crawl_results.py` checks that a crawler result becomes the right `documents` rows and statuses. `test_rerun_delete.py` checks that rerun and delete remove one source's chunks, processed rows and S3 objects and nothing else.
+`test_admin_api.py` covers the source, crawl and ingestion endpoints. `test_group_delete.py` covers deletion requests and status.
 
 ## Page scraper tests
 

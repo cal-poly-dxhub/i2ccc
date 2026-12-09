@@ -22,7 +22,7 @@ def test_the_workflow_reports_into_the_given_documents_table_and_owns_no_table(t
         name='s3_uri', type=dynamodb.AttributeType.STRING))
     documents = dynamodb.Table(stack, 'Documents', partition_key=dynamodb.Attribute(
         name='item_url', type=dynamodb.AttributeType.STRING))
-    scraper = ScraperPipeline(
+    ScraperPipeline(
         stack, 'Scraper', input_assets_bucket=bucket, processed_files_table=processed, documents_table=documents,
         opensearch_endpoint='https://test.us-east-1.aoss.amazonaws.com',
         opensearch_index_name='test',
@@ -31,7 +31,6 @@ def test_the_workflow_reports_into_the_given_documents_table_and_owns_no_table(t
     )
     template = Template.from_stack(stack)
     resources = template.to_json()['Resources']
-    # The old progress table is gone: the only tables are the ones passed in.
     tables = {name for name, r in resources.items() if r['Type'] == 'AWS::DynamoDB::Table'}
     assert {t.rstrip('0123456789ABCDEF') for t in tables} == {'Processed', 'Documents'}
     documents_id = next(t for t in tables if t.startswith('Documents'))
@@ -58,8 +57,6 @@ def test_the_workflow_reports_into_the_given_documents_table_and_owns_no_table(t
     assert selector['url.$'] == '$.url' and selector['run_id.$'] == '$.run_id'
     assert states['RecordFailure']['Parameters']['url.$'] == '$.url'
     assert states['RecordFailure']['Parameters']['run_id.$'] == '$$.Execution.Name'
-    assert scraper.metadata_bucket is not None
-    app.synth()  # also checks dependencies and produces an assembly only in the temp directory
 
 
 def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):

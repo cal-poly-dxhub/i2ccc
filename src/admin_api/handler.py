@@ -297,10 +297,7 @@ def retry_source(request: Annotated[RetryRequest, Body()]):
         execution_input = {"url": request.url, "depth": depth}
         result = {"mode": "recrawl", "depth": depth}
 
-    # Claim the root for the run before starting it, under the run ID the execution will have, so
-    # the list shows it crawling at once and two retries can't both start. The scraper's own claim
-    # accepts a claim by its run ID. If the execution never starts, the claim is undone below,
-    # or failing that, the scraper's reconciler fails the root once it sees no such execution.
+    # Use the execution name as the claim token so the scraper can adopt the reservation.
     run_id = str(uuid.uuid4())
     if not claim_for_run(request.url, run_id):
         audit("retry_source", "already_running", **asked)
@@ -792,12 +789,6 @@ def list_sources(
     limit: Annotated[int, Query(ge=1, le=50)] = 10,
     page_token: str | None = None,
 ):
-    """Lists the sources that are available."""
-
-    # MaxItems: total items returned by build_full_result() per API request
-    # PageSize: number of items returned per DynamoDB query call
-    # DynamoDB pages are added together to build up to MaxItems
-    # This forms the page we return from this API
     config = {"MaxItems": limit, "PageSize": limit}
     if page_token:
         config["StartingToken"] = page_token
@@ -812,11 +803,9 @@ def list_sources(
                 ScanIndexForward=False,
                 PaginationConfig=config,
             ).build_full_result()
-        )  # Iterate through all dynamo results and construct complete result
+        )
     except (ParamValidationError, ClientError) as exc:
-        # A token botocore can't decode fails its parameter check before any request; one that
-        # decodes to a key this index doesn't have is DynamoDB's ValidationException. Either
-        # way the client sent a bad token, so say so rather than fail with a 500.
+        # Malformed cursors can fail local validation or the DynamoDB query.
         bad_token = isinstance(exc, ParamValidationError) or (
             exc.response["Error"]["Code"] == "ValidationException"
         )

@@ -18,7 +18,6 @@ export interface RetryOptions {
   items?: string[];
   recrawl?: boolean;
 }
-// Poll faster while something is crawling or ingesting
 const ACTIVE_POLL_MS = 5_000;
 const IDLE_POLL_MS = 30_000;
 const STATUS_RETRY_MS = 2_000;
@@ -44,10 +43,7 @@ function mergeChildren(first: Child[], following: Child[]) {
   return [...merged.values()];
 }
 
-/**
- * One page of sources from GET /sources, polled, plus the ingest and crawl actions.
- * Nothing is fetched until enabled is true, so no request goes out before sign-in has a token.
- */
+/** Start polling after authentication supplies a token. */
 export function useSources(enabled: boolean) {
   // cursors[i] fetches page i; page 0 has none
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
@@ -110,9 +106,8 @@ export function useSources(enabled: boolean) {
     checkStatus();
     try {
       const result = await api.listSources(pageSize, cursors[page]);
-      if (requestId !== latestRequest.current) return; // a newer request superseded this one
+      if (requestId !== latestRequest.current) return;
       if (result.sources.length === 0 && page > 0) {
-        // Deletes emptied this page
         setPage(page - 1);
         return;
       }

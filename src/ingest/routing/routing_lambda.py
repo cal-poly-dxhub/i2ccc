@@ -12,10 +12,7 @@ from routing.ingestion_status import IngestionStatus, id_for
 from shared_utils.ingest_helpers import INDEXING_PROCESSORS
 from writer_gate import lambda_writer
 
-# Get DynamoDB table name from environment variable
 PROCESSED_FILES_TABLE = os.getenv("PROCESSED_FILES_TABLE")
-
-# Initialize DynamoDB client
 dynamodb = boto3.resource("dynamodb")
 processed_files_table = dynamodb.Table(PROCESSED_FILES_TABLE)
 logger = logging.getLogger(__name__)
@@ -163,19 +160,13 @@ def source_work(s3, bucket, prefix, execution, cached):
 
 
 def reset_processed_files():
-    """
-    Reset the processed files by clearing the DynamoDB table.
-    """
     try:
-        # Scan the table to get all items
         response = processed_files_table.scan()
-        
-        # Delete all items
+
         with processed_files_table.batch_writer() as batch:
             for item in response['Items']:
                 batch.delete_item(Key={'s3_uri': item['s3_uri']})
-        
-        # Handle pagination if there are more items
+
         while 'LastEvaluatedKey' in response:
             response = processed_files_table.scan(
                 ExclusiveStartKey=response['LastEvaluatedKey']
@@ -196,31 +187,13 @@ def reset_processed_files():
 
 @lambda_writer
 def lambda_handler(event, context):
-    """
-    Takes in a bucket and folder name and returns
-    a list of objects and their metadata.
-
-    Example event:
-    {
-        "Bucket": "media-processing-bucket",
-        "Prefix": "input-folder/"
-    }
-
-    If event is empty, uses DEFAULT_BUCKET from environment variables
-    with root directory as prefix.
-
-    Special event for cache reset:
-    {
-        "cache": "reset"
-    }
-    """
+    """Route unprocessed objects under Bucket/Prefix or clear the cache on a reset request."""
 
     s3 = boto3.client("s3")
     execution = event.get("execution")
     if "input" in event:
         event = event["input"]
 
-    # Handle empty event by using environment variables
     if not event or (
         not event.get("Bucket")
         and not event.get("Prefix")
@@ -231,7 +204,7 @@ def lambda_handler(event, context):
             raise ValueError(
                 "No bucket specified in event and DEFAULT_BUCKET environment variable not set"
             )
-        prefix = ""  # Use root directory
+        prefix = ""
         print(f"Using default bucket: {bucket} with root directory")
     elif event.get("Bucket"):
         bucket = event["Bucket"]
@@ -245,7 +218,6 @@ def lambda_handler(event, context):
             )
         prefix = ""
 
-    # Handle cache reset event
     if event.get("cache") == "reset":
         return reset_processed_files()
 

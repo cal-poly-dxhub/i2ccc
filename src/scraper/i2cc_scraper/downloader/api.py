@@ -23,7 +23,7 @@ from ..url_classifier import (FILE, GOOGLE_DRIVE, PANOPTO, YOUTUBE, classify_url
 if TYPE_CHECKING:
     from ..drive_api import DriveClient
 
-log = logging.getLogger('i2cc_scraper.downloader')  # one logger, as before
+log = logging.getLogger('i2cc_scraper.downloader')
 
 
 def ingest(entry: 'Source | dict | str', ctx: Context) -> DownloadResult:
