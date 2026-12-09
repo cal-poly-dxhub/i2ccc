@@ -25,6 +25,8 @@ LOCK_KEY = 'ingest-lock'
 LEASE_GRACE = 120
 MIN_REMAINING_MS = 20_000
 PROGRESS_UPDATE_INTERVAL = 2.0
+QUEUE_POLL_INTERVAL = 5.0
+MAX_OPERATIONS_PER_LEASE = 4
 EMPTY_SEARCH_MESSAGE = 'No passages found for this document yet. We’ll check again shortly.'
 VERIFIED_EMPTY_MESSAGE = 'Deleted. No indexed passages were found.'
 
@@ -125,13 +127,37 @@ class Member:
         return {'item_url': self.data['url']}
 
 
+@dataclass
+class Operation:
+    key: dict
+    members: list[Member]
+    group: bool
+    branch: bool
+
+    @property
+    def id(self):
+        return self.key['operation_id']['S']
+
+    @property
+    def roots(self):
+        return {member.data['url']['S'] for member in self.members if 'root_url' not in member.data}
+
+    @property
+    def child_roots(self):
+        return {member.data['root_url']['S'] for member in self.members if 'root_url' in member.data}
+
+    def overlaps_root(self, other):
+        return bool(self.roots & other.child_roots or self.child_roots & other.roots)
+
+
 class DeleteWorker:
     def __init__(self, ddb, *, documents, operations, locks, store, invalidator,
-                 clock=time.time, monotonic=time.monotonic, sleep=time.sleep):
+                 queue_index=None, clock=time.time, monotonic=time.monotonic, sleep=time.sleep):
         self.ddb = ddb
         self.documents, self.operations, self.locks = documents, operations, locks
         self.store, self.invalidator, self.clock = store, invalidator, clock
         self.monotonic, self.sleep = monotonic, sleep
+        self.queue_index = queue_index
 
     def read(self, table, key):
         return self.ddb.get_item(TableName=table, Key=key, ConsistentRead=True).get('Item', {})
@@ -160,8 +186,13 @@ class DeleteWorker:
             try:
                 self.ddb.transact_write_items(TransactItems=[{'Update': job_update}, *row_updates])
                 return True
-            except self.ddb.exceptions.TransactionCanceledException as exc:
+            except (BotoCoreError, ClientError) as exc:
                 job = self.read(self.operations, op_key)
+                if (job.get('status') == string('deleting') and job.get('lease_owner') == string(owner)
+                        and job.get('deadline') == deadline):
+                    return True  # The transaction committed before its response was lost.
+                if not isinstance(exc, self.ddb.exceptions.TransactionCanceledException):
+                    raise
                 if job.get('status') != string('queued') or int(job['deadline']['N']) <= self.clock():
                     return False
                 reasons = exc.response.get('CancellationReasons', [])
@@ -177,31 +208,153 @@ class DeleteWorker:
                             and row.get('delete_status') == string('queued')):
                         reserved.append(member)
 
-    def run(self, operation_id, context):
-        op_key = {'operation_id': string(operation_id)}
+    def queued_operation(self, op_key, *, replay=False):
         job = self.read(self.operations, op_key)
         if not job:
-            return
+            return None
         group = 'members' in job
-        branch = 'branch_generation' in job
         if job['status'] != string('queued'):
-            if group and job['status'] == string('deleting'):
+            if replay and group and job['status'] == string('deleting'):
                 self.finalize_group(op_key, job)
-            return
+            return None
         if group:
             members = [Member(entry['M'], f'members[{i}].') for i, entry in enumerate(job['members']['L'])
                        if entry['M']['status'] == string('queued')]
         else:
             members = [Member(job, '')]
+        return Operation(op_key, members, group=group, branch='branch_generation' in job)
 
+    def queued_keys(self):
+        return self.ddb.query(
+            TableName=self.operations, IndexName=self.queue_index,
+            KeyConditionExpression='#s = :queued AND deadline > :now',
+            ExpressionAttributeNames={'#s': 'status'},
+            ExpressionAttributeValues={':queued': string('queued'), ':now': number(self.clock())},
+            ProjectionExpression='operation_id', Limit=2 * MAX_OPERATIONS_PER_LEASE,
+        )['Items']
+
+    def run(self, operation_id, context):
+        operation = self.queued_operation({'operation_id': string(operation_id)}, replay=True)
+        if operation is None:
+            return
         owner = context.aws_request_id
         deadline = number(self.clock() + context.get_remaining_time_in_millis() / 1000 + LEASE_GRACE)
-        if not self.claim(op_key, members, owner, deadline):
+        if not self.claim(operation.key, operation.members, owner, deadline):
             return
 
+        active = {operation.id: operation}
         lock_key = {'PK': string(LOCK_KEY)}
         next_owner_check = 0.0
 
+        def check_time():
+            if context.get_remaining_time_in_millis() < MIN_REMAINING_MS:
+                raise TimeoutError('The cleanup worker reached its time limit')
+
+        def check(*, force=False):
+            nonlocal next_owner_check
+            check_time()
+            now = self.clock()
+            if not force and now < next_owner_check:
+                return
+            lock = self.read(self.locks, lock_key)
+            if lock.get('delete_owner') != string(owner) or int(lock['expires_at']['N']) <= now:
+                raise RuntimeError('Deletion no longer owns the storage lock')
+            next_owner_check = now + 2
+
+        try:
+            check_time()
+            if self.active_writers(check_time):
+                raise DeletionConflict('A crawl or ingestion is still writing. Try again when it finishes.')
+            lock = {**lock_key, 'delete_owner': string(owner), 'expires_at': deadline,
+                    'delete_deadline': string(datetime.fromtimestamp(
+                        int(deadline['N']), timezone.utc).isoformat().replace('+00:00', 'Z'))}
+            if operation.branch:
+                lock['branch_delete'] = {'BOOL': True}
+            try:
+                self.ddb.put_item(
+                    TableName=self.locks, Item=lock,
+                    ConditionExpression='attribute_not_exists(PK) OR '
+                                        '(attribute_exists(delete_owner) AND expires_at <= :now)',
+                    ExpressionAttributeValues={':now': number(self.clock())},
+                )
+            except self.ddb.exceptions.ConditionalCheckFailedException as exc:
+                raise DeletionConflict('An ingestion or deletion is active. Try again when it finishes.') from exc
+            check()
+            if self.active_writers(check):
+                raise DeletionConflict('A crawl or ingestion is still writing. Try again when it finishes.')
+            visibility_deadline = self.monotonic() + VISIBILITY_DELAY
+
+            def operation_steps(op):
+                return self.delete_operation(op, lock_key, owner, visibility_deadline, check)
+
+            steps = operation_steps(operation)
+            if (ready_at := next(steps, None)) is None:
+                return
+            pending = [(ready_at, operation, steps)]
+            # Bound each lease even when new requests arrive continuously. Branches
+            # retain their exclusive run so they can verify descendant ownership.
+            slots = MAX_OPERATIONS_PER_LEASE - 1 if self.queue_index and not operation.branch else 0
+            next_poll = self.monotonic()
+            while pending:
+                check()
+                if context.get_remaining_time_in_millis() < VISIBILITY_DELAY * 1000 + MIN_REMAINING_MS:
+                    slots = 0
+                if slots and self.monotonic() >= next_poll:
+                    next_poll = self.monotonic() + QUEUE_POLL_INTERVAL
+                    try:
+                        for key in self.queued_keys():
+                            if key['operation_id']['S'] in active:
+                                continue
+                            candidate = self.queued_operation(key)
+                            if candidate is None:
+                                continue
+                            if candidate.branch:
+                                slots = 0
+                                break
+                            if any(candidate.overlaps_root(op) for op in active.values()):
+                                continue
+                            check()
+                            if self.claim(candidate.key, candidate.members, owner, deadline):
+                                active[candidate.id] = candidate
+                                pending.append((self.monotonic(), candidate, operation_steps(candidate)))
+                                slots -= 1
+                                if not slots:
+                                    break
+                    except (BotoCoreError, ClientError):
+                        log.exception('Could not pick up additional queued deletions')
+                        slots = 0  # Leave other queued jobs for their normal stream deliveries.
+
+                waiting = []
+                for ready_at, op, steps in pending:
+                    if ready_at <= self.monotonic():
+                        ready_at = next(steps, None)
+                    if ready_at is None:
+                        del active[op.id]
+                    else:
+                        waiting.append((ready_at, op, steps))
+                pending = waiting
+                if pending:
+                    wake_at = min(ready_at for ready_at, _, _ in pending)
+                    if slots:
+                        wake_at = min(wake_at, next_poll)
+                    wait_for_visibility(max(0, wake_at - self.monotonic()), check=check,
+                                        clock=self.monotonic, sleep=self.sleep)
+        except Exception as exc:
+            for op in active.values():
+                self.fail_operation(op, owner, exc)
+                if op.group:
+                    self.finalize_group(op.key, self.read(self.operations, op.key))
+        finally:
+            try:
+                self.ddb.delete_item(TableName=self.locks, Key=lock_key,
+                                     ConditionExpression='delete_owner = :owner',
+                                     ExpressionAttributeValues={':owner': string(owner)})
+            except self.ddb.exceptions.ConditionalCheckFailedException:
+                pass
+
+    def delete_operation(self, operation, lock_key, owner, visibility_deadline, check):
+        op_key, members = operation.key, operation.members
+        branch, group = operation.branch, operation.group
         phase = 'preparing'
         total = None
         removed = 0
@@ -229,44 +382,7 @@ class DeleteWorker:
             removed += 1
             report_progress()
 
-        def check_time():
-            if context.get_remaining_time_in_millis() < MIN_REMAINING_MS:
-                raise TimeoutError('The cleanup worker reached its time limit')
-
-        def check(*, force=False):
-            nonlocal next_owner_check
-            check_time()
-            now = self.clock()
-            if not force and now < next_owner_check:
-                return
-            lock = self.read(self.locks, lock_key)
-            if lock.get('delete_owner') != string(owner) or int(lock['expires_at']['N']) <= now:
-                raise RuntimeError('Deletion no longer owns the storage lock')
-            next_owner_check = now + 2
-
         try:
-            check_time()
-            if self.active_writers(check_time):
-                raise DeletionConflict('A crawl or ingestion is still writing. Try again when it finishes.')
-            lock = {**lock_key, 'delete_owner': string(owner), 'expires_at': deadline,
-                    'delete_deadline': string(datetime.fromtimestamp(
-                        int(deadline['N']), timezone.utc).isoformat().replace('+00:00', 'Z'))}
-            if branch:
-                lock['branch_delete'] = {'BOOL': True}
-            try:
-                self.ddb.put_item(
-                    TableName=self.locks, Item=lock,
-                    ConditionExpression='attribute_not_exists(PK) OR '
-                                        '(attribute_exists(delete_owner) AND expires_at <= :now)',
-                    ExpressionAttributeValues={':now': number(self.clock())},
-                )
-            except self.ddb.exceptions.ConditionalCheckFailedException as exc:
-                raise DeletionConflict('An ingestion or deletion is active. Try again when it finishes.') from exc
-            check()
-            if self.active_writers(check):
-                raise DeletionConflict('A crawl or ingestion is still writing. Try again when it finishes.')
-            visibility_deadline = self.monotonic() + VISIBILITY_DELAY
-
             # Eligibility and ownership use the same pre-deletion snapshot for every member.
             rows = {row['item_url']: row for row in self.rows(check)}
             roots_with_children = {row['root_url'] for row in rows.values() if row.get('root_url')}
@@ -319,11 +435,11 @@ class DeleteWorker:
                         except Exception as exc:
                             if descendants:
                                 check(force=True)
-                                message = self.error_message(exc, operation_id)
+                                message = self.error_message(exc, operation.id)
                                 if failure is None:
                                     failure = member.data['url']['S'], message
                             else:
-                                self.fail(op_key, member, owner, self.error_message(exc, operation_id))
+                                self.fail(op_key, member, owner, self.error_message(exc, operation.id))
                     return succeeded
 
                 def current_row(member):
@@ -377,8 +493,7 @@ class DeleteWorker:
                 if prepared:
                     if visibility_deadline > self.monotonic():
                         report_progress('waiting_for_search')
-                    wait_for_visibility(max(0, visibility_deadline - self.monotonic()), check=check,
-                                        clock=self.monotonic, sleep=self.sleep)
+                        yield visibility_deadline
                     report_progress('verifying')
 
                 def resolve(member):
@@ -411,12 +526,12 @@ class DeleteWorker:
                     pending = [member for member in run_phase(pending, advance) if member.steps is not None]
                     if pending:
                         report_progress('waiting_for_search')
-                        wait_for_visibility(min(intervals), check=check, clock=self.monotonic, sleep=self.sleep)
+                        yield self.monotonic() + min(intervals)
                 return failure
 
             for layer in layers:
                 batch = [Member({'url': string(row['item_url'])}, '') for row in layer]
-                if failure := delete_batch(batch, descendants=True):
+                if failure := (yield from delete_batch(batch, descendants=True)):
                     url, reason = failure
                     raise DeletionConflict(f'The parent was kept because {url} could not be deleted. {reason}')
             if layers:
@@ -425,20 +540,16 @@ class DeleteWorker:
                 parent.completion_message = (
                     'Removed the selected dashboard entries. Shared content is still available through other entries.'
                 )
-            delete_batch(members)
+            yield from delete_batch(members)
         except Exception as exc:
-            message = self.error_message(exc, operation_id)
-            for member in members:
-                self.fail(op_key, member, owner, message)
-        finally:
-            try:
-                self.ddb.delete_item(TableName=self.locks, Key=lock_key,
-                                     ConditionExpression='delete_owner = :owner',
-                                     ExpressionAttributeValues={':owner': string(owner)})
-            except self.ddb.exceptions.ConditionalCheckFailedException:
-                pass
+            self.fail_operation(operation, owner, exc)
         if group:
             self.finalize_group(op_key, self.read(self.operations, op_key))
+
+    def fail_operation(self, operation, owner, exc):
+        message = self.error_message(exc, operation.id)
+        for member in operation.members:
+            self.fail(operation.key, member, owner, message)
 
     @staticmethod
     def error_message(exc, operation_id):
@@ -587,7 +698,8 @@ def handler(event, context):
     search = opensearch_client(os.environ['OPENSEARCH_ENDPOINT'], os.environ['AWS_REGION'])
     invalidator = IngestInvalidator(os.environ['PROCESSED_FILES_TABLE'], search, os.environ['INDEX_NAME'], dynamodb=ddb)
     worker = DeleteWorker(ddb, documents=os.environ['DOCUMENTS_TABLE'], operations=os.environ['DELETIONS_TABLE'],
-                          locks=os.environ['LOCK_TABLE'], store=store, invalidator=invalidator)
+                          locks=os.environ['LOCK_TABLE'], store=store, invalidator=invalidator,
+                          queue_index=os.environ.get('DELETION_QUEUE_INDEX'))
     for record in event['Records']:
         if record['eventName'] == 'INSERT':
             worker.run(record['dynamodb']['Keys']['operation_id']['S'], context)

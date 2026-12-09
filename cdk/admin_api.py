@@ -14,6 +14,7 @@ from constructs import Construct
 from .paths import PROJECT_ROOT
 
 URL_FILE_NAME = "source_urls.yaml"
+DELETION_QUEUE_INDEX = "queued_deletions"
 SHARED_DIRECTORY = PROJECT_ROOT / "shared"
 ADMIN_API_PATH = PROJECT_ROOT / "src" / "admin_api"
 
@@ -60,6 +61,12 @@ class AdminApi(Construct):
             stream=dynamodb.StreamViewType.KEYS_ONLY,
             time_to_live_attribute="expires_at",
             removal_policy=RemovalPolicy.RETAIN,
+        )
+        deletions_table.add_global_secondary_index(
+            index_name=DELETION_QUEUE_INDEX,
+            partition_key=dynamodb.Attribute(name="status", type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name="deadline", type=dynamodb.AttributeType.NUMBER),
+            projection_type=dynamodb.ProjectionType.KEYS_ONLY,
         )
         # Used to query all children items within a root
         children_gsi_name = "sort_children_within_root"

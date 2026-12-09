@@ -86,6 +86,24 @@ def workflow(aws_backend, documents, split_s3_store, monkeypatch):
     return worker, documents, ddb, request
 
 
+@pytest.fixture
+def indexed_workflow(workflow):
+    worker, _, ddb, _ = workflow
+    worker.queue_index = 'queued_deletions'
+    ddb.update_table(
+        TableName=worker.operations,
+        AttributeDefinitions=[{'AttributeName': 'status', 'AttributeType': 'S'},
+                              {'AttributeName': 'deadline', 'AttributeType': 'N'}],
+        GlobalSecondaryIndexUpdates=[{'Create': {
+            'IndexName': worker.queue_index,
+            'KeySchema': [{'AttributeName': 'status', 'KeyType': 'HASH'},
+                          {'AttributeName': 'deadline', 'KeyType': 'RANGE'}],
+            'Projection': {'ProjectionType': 'KEYS_ONLY'},
+        }}],
+    )
+    return workflow
+
+
 def status(request, operation_id):
     return request('GET', '/sources/delete/status', params={'operation_id': operation_id})[1]
 
@@ -608,8 +626,8 @@ def submit_group(request, *urls, request_id=None):
     return result
 
 
-def test_delete_failed_crawls_without_a_save_keeps_other_search_entries(workflow):
-    worker, documents, _, request = workflow
+def test_delete_failed_crawls_without_a_save_keeps_other_search_entries(indexed_workflow, monkeypatch):
+    worker, documents, _, request = indexed_workflow
     failed_at = worker.clock() - 120
     documents.clock = lambda: failed_at
     documents.claim_root(ROOT, 'failed-run')
@@ -625,6 +643,7 @@ def test_delete_failed_crawls_without_a_save_keeps_other_search_entries(workflow
     search.capabilities = {k: v for k, v in search.capabilities.items() if 'scraper-' not in k}
     worker.invalidator.opensearch = search
     worker.sleep = lambda _: pytest.fail('a verified failed fetch should not wait for search')
+    monkeypatch.setattr(worker, 'queued_keys', lambda: pytest.fail('a finished deletion should not poll for more work'))
     job = submit_group(request, *urls)['operation_id']
     worker.run(job, CTX)
     deleted, unresolved = status(request, job)['items']
@@ -882,8 +901,83 @@ def test_group_rechecks_processed_entries_after_deletion(workflow, monkeypatch):
     assert documents.get(GRANDCHILD) is None
 
 
-def test_twenty_five_documents_and_following_selection_use_separate_jobs(workflow):
-    worker, documents, ddb, request = workflow
+def test_separate_request_can_finish_while_the_first_waits_for_search(indexed_workflow):
+    from test_deletion import saved
+
+    worker, documents, ddb, request = indexed_workflow
+    first, second = ROOT + '/first.pdf', ROOT + '/second.pdf'
+    search = Search({})
+    worker.invalidator.opensearch = search
+    for url in (first, second):
+        key, _ = saved(worker.store, url, name='Paper.pdf')
+        documents.table.put_item(Item={'item_url': url, 'root_url': ROOT, 'store_key': key,
+                                       'item_type': 'pdf', 'item_status': 'crawl_success'})
+        search.published[url] = {'type': 'pdf', 'metadata.scraper-key': key}
+    first_job = submit_group(request, first)['operation_id']
+    second_job = None
+    elapsed = 0
+    worker.monotonic = lambda: elapsed
+    advance_clock = worker.sleep
+
+    def sleep(interval):
+        nonlocal elapsed, second_job
+        elapsed += interval
+        advance_clock(interval)
+        if elapsed == 5:
+            assert status(request, first_job)['progress'] == {'phase': 'waiting_for_search'}
+            queued = submit_group(request, second)
+            assert queued['status'] == 'queued'
+            second_job = queued['operation_id']
+        if elapsed == 10:
+            assert status(request, second_job)['progress'] == {'phase': 'waiting_for_search'}
+            lock = ddb.get_item(TableName='locks', Key={'PK': {'S': 'ingest-lock'}})['Item']
+            assert lock['delete_owner'] == {'S': CTX.aws_request_id}
+        if elapsed >= 75:
+            search.pending.discard(first)
+            search.refresh()
+        if elapsed == 79:
+            assert status(request, first_job)['status'] == 'deleting'
+            assert status(request, second_job)['status'] == 'deleted'
+            search.docs.pop(first)
+
+    worker.sleep = sleep
+    worker.run(first_job, CTX)
+    assert elapsed == 79 and not search.docs
+    assert all(status(request, job)['status'] == 'deleted' for job in (first_job, second_job))
+    assert all(documents.get(url) is None for url in (first, second))
+    worker.run(second_job, CTX)  # Its own stream delivery is still safe to process.
+    assert search.batches == [[first], [second]]
+
+
+def test_root_waits_for_its_queued_children(indexed_workflow):
+    worker, documents, _, request = indexed_workflow
+    children = submit_group(request, CHILD, GRANDCHILD)['operation_id']
+    root = submit(request, ROOT)
+    worker.run(children, CTX)
+    assert status(request, children)['status'] == 'deleted'
+    assert status(request, root)['status'] == 'queued' and documents.get(ROOT)
+    worker.run(root, CTX)
+    assert status(request, root)['status'] == 'deleted' and documents.get(ROOT) is None
+
+
+def test_queue_lookup_failure_preserves_stream_delivery(indexed_workflow, monkeypatch):
+    worker, _, ddb, request = indexed_workflow
+    first = submit_group(request, CHILD)['operation_id']
+    second = submit_group(request, GRANDCHILD)['operation_id']
+
+    def unavailable(**kwargs):
+        raise ddb.exceptions.ResourceNotFoundException({'Error': {'Code': 'ResourceNotFoundException'}}, 'Query')
+
+    monkeypatch.setattr(ddb, 'query', unavailable)
+    worker.run(first, CTX)
+    assert status(request, first)['status'] == 'deleted'
+    assert status(request, second)['status'] == 'queued'
+    worker.run(second, CTX)
+    assert status(request, second)['status'] == 'deleted'
+
+
+def test_twenty_five_documents_and_following_selection_use_separate_jobs(indexed_workflow):
+    worker, documents, ddb, request = indexed_workflow
     urls = [ROOT + f'/agenda-{i}.pdf' for i in range(26)]
     with documents.table.batch_writer() as batch:
         for url in urls:
@@ -894,7 +988,5 @@ def test_twenty_five_documents_and_following_selection_use_separate_jobs(workflo
     worker.run(first, CTX)
     assert status(request, first)['status'] == 'deleted'
     assert all(m['status'] == 'deleted' for m in status(request, first)['items'])
-    assert status(request, last)['status'] == 'queued' and documents.get(urls[25])
-    worker.run(last, CTX)
     assert status(request, last)['status'] == 'deleted'
     assert documents.get(ROOT) and all(documents.get(url) is None for url in urls)
