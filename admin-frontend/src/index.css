@@ -595,6 +595,17 @@
     outline-offset: 3px;
   }
   .delete-progress { border-radius: 4px; }
+  .delete-progress-meter {
+    appearance: none;
+    overflow: hidden;
+    border: 0;
+    border-radius: 9999px;
+    background: var(--color-border);
+    color: var(--color-highlight);
+  }
+  .delete-progress-meter::-webkit-progress-bar { background: var(--color-border); }
+  .delete-progress-meter::-webkit-progress-value { background: currentColor; }
+  .delete-progress-meter::-moz-progress-bar { background: currentColor; }
   .more-documents {
     min-height: 1.75rem;
     color: var(--color-text-primary);

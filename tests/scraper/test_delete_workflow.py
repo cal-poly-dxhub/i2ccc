@@ -3,11 +3,13 @@ import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
 from i2cc_scraper.aws import handlers
 from i2cc_scraper.aws.delete_worker import DeleteWorker, EMPTY_SEARCH_MESSAGE, VERIFIED_EMPTY_MESSAGE
+from i2cc_scraper.aws.deletion import DeletionConflict
 from i2cc_scraper.aws.invalidate import IngestInvalidator
 from i2cc_scraper.aws.s3store import file_id
 from i2cc_scraper.aws.writer_gate import scraper_run_finished, scraper_writer
@@ -92,6 +94,219 @@ def submit(request, url, **fields):
     code, response = request('POST', '/sources/delete', body={'url': url, **fields})
     assert code == 202, response
     return response['operation_id']
+
+
+def branch_request(url, **fields):
+    return {'url': url, 'include_descendants': True, 'request_id': str(uuid4()), **fields}
+
+
+def test_delete_source_includes_unloaded_documents_and_keeps_a_different_root(workflow, monkeypatch):
+    worker, documents, ddb, request = workflow
+    unrelated = ROOT + '/separate-source'
+    unrelated_child = unrelated + '/leaf'
+    urls = [f'{ROOT}/additional-{i}' for i in range(26)]
+    with documents.table.batch_writer() as batch:
+        for url in urls:
+            batch.put_item(Item={'item_url': url, 'root_url': ROOT, 'parent_url': ROOT + '/former-parent',
+                                 'item_type': 'page', 'item_status': 'crawl_success'})
+        batch.put_item(Item={'item_url': unrelated, 'list_key': 'ROOT', 'item_status': 'crawl_complete'})
+        batch.put_item(Item={'item_url': unrelated_child, 'root_url': unrelated, 'parent_url': ROOT,
+                             'item_type': 'page', 'item_status': 'crawl_success'})
+
+    def no_child_index(**kwargs):
+        pytest.fail('parent deletion must not depend on the eventually consistent, paginated child listing')
+
+    monkeypatch.setattr(ddb, 'query', no_child_index)
+    body = branch_request(ROOT, crawl_ts=documents.get(ROOT)['crawl_ts'])
+    job = submit(request, **body)
+    assert job == body['request_id']
+    assert status(request, job)['include_descendants'] is True
+    assert all('delete_status' not in documents.get(url) for url in urls)
+
+    sleep = worker.sleep
+    during_delete = []
+
+    def check_reservations(seconds):
+        if not during_delete:
+            during_delete.append(request('POST', '/sources/delete', body={'url': unrelated_child, 'root_url': unrelated}))
+            replay = request('POST', '/sources/delete', body=body)
+            assert replay[0] == 202 and replay[1]['status'] == 'deleting'
+        sleep(seconds)
+
+    worker.sleep = check_reservations
+    worker.run(job, CTX)
+    outcome = status(request, job)
+    assert outcome['status'] == 'deleted' and outcome['include_descendants'] is True
+    assert 'all documents' in outcome['message']
+    assert request('POST', '/sources/delete', body=body) == (202, outcome)
+    assert request('POST', '/sources/delete', body={**body, 'url': unrelated})[0] == 409
+    assert len(during_delete) == 1 and during_delete[0][0] == 409
+    assert all(documents.get(url) is None for url in [ROOT, CHILD, GRANDCHILD, *urls])
+    assert documents.get(unrelated) and documents.get(unrelated_child)
+
+
+def test_delete_nested_branch_verifies_storage_by_parent_links(workflow):
+    from test_deletion import put, saved
+
+    worker, documents, ddb, request = workflow
+    sibling = CHILD + '/same-url-prefix'
+    documents.table.put_item(Item={'item_url': sibling, 'root_url': ROOT, 'parent_url': ROOT,
+                                  'item_status': 'crawl_success', 'item_type': 'page'})
+    search = Search({})
+    worker.invalidator.opensearch = search
+    keys, uris = {}, {}
+    for url in (CHILD, GRANDCHILD, sibling):
+        key, path = saved(worker.store, url, name='Page.txt')
+        keys[url] = key
+        put(worker.store, path)
+        uris[url] = f's3://{worker.store.bucket}/{path}'
+        ddb.put_item(TableName='processed', Item={'s3_uri': {'S': uris[url]}})
+        search.docs[url] = {'type': 'text', 'metadata.scraper-key': key}
+    sleep = worker.sleep
+    job = submit(request, **branch_request(CHILD, root_url=ROOT))
+    progress = []
+
+    def refresh(seconds):
+        progress.append(status(request, job)['progress'])
+        sleep(seconds)
+        search.refresh()
+
+    worker.sleep = refresh
+    worker.run(job, CTX)
+    outcome = status(request, job)
+    assert outcome['status'] == 'deleted' and 'progress' not in outcome
+    assert progress[0] == {'phase': 'waiting_for_search', 'removed': 0, 'total': 2}
+    assert progress[-1] == {'phase': 'waiting_for_search', 'removed': 1, 'total': 2}
+    assert not documents.get(CHILD) and not documents.get(GRANDCHILD)
+    assert documents.get(ROOT) and documents.get(sibling)
+    assert [vector for batch in search.batches for vector in batch] == [GRANDCHILD, CHILD]
+    assert set(search.docs) == {sibling}
+    assert worker.store.get(keys[sibling])
+    assert all(not worker.store.get(keys[url]) and not worker.store._objects_under(keys[url])
+               for url in (CHILD, GRANDCHILD))
+    assert [row['s3_uri']['S'] for row in ddb.scan(TableName='processed')['Items']] == [uris[sibling]]
+
+
+@pytest.mark.parametrize('relationship', ['siblings', 'parent_and_child', 'different_sources', 'link_removal_fails'])
+def test_branch_deletion_handles_shared_drive_links(workflow, relationship, monkeypatch):
+    from test_deletion import put, saved
+
+    worker, documents, ddb, request = workflow
+    url = 'https://drive.google.com/file/d/sharedFile123/view?usp=sharing'
+    alias = 'https://drive.google.com/open?id=sharedFile123'
+    key, path = saved(worker.store, url, name='Slides.pdf')
+    assert store_keys_for_url(alias) == (key,)
+    put(worker.store, path)
+    uri = f's3://{worker.store.bucket}/{path}'
+    ddb.put_item(TableName='processed', Item={'s3_uri': {'S': uri}})
+    search = Search({'file': {'type': 'pdf', 'metadata.scraper-key': key, 'metadata.source-url': url}})
+    worker.invalidator.opensearch = search
+    sleep = worker.sleep
+
+    def refresh(seconds):
+        sleep(seconds)
+        search.refresh()
+
+    worker.sleep = refresh
+    target = alias if relationship == 'parent_and_child' else ROOT
+    if relationship == 'parent_and_child':
+        documents.claim_root(alias, 'drive-crawl')
+        documents.finish(alias, 'drive-crawl')
+    else:
+        alias_root = ROOT
+        if relationship == 'different_sources':
+            alias_root = ROOT + '/another-source'
+            documents.claim_root(alias_root, 'other-crawl')
+            documents.finish(alias_root, 'other-crawl')
+        documents.table.put_item(Item={'item_url': alias, 'root_url': alias_root, 'parent_url': alias_root,
+                                      'item_type': 'pdf', 'item_status': 'crawl_success'})
+    documents.table.put_item(Item={'item_url': url, 'root_url': target, 'parent_url': target, 'store_key': key,
+                                  'item_type': 'pdf', 'item_status': 'crawl_success'})
+    if relationship == 'link_removal_fails':
+        complete = worker.complete_descendant
+
+        def reject_link_removal(member, *args):
+            if member.doc_key['item_url']['S'] in (url, alias):
+                raise DeletionConflict('The link changed before removal.')
+            complete(member, *args)
+
+        monkeypatch.setattr(worker, 'complete_descendant', reject_link_removal)
+
+    job = submit(request, **branch_request(target))
+    worker.run(job, CTX)
+    outcome = status(request, job)
+    if relationship == 'link_removal_fails':
+        assert outcome['status'] == 'delete_failed' and 'The link changed' in outcome['message']
+        assert documents.get(target) and documents.get(url) and documents.get(alias)
+        assert worker.store.get(key) and worker.store._objects_under(key)
+        assert set(search.docs) == {'file'} and not search.batches
+        assert ddb.scan(TableName='processed')['Items'] == [{'s3_uri': {'S': uri}}]
+        return
+    assert outcome['status'] == 'deleted', outcome
+    assert not documents.get(target) and not documents.get(url)
+    outside_reference = relationship == 'different_sources'
+    assert bool(documents.get(alias)) == outside_reference
+    assert bool(worker.store.get(key)) == outside_reference
+    assert bool(worker.store._objects_under(key)) == outside_reference
+    assert ddb.scan(TableName='processed')['Items'] == ([{'s3_uri': {'S': uri}}] if outside_reference else [])
+    assert set(search.docs) == ({'file'} if outside_reference else set())
+    assert search.batches == ([] if outside_reference else [['file']])
+    if outside_reference:
+        assert 'shared content' in outcome['message'].lower()
+        last_job = submit(request, alias, root_url=alias_root)
+        worker.run(last_job, CTX)
+        assert status(request, last_job)['status'] == 'deleted'
+        assert not documents.get(alias) and not worker.store.get(key) and not search.docs
+
+
+def test_branch_keeps_ancestors_if_a_descendant_cannot_be_verified(workflow):
+    worker, documents, _, request = workflow
+    search = Search({'legacy': {'type': 'text', 'metadata.source-url': GRANDCHILD}})
+    worker.invalidator.opensearch = search
+    job = submit(request, **branch_request(ROOT))
+    worker.run(job, CTX)
+    outcome = status(request, job)
+    assert outcome['status'] == 'delete_failed' and GRANDCHILD in outcome['message']
+    assert all(documents.get(url) for url in (ROOT, CHILD, GRANDCHILD))
+    assert not search.batches and 'legacy' in search.docs
+
+    search.docs.clear()
+    retry = submit(request, **branch_request(ROOT))
+    worker.run(retry, CTX)
+    assert status(request, retry)['status'] == 'deleted'
+    assert all(documents.get(url) is None for url in (ROOT, CHILD, GRANDCHILD))
+
+
+def test_branch_leaves_existing_child_job_and_checks_the_parent_generation(workflow):
+    worker, documents, _, request = workflow
+    child_job = submit(request, GRANDCHILD, root_url=ROOT)
+    first = submit(request, **branch_request(ROOT))
+    worker.run(first, CTX)
+    assert status(request, first)['status'] == 'delete_failed'
+    assert 'being crawled or deleted' in status(request, first)['message']
+    assert status(request, child_job)['status'] == 'queued'
+    assert all(documents.get(url) for url in (ROOT, CHILD, GRANDCHILD))
+
+    worker.run(child_job, CTX)
+    assert status(request, child_job)['status'] == 'deleted'
+    stale = submit(request, **branch_request(ROOT))
+    documents.table.update_item(Key={'item_url': ROOT}, UpdateExpression='SET run_id = :new',
+                                ExpressionAttributeValues={':new': 'newer'})
+    worker.run(stale, CTX)
+    assert status(request, stale)['status'] == 'delete_failed'
+    assert 'changed' in status(request, stale)['message']
+    assert documents.get(ROOT)['run_id'] == 'newer' and documents.get(CHILD)
+
+
+def test_nested_branch_does_not_delete_through_a_parent_cycle(workflow):
+    worker, documents, _, request = workflow
+    documents.table.update_item(Key={'item_url': CHILD}, UpdateExpression='SET parent_url = :parent',
+                                ExpressionAttributeValues={':parent': GRANDCHILD})
+    job = submit(request, **branch_request(CHILD, root_url=ROOT))
+    worker.run(job, CTX)
+    outcome = status(request, job)
+    assert outcome['status'] == 'delete_failed' and 'inconsistent parent links' in outcome['message']
+    assert documents.get(CHILD) and documents.get(GRANDCHILD)
 
 
 def test_nested_document_deletion_keeps_descendants_and_checks_root_from_base_table(workflow, monkeypatch):
@@ -222,6 +437,7 @@ def test_visibility_deadline_starts_after_the_post_fence_writer_scan(workflow, m
 
     def rows(check):
         nonlocal now
+        assert status(request, job)['progress'] == {'phase': 'preparing'}
         now += 25
         yield from scan_documents(check)
 
@@ -264,12 +480,34 @@ def test_empty_search_in_progress_message_is_persisted_and_cleared_at_completion
     worker.run(job, CTX)
     assert len(reads) == (1 if lose_lock else 15)
     assert all(read['status'] == 'deleting' and read['message'] == EMPTY_SEARCH_MESSAGE for read in reads)
+    assert all(read['progress'] == {'phase': 'waiting_for_search'} for read in reads)
+    outcome = status(request, job)
+    assert 'progress' not in outcome
     if lose_lock:
-        assert status(request, job)['status'] == 'delete_failed' and documents.get(CHILD)
+        assert outcome['status'] == 'delete_failed' and documents.get(CHILD)
     else:
-        outcome = status(request, job)
         assert outcome['status'] == 'deleted' and outcome['message'] == VERIFIED_EMPTY_MESSAGE
         assert documents.get(CHILD) is None
+
+
+def test_progress_update_failure_does_not_stop_deletion(workflow, monkeypatch):
+    from botocore.exceptions import ReadTimeoutError
+
+    worker, documents, ddb, request = workflow
+    update = ddb.update_item
+    failures = []
+
+    def fail_progress(**kwargs):
+        if ':progress' in kwargs.get('ExpressionAttributeValues', {}):
+            failures.append(kwargs['Key'])
+            raise ReadTimeoutError(endpoint_url='https://dynamodb.example.test')
+        return update(**kwargs)
+
+    monkeypatch.setattr(ddb, 'update_item', fail_progress)
+    job = submit(request, CHILD, root_url=ROOT)
+    worker.run(job, CTX)
+    assert failures
+    assert status(request, job)['status'] == 'deleted' and not documents.get(CHILD)
 
 
 def test_children_continue_past_the_first_page_with_their_saved_parent(workflow):
