@@ -1,5 +1,6 @@
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import hashlib
 from itertools import chain
 import json
@@ -25,6 +26,16 @@ PROCESSORS = {
     **dict.fromkeys(("txt", "vtt"), "process-text"),
     "pdf": "process-pdf",
 }
+SOURCE_EXCLUSIONS = ("restricted_drive", "retired", "unsupported_format")
+SAVED_FIELDS = ("store_key", "content_sha256", "source_version")
+
+
+@dataclass(frozen=True)
+class Publication:
+    content_hash: str | None
+    objects: dict[str, dict]
+    error: str | None = None
+    exclusion: str | None = None
 
 
 def get_processed_files():
@@ -67,6 +78,15 @@ def file_id(key):
     return hashlib.sha1(key.encode()).hexdigest()[:20]
 
 
+def has_complete_video_parts(original, parts):
+    stem, dot, suffix = original.rpartition(".")
+    if not parts or suffix.lower() not in ("mp4", "webm"):
+        return False
+    count = len(parts)
+    expected = {f"{stem}_chunk_{number:03d}{dot}{suffix}" for number in range(1, count + 1)}
+    return parts.keys() == expected and all(part_count == str(count) for _, part_count in parts.values())
+
+
 def read_manifest(s3, bucket, key):
     try:
         response = s3.get_object(Bucket=bucket, Key=key)
@@ -87,15 +107,26 @@ def resolve_files(s3, bucket, scraper_prefix, metadata_bucket, store_key):
         raise FileNotFoundError(store_key)
     if not isinstance(record, dict) or record.get("key") != store_key:
         raise ValueError(f"Unexpected scraper record for {store_key}")
-    if store_key.startswith("google_drive/") and record.get("drive_visibility") != "public":
-        return record.get("content_sha256"), {}, "Public access to this Drive document could not be verified."
     files = record.get("files")
     if not isinstance(files, list) or any(not isinstance(name, str) or not name.startswith(store_key + "/") for name in files):
         raise ValueError(f"Invalid file names for {store_key}")
+    content_hash = record.get("content_sha256")
+    if record.get("deleted"):
+        if record["deleted"] is not True or files:
+            raise ValueError(f"Invalid retired record for {store_key}")
+        return Publication(content_hash, {}, exclusion="retired")
+    if store_key.startswith("google_drive/") and record.get("drive_visibility") != "public":
+        exclusion = "restricted_drive" if record.get("drive_visibility") == "restricted" else None
+        return Publication(content_hash, {}, "Public access to this Drive document could not be verified.", exclusion)
+    if not files:
+        return Publication(content_hash, {}, "The content manifest has no valid publication.")
     known = {scraper_prefix + name for name in files if extension(name) in PROCESSORS}
+    if not known:
+        return Publication(content_hash, {}, exclusion="unsupported_format")
     prefix = f"{scraper_prefix}{store_key}/"
     present, quarantined, parts = {}, set(), defaultdict(dict)
     missing = False
+    unverified_parts = False
     for obj in chain(list_objects(s3, bucket, prefix), list_objects(s3, bucket, "quarantine/" + prefix)):
         key = obj["Key"]
         if extension(key) not in PROCESSORS:
@@ -124,37 +155,61 @@ def resolve_files(s3, bucket, scraper_prefix, metadata_bucket, store_key):
                 parts[parent][original] = (None if is_quarantined else obj, metadata.get("scraper-parent-parts"))
     for key in known - present.keys():
         generated = parts[file_id(key)]
-        expected = {int(count) for _, count in generated.values() if count}
-        if key in quarantined or not generated or (expected and expected != {len(generated)}):
+        if key in quarantined or not generated:
             missing = True
+        if generated and not has_complete_video_parts(key, generated):
+            unverified_parts = True
         for part, _ in generated.values():
             if part:
                 present[part["Key"]] = part
             else:
                 missing = True
     error = "One or more stored documents are missing or quarantined." if missing else None
-    return record.get("content_sha256"), present, error
+    if unverified_parts:
+        error = "The split video parts could not be verified. Restore the original video and rerun ingestion."
+    return Publication(content_hash, present, error)
 
 
-def source_work(s3, bucket, prefix, execution, cached, scraper_prefix):
+def source_work(s3, bucket, prefix, execution, cached, scraper_prefix, coverage):
     status = IngestionStatus()
     now = int(time())
-    roots = {row["item_url"]: row for row in document_rows(status, Attr("list_key").eq("ROOT"))
-             if not blocked_for_ingestion(row, now)}
+    has_publication = Attr("published_indexable_content").eq(True)
+    for field in SAVED_FIELDS:
+        has_publication |= Attr(field).exists()
+    rows = list(document_rows(status, Attr("list_key").eq("ROOT") | has_publication))
+    roots = {row["item_url"]: row for row in rows
+             if row.get("list_key") == "ROOT" and not blocked_for_ingestion(row, now)}
     metadata_bucket = os.environ["SCRAPER_METADATA_BUCKET"]
     groups = defaultdict(list)
     eligible = set()
-    for row in document_rows(status, Attr("store_key").exists()):
-        store_key = row["store_key"]
+    for row in rows:
+        if row.get("published_indexable_content") is not True and not any(field in row for field in SAVED_FIELDS):
+            continue
+        store_key = row.get("store_key")
+        if not isinstance(store_key, str) or not store_key:
+            if not prefix:
+                coverage["expected"] += 1
+                coverage["failed"] += 1
+                logger.warning("A saved source has no valid storage key: %s", id_for(row["item_url"]))
+            continue
         root_url = row.get("root_url", row["item_url"])
-        if root_url in roots:
-            groups[store_key].append((root_url, row))
-            location = f"{scraper_prefix}{store_key}/"
-            if location.startswith(prefix) or prefix.startswith(location):
-                eligible.add(root_url)
-    relevant = {key: included for key, rows in groups.items()
-                if (included := [(url, row) for url, row in rows if url in eligible])}
+        groups[store_key].append((root_url, row))
+        location = f"{scraper_prefix}{store_key}/"
+        if location.startswith(prefix) or prefix.startswith(location):
+            eligible.add(root_url)
+    relevant = {}
+    for key, associations in groups.items():
+        intended = [(url, row) for url, row in associations if url in eligible]
+        coverage["expected"] += len(intended)
+        available = [(url, row) for url, row in intended if url in roots]
+        unavailable = len(intended) - len(available)
+        if unavailable:
+            coverage["failed"] += unavailable
+            logger.warning("A source root is missing or busy for %s", key)
+        if available:
+            relevant[key] = available
     root_work = defaultdict(dict)
+    root_coverage = defaultdict(Counter)
     blocked = {}
 
     def read_record(store_key):
@@ -174,43 +229,56 @@ def source_work(s3, bucket, prefix, execution, cached, scraper_prefix):
                 error = "Ingestion does not have permission to read all stored content."
             else:
                 raise
-        return None, {}, error
+        return Publication(None, {}, error)
 
     with ThreadPoolExecutor(max_workers=12) as pool:
-        for associations, (content_hash, objects, error) in zip(relevant.values(), pool.map(read_record, relevant)):
+        for associations, publication in zip(relevant.values(), pool.map(read_record, relevant)):
             for root_url, row in associations:
                 work = root_work[root_url]
-                if error:
-                    blocked.setdefault(root_url, error)
+                outcomes = root_coverage[root_url]
+                if publication.error:
+                    blocked.setdefault(root_url, publication.error)
                 if blocked_for_ingestion(row, now):
                     blocked.setdefault(root_url, "Documents are still being crawled or deleted.")
+                    outcomes["failed"] += 1
                     continue
-                if row.get("content_sha256") != content_hash:
+                if publication.exclusion != "retired" and row.get("content_sha256") != publication.content_hash:
                     blocked.setdefault(root_url, "Stored content changed before it could be indexed.")
+                    outcomes["failed"] += 1
                     continue
-                for key, obj in objects.items():
+                if publication.exclusion:
+                    outcomes[publication.exclusion] += 1
+                    continue
+                failed = bool(publication.error)
+                for key, obj in publication.objects.items():
                     uri = f"s3://{bucket}/{key}"
                     if cache_success(obj, cached.get(uri, {})):
                         continue
                     if not key.startswith(prefix):
                         blocked.setdefault(root_url, "Some documents are outside this ingestion prefix.")
+                        failed = True
                         continue
                     work[key] = (obj, row)
+                outcomes["failed" if failed else "covered"] += 1
     emitted = set()
     for url, work in root_work.items():
         root = roots[url]
         error = blocked.get(url)
         if (not work and not error and root.get("ingestion_status") == COMPLETE
                 and root.get("ingestion_display_revision") == root.get(CONTENT_REVISION, "0")):
+            coverage.update(root_coverage[url])
             continue
         members = {id_for(f"s3://{bucket}/{key}"): row for key, (_, row) in work.items()}
         if status.start(execution, root, members, error):
+            coverage.update(root_coverage[url])
             if not work:
                 status.finish(root_key(execution, url))
             for key, (obj, _) in work.items():
                 if key not in emitted:
                     emitted.add(key)
                     yield obj
+        else:
+            coverage["failed"] += sum(root_coverage[url].values())
 
 
 def reset_processed_files():
@@ -261,14 +329,16 @@ def lambda_handler(event, context):
 
     cached = get_processed_files()
     scraper_prefix = (os.environ.get("SCRAPER_PREFIX") or "i2cc-scraper").rstrip("/") + "/"
+    coverage = Counter()
     managed = ()
-    if (execution and bucket == default_bucket and os.environ.get("DOCUMENTS_TABLE")
-            and (scraper_prefix.startswith(prefix) or prefix.startswith(scraper_prefix))):
-        managed = source_work(s3, bucket, prefix, execution, cached, scraper_prefix)
+    scan_sources = (execution and bucket == default_bucket and os.environ.get("DOCUMENTS_TABLE")
+                    and (scraper_prefix.startswith(prefix) or prefix.startswith(scraper_prefix)))
+    if scan_sources:
+        managed = source_work(s3, bucket, prefix, execution, cached, scraper_prefix, coverage)
     items = routed_items(s3, bucket, prefix, context.aws_request_id, managed, cached, scraper_prefix)
     if not execution:
         return list(items)
-    return write_work_manifest(s3, execution, items)
+    return write_work_manifest(s3, execution, items, coverage, full_inventory=bool(scan_sources and not prefix))
 
 
 def routed_item(bucket, key, request_id, etag=""):
@@ -292,7 +362,7 @@ def routed_items(s3, bucket, prefix, request_id, managed, cached, scraper_prefix
             yield routed_item(bucket, key, request_id)
 
 
-def write_work_manifest(s3, execution, items):
+def write_work_manifest(s3, execution, items, coverage=None, *, full_inventory=False):
     key = f"manifests/{id_for(execution)}.json"
     count = 0
     with TemporaryFile() as manifest:
@@ -306,5 +376,11 @@ def write_work_manifest(s3, execution, items):
         manifest.seek(0)
         s3.upload_fileobj(manifest, os.environ['INGEST_MANIFEST_BUCKET'], key,
                           ExtraArgs={'ContentType': 'application/json'})
-    logger.info("Routed %d files for %s", count, execution)
-    return {"manifest_key": key, "count": count}
+    coverage = coverage if coverage is not None else Counter()
+    summary = {
+        "complete": full_inventory,
+        "expected": coverage["expected"], "covered": coverage["covered"], "failed": coverage["failed"],
+        "excluded": {reason: coverage[reason] for reason in SOURCE_EXCLUSIONS if coverage[reason]},
+    }
+    logger.info("Routed %d files for %s with source inventory %s", count, execution, summary)
+    return {"manifest_key": key, "count": count, "source_coverage": summary}

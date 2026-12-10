@@ -1179,6 +1179,116 @@ def test_branch_replays_after_the_journalled_manifest_is_removed(journal_workflo
     assert documents.get(child) is None and documents.get(parent) is None
 
 
+@pytest.mark.parametrize('tracked', (True, False), ids=('journalled-source', 'historical-source'))
+def test_branch_deletion_uses_crawl_evidence_for_skipped_documents(journal_workflow, monkeypatch, tracked):
+    worker, documents, _, request = journal_workflow
+    if tracked:
+        monkeypatch.setenv('INDEX_WRITES_TABLE', worker.invalidator.index_writes_table)
+    root = 'https://example.org/empty-source'
+    skipped = root + '/empty'
+    failed = root + '/unavailable'
+    documents.claim_root(root, 'empty-run')
+    progress = documents.reporter(root, 'empty-run')
+    progress.content(root, 'skipped', reason='no_text')
+    progress.discovered(skipped, 'page', parent=root)
+    progress.content(skipped, 'skipped', reason='no_text')
+    progress.discovered(failed, 'page', parent=root)
+    progress.discovery(failed, 'failed', reason='fetch_error')
+    documents.finish(root, 'empty-run', failed_documents=1)
+
+    job = submit(request, **branch_request(request, root))
+    worker.run(job, CTX)
+    outcome = status(request, job)
+    if tracked:
+        assert outcome['status'] == 'deleted'
+        assert all(documents.get(url) is None for url in (root, skipped, failed))
+    else:
+        assert outcome['status'] == 'delete_failed' and 'index history' in outcome['message']
+        assert all(documents.get(url) for url in (root, skipped, failed))
+
+
+def test_branch_stops_for_unresolved_journal_writes_and_releases_its_lease(journal_workflow):
+    from test_deletion import put, saved
+
+    worker, documents, ddb, request = journal_workflow
+    root = 'https://example.org/repair-source'
+    repair, waiting = root + '/repair.pdf', root + '/waiting.pdf'
+    documents.claim_root(root, 'crawl')
+    progress = documents.reporter(root, 'crawl')
+    contents = {}
+    for url in (repair, waiting):
+        key, object_key = saved(worker.store, url, name='Paper.pdf', marker=True, journal=True)
+        contents[key] = object_key
+        put(worker.store, object_key)
+        progress.discovered(url, 'file', parent=root)
+        progress.content(url, 'stored', result={'status': 'new', 'key': key})
+        outcome = ({'dispatched_at': {'N': '1'}} if url == repair
+                   else {'accepted_ids': {'L': [{'S': 'not-yet-visible'}]}})
+        ddb.put_item(TableName=worker.invalidator.index_writes_table, Item={
+            'source_key': {'S': key}, 'write_id': {'S': 'unresolved'}, 'file_id': {'S': file_id(object_key)},
+            'expected': {'N': '2'}, **outcome,
+        })
+    documents.finish(root, 'crawl')
+
+    started = worker.monotonic()
+    advance_clock = worker.sleep
+
+    def sleep(seconds):
+        advance_clock(seconds)
+        assert worker.monotonic() - started <= VISIBILITY_DELAY
+
+    worker.sleep = sleep
+    job = submit(request, **branch_request(request, root))
+    worker.run(job, CTX)
+    outcome = status(request, job)
+    assert outcome['status'] == 'delete_failed' and repair in outcome['message'] and 'need repair' in outcome['message']
+    assert all(documents.get(url) for url in (root, repair, waiting))
+    journal = ddb.scan(TableName=worker.invalidator.index_writes_table)['Items']
+    assert set(contents) == {row['source_key']['S'] for row in journal}
+    assert all(worker.store.read(path.removeprefix(worker.store.prefix)) == b'contents' for path in contents.values())
+    assert 'Item' not in ddb.get_item(TableName=worker.locks, Key={'PK': {'S': 'ingest-lock'}})
+
+
+@pytest.mark.parametrize('proof', ('rebuilt', 'original', 'unidentified-citation'))
+def test_historical_branch_deletion_checks_the_active_index_generation(journal_workflow, proof):
+    from i2cc_scraper.aws.index_generation import COMPLETED_FIELD, GENERATION_FIELD
+    from test_deletion import put, saved
+
+    worker, documents, _, request = journal_workflow
+    key, object_key = saved(worker.store, GRANDCHILD, name='Page.txt')
+    put(worker.store, object_key)
+    search = Search({'current': {'type': 'text', 'metadata.scraper-key': key}, 'unrelated': {'type': 'text'}})
+    if proof != 'original':
+        worker.invalidator.index = 'index-rebuild-' + 'a' * 32
+        search.indices = SimpleNamespace(get_mapping=lambda *, index: {
+            index: {'mappings': {'_meta': {GENERATION_FIELD: index, COMPLETED_FIELD: index}}},
+        })
+    if proof == 'unidentified-citation':
+        search.docs['cited'] = {'type': 'text', 'metadata.source-url': GRANDCHILD}
+    worker.invalidator.opensearch = search
+    advance_clock = worker.sleep
+
+    def sleep(seconds):
+        advance_clock(seconds)
+        search.refresh()
+
+    worker.sleep = sleep
+    job = submit(request, **branch_request(request, ROOT))
+    worker.run(job, CTX)
+    outcome = status(request, job)
+    if proof == 'rebuilt':
+        assert outcome['status'] == 'deleted', outcome
+        assert search.docs == {'unrelated': {'type': 'text'}}
+        assert worker.store.get(key) is None
+        assert all(documents.get(url) is None for url in (ROOT, CHILD, GRANDCHILD))
+    else:
+        assert outcome['status'] == 'delete_failed'
+        if proof == 'unidentified-citation':
+            assert 'cite this document' in outcome['message']
+        assert 'current' in search.docs and not search.batches and worker.store.get(key)
+        assert all(documents.get(url) for url in (ROOT, CHILD, GRANDCHILD))
+
+
 def test_root_waits_for_its_queued_children(indexed_workflow):
     worker, documents, _, request = indexed_workflow
     children = submit_group(request, CHILD, GRANDCHILD)['operation_id']

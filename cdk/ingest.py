@@ -1,4 +1,5 @@
 import json
+import re
 
 from aws_cdk import (
     CfnOutput,
@@ -48,6 +49,7 @@ from constructs import Construct
 from .paths import PROJECT_ROOT
 
 LOCK_KEY = "ingest-lock"
+REBUILD_SUFFIX = re.compile(r".+-rebuild-([0-9a-f]{32})")
 
 # Every ingest image is built with src/ingest as the Docker context so its
 # Dockerfile can COPY the shared helpers from shared_utils/. CDK hashes the whole
@@ -248,18 +250,19 @@ class RagIngest(Construct):
                                               abort_incomplete_multipart_upload_after=Duration.days(1))],
         )
 
-        # Create DynamoDB table for processed files cache
+        rebuild = REBUILD_SUFFIX.fullmatch(opensearch_index_name)
+        generation = rebuild[1] if rebuild else ""
         processed_files_table = dynamodb.Table(
             self,
-            "ProcessedFilesTable",
+            "ProcessedFilesTable" + generation,
             partition_key=dynamodb.Attribute(
                 name="s3_uri", type=dynamodb.AttributeType.STRING
             ),
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-            removal_policy=RemovalPolicy.DESTROY,
+            removal_policy=RemovalPolicy.RETAIN,
         )
         index_writes_table = dynamodb.Table(
-            self, "IndexWrites",
+            self, "IndexWrites" + generation,
             partition_key=dynamodb.Attribute(name="source_key", type=dynamodb.AttributeType.STRING),
             sort_key=dynamodb.Attribute(name="write_id", type=dynamodb.AttributeType.STRING),
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
@@ -790,7 +793,6 @@ class RagIngest(Construct):
             )
         )
 
-        # Records how many documents this run found. Runs after routing-task.
         set_total = tasks.DynamoUpdateItem(
             self,
             "SetTotalDocuments",
@@ -800,7 +802,7 @@ class RagIngest(Construct):
                     sfn.JsonPath.string_at("$$.Execution.Id")
                 )
             },
-            update_expression="SET #total = :total",
+            update_expression="SET #total = :total, search_index = :index, source_coverage = :coverage",
             expression_attribute_names={"#total": "total"},
             expression_attribute_values={
                 ":total": tasks.DynamoAttributeValue.number_from_string(
@@ -808,7 +810,11 @@ class RagIngest(Construct):
                         "{}",
                         sfn.JsonPath.string_at("$.routing_result.Payload.count"),
                     )
-                )
+                ),
+                ":index": tasks.DynamoAttributeValue.from_string(opensearch_index_name),
+                ":coverage": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.json_to_string(sfn.JsonPath.object_at("$.routing_result.Payload.source_coverage")),
+                ),
             },
             result_path=sfn.JsonPath.DISCARD,
         )
@@ -1513,6 +1519,8 @@ class RagIngest(Construct):
             value=processed_files_table.table_name,
             description="DynamoDB table for tracking processed files",
         )
+        CfnOutput(self, "SearchIndexName", value=opensearch_index_name)
+        CfnOutput(self, "IngestRunTableName", value=run_table.table_name)
 
     def configure_source_status(self, documents_table, metadata_bucket, scraper_prefix):
         self.routing_handler.add_environment("SCRAPER_METADATA_BUCKET", metadata_bucket.bucket_name)

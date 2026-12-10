@@ -134,6 +134,39 @@ and can bypass the new index-write journal. Keep `SourceScopedDeletion` disabled
 updated writers are active and the old tasks have drained. Verify the journal, retirement
 worker, and Drive visibility filter in the deployed environment before resuming normal runs.
 
+#### Rebuild an index that needs reconciliation
+
+Retirement and deletion retain evidence when a publication predates the journal or a bulk
+submission has an unresolved outcome. Rebuild to retire the previous index and establish
+coverage for the current publications. Recrawls preserve the source's history flag.
+
+1. Deploy the updated stack with its current index name after draining the workloads above.
+   Keep scheduled ingestion, crawls, and dashboard deletions paused through cutover.
+2. From `ingest_utils`, run `python os_index_creator.py --prepare-rebuild`. Set
+   `opensearch_index_name` in `config.yaml` to the printed name and deploy that configuration.
+   The stack routes search and writers to the fresh index with its own processed-file cache
+   and write journal. Each name is used for one physical index. Allow a search maintenance
+   window, since the chatbot can return partial results until the index is populated.
+3. Run `python run_step_function.py` with its default input. Save the execution ARN, wait for
+   the run to finish, and validate the rebuilt search results and document outcomes.
+4. Run `python os_index_creator.py --complete-rebuild PREVIOUS_INDEX INGESTION_EXECUTION_ARN`
+   with the exact former index name. The command checks the routed-file results and the source
+   inventory recorded by that run. Every intended dashboard publication must be covered or
+   explicitly excluded as restricted Drive content, retired content, or an unsupported format.
+   Resolve missing manifests, validation errors, and other routing failures before rerunning
+   ingestion. Completion deletes the previous index and records coverage on the new index.
+   You can retry completion with the same arguments after an interrupted response.
+
+For a split video whose original is absent, coverage requires every numbered part and an
+expected part count recorded on each one. For a legacy or incomplete set, restore the verified
+source video at the original object key in its scraper Record. Check the bytes against the
+recorded `content_sha256` and use the publication's original S3 object metadata.
+Run full ingestion again to process the original and regenerate counted parts where needed.
+
+The retirement schedule resumes eligible cleanup after completion. Retry dashboard deletions
+that need repair. Use another fresh index for later rebuilds, including after a cutover that
+has already removed the previous index.
+
 ### The admin dashboard's documents table
 
 The handlers report each crawl into the admin dashboard's documents table

@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import sys
 from dataclasses import replace
 from pathlib import Path
 from time import time
@@ -76,6 +77,105 @@ def test_prefix_only_ingestion_uses_the_requested_prefix(routing, split_s3_store
     result = route(routing, Prefix='files-to-process/selected/')
 
     assert routed_keys(store, result) == [selected]
+
+
+@pytest.fixture
+def rebuild_cutover(monkeypatch):
+    monkeypatch.syspath_prepend(str(INGEST.parents[1] / 'ingest_utils'))
+    import os_index_creator as creator
+
+    index = 'previous-rebuild-' + 'a' * 32
+    config = {'opensearch_index_name': index, 'deployed_search_index': index,
+              'aws_region': 'us-east-1', 'step_function_arn': 'pipeline', 'ingest_run_table': 'runs'}
+    run = {'search_index': index}
+    execution = {'stateMachineArn': 'pipeline', 'status': 'SUCCEEDED', 'input': '{}'}
+    session = SimpleNamespace(
+        client=lambda _: SimpleNamespace(describe_execution=lambda **_: execution),
+        resource=lambda _: SimpleNamespace(Table=lambda _: SimpleNamespace(get_item=lambda **_: {'Item': run})),
+    )
+    indexes = {'previous': {}, index: {creator.GENERATION_FIELD: index, creator.PREVIOUS_FIELD: 'previous'}}
+    search = SimpleNamespace(indices=SimpleNamespace(
+        get_mapping=lambda index: {index: {'mappings': {'_meta': indexes[index]}}},
+        exists=lambda index: index in indexes,
+        delete=lambda index: indexes.pop(index),
+        put_mapping=lambda index, body: indexes[index].update(body['_meta']),
+    ))
+    monkeypatch.setattr(creator, 'load_config', lambda **_: config)
+    monkeypatch.setattr(creator, 'search_client', lambda _: search)
+    monkeypatch.setattr(creator.boto3, 'Session', lambda **_: session)
+    monkeypatch.setattr(sys, 'argv', ['os_index_creator.py', '--complete-rebuild', 'previous', EXECUTION])
+
+    def complete(result):
+        run.update(total=result['count'], completed=result['count'],
+                   source_coverage=json.dumps(result.get('source_coverage')))
+        creator.main()
+
+    return SimpleNamespace(complete=complete, indexes=indexes, current=index, marker=creator.COMPLETED_FIELD)
+
+
+def test_rebuild_keeps_the_old_index_when_routing_cannot_read_a_source(
+    routing, split_s3_store, documents, rebuild_cutover,
+):
+    store = split_s3_store
+    documents.table.put_item(Item={
+        'item_url': ROOT, 'list_key': 'ROOT', 'item_status': 'crawl_complete',
+        'store_key': 'files/missing', 'content_sha256': 'a' * 64,
+    })
+    readable_pdf = 'files-to-process/paper.pdf'
+    store.client.put_object(Bucket=store.bucket, Key=readable_pdf, Body=b'%PDF')
+    result = route(routing)
+    assert routed_keys(store, result) == [readable_pdf]
+    assert documents.get(ROOT)['ingestion_status'] == 'failed'
+
+    with pytest.raises(RuntimeError, match='source inventory'):
+        rebuild_cutover.complete(result)
+
+    assert 'previous' in rebuild_cutover.indexes
+    assert rebuild_cutover.marker not in rebuild_cutover.indexes[rebuild_cutover.current]
+
+
+@pytest.mark.parametrize(('parts', 'restore_original', 'covered'), [
+    ([(2, None)], False, False),
+    ([(1, None)], False, False),
+    ([(1, '2'), (3, '2')], False, False),
+    ([(1, '2'), (2, None)], False, False),
+    ([(1, '2'), (2, '2')], False, True),
+    ([(2, None)], True, True),
+], ids=['missing-first', 'unknown-tail', 'gap', 'inconsistent-counts', 'complete', 'restored-original'])
+def test_rebuild_requires_the_complete_video_publication(
+    routing, split_s3_store, documents, rebuild_cutover, parts, restore_original, covered,
+):
+    store = split_s3_store
+    record = Record('youtube/talk', ROOT, 'youtube', [], 'a' * 64, title='Talk')
+    store.put(record, [('.mp4', store.stage([b'video']))])
+    documents.table.put_item(Item={
+        'item_url': ROOT, 'list_key': 'ROOT', 'item_status': 'crawl_complete',
+        'store_key': record.key, 'content_sha256': record.content_sha256,
+    })
+    original = store.object_key(record.files[0])
+    store.client.delete_object(Bucket=store.bucket, Key=original)
+    part_keys = []
+    for number, count in parts:
+        key = f'{original[:-4]}_chunk_{number:03d}.mp4'
+        metadata = {**object_metadata(record, key), 'scraper-parent-file-id': routing.file_id(original)}
+        if count is not None:
+            metadata['scraper-parent-parts'] = count
+        store.client.put_object(Bucket=store.bucket, Key=key, Body=b'part', Metadata=metadata)
+        part_keys.append(key)
+    if restore_original:
+        store.client.put_object(Bucket=store.bucket, Key=original, Body=b'video', Metadata=object_metadata(record, original))
+
+    result = route(routing)
+    assert routed_keys(store, result) == ([original] if restore_original else part_keys)
+    if covered:
+        rebuild_cutover.complete(result)
+        assert 'previous' not in rebuild_cutover.indexes
+        assert rebuild_cutover.indexes[rebuild_cutover.current][rebuild_cutover.marker] == rebuild_cutover.current
+    else:
+        with pytest.raises(RuntimeError, match='source inventory'):
+            rebuild_cutover.complete(result)
+        assert 'previous' in rebuild_cutover.indexes
+        assert rebuild_cutover.marker not in rebuild_cutover.indexes[rebuild_cutover.current]
 
 
 @pytest.mark.parametrize('is_root', [True, False], ids=['root', 'child'])
@@ -157,7 +257,11 @@ def test_drive_revocation_blocks_routing_and_a_previously_queued_writer(routing,
     with pytest.raises(RuntimeError, match='Public access'):
         with writer(60, store.uri(name), etag):
             pytest.fail('An older Drive publication is still admitted')
-    assert routed_keys(store, route(routing)) == []
+    result = route(routing)
+    assert routed_keys(store, result) == []
+    assert result['source_coverage'] == {
+        'complete': True, 'expected': 1, 'covered': 0, 'failed': 0, 'excluded': {'restricted_drive': 1},
+    }
 
 
 @pytest.mark.parametrize(('missing', 'expected'), [(False, 'completed'), (True, 'failed')])

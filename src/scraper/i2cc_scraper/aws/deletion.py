@@ -12,8 +12,9 @@ from ..downloader.commit import store_keys_for_url
 from ..scraper import url_key
 from ..store import Record
 from ..url_classifier import asset_id
-from .invalidate import (IDENTITY_FIELDS, STORE_KEY_FIELDS, VISIBILITY_DELAY, IngestInvalidator,
-                         identity_query)
+from .documents import PUBLISHED_INDEXABLE_CONTENT
+from .invalidate import (IDENTITY_FIELDS, STORE_KEY_FIELDS, VERIFICATION_INTERVAL, VISIBILITY_DELAY,
+                         IngestInvalidator, Reconciliation, identity_query)
 from .s3store import S3Store, VIDEO_SUFFIXES, _ascii, file_id
 
 AUDIO_SUFFIXES = ('.mp3', '.wav', '.m4a', '.flac')
@@ -23,6 +24,10 @@ SOURCE_FIELDS = ('metadata.source-url', 'metadata.url.source-url', 'metadata.url
 
 class DeletionConflict(RuntimeError):
     """The current information does not identify a single independent storage target."""
+
+
+class DeletionNeedsRepair(DeletionConflict):
+    pass
 
 
 class LegacyVideoUnresolved(DeletionConflict):
@@ -149,6 +154,18 @@ def _tracked_since_creation(row: dict, target: Target | None) -> bool:
     ))
 
 
+def _check_citations(invalidator: IngestInvalidator, row: dict, target: Target | None, *,
+                     paths: dict[str, str], check: Callable[[], None]) -> None:
+    if not any(field in paths for field in SOURCE_FIELDS):
+        return
+    query = _legacy_source_filter(row['item_url'], target.record if target else None, paths, include_unknown=False)
+    if target is not None:
+        query = {'bool': {'filter': [query], 'must_not': [{'exists': {'field': field}} for field in IDENTITY_FIELDS]}}
+    check()
+    if invalidator.search_ids(query):
+        raise DeletionConflict('Search entries cite this document and require reconciliation')
+
+
 def _check_legacy(invalidator: IngestInvalidator, row: dict, target: Target | None, *,
                   paths: dict[str, str], check: Callable[[], None], allow_unpublished: bool = False) -> None:
     if _tracked_since_creation(row, target):
@@ -187,11 +204,23 @@ def _check_legacy(invalidator: IngestInvalidator, row: dict, target: Target | No
             raise error('Legacy search entries may belong to this document and require reconciliation')
 
 
-def _failed_without_recorded_save(row: dict) -> bool:
-    return row.get('item_status') == 'crawl_failed' and not any(
+def _recorded_publication(row: dict) -> bool:
+    return row.get(PUBLISHED_INDEXABLE_CONTENT) is True or any(
         field in row for field in ('store_key', 'content_sha256', 'ingest_identity_since_creation',
                                    'index_journal_since_creation', 'source_version')
     )
+
+
+def _failed_without_recorded_save(row: dict) -> bool:
+    return row.get('item_status') == 'crawl_failed' and not _recorded_publication(row)
+
+
+def _journalled_unpublished(row: dict) -> bool:
+    if row.get('tracked_with_index_journal') is not True:
+        return False
+    if PUBLISHED_INDEXABLE_CONTENT in row:
+        return row[PUBLISHED_INDEXABLE_CONTENT] is False and not _recorded_publication(row)
+    return _failed_without_recorded_save(row)
 
 
 def _settled_fetch_failure(row: dict, now: float) -> bool:
@@ -209,15 +238,18 @@ def _settled_fetch_failure(row: dict, now: float) -> bool:
 
 def _lookup(store: S3Store, invalidator: IngestInvalidator, row: dict, *, other_rows: Iterable[dict],
             check: Callable[[], None], allow_unpublished: bool,
-            inventory: set[str] | None) -> tuple[Target | None, dict[str, str] | None]:
+            inventory: set[str] | None, history_rebuilt: bool) -> tuple[Target | None, dict[str, str] | None]:
     from opensearchpy.exceptions import NotFoundError
 
     check()
-    no_recorded_save = _failed_without_recorded_save(row)
+    no_recorded_save = _failed_without_recorded_save(row) or (
+        invalidator.index_writes_table and _journalled_unpublished(row)
+    )
     try:
         paths = invalidator.exact_paths(('type', *SOURCE_FIELDS), require_identity=True)
     except NotFoundError as exc:
-        if exc.error != 'index_not_found_exception' or not (invalidator.index_writes_table or no_recorded_save):
+        if (exc.error != 'index_not_found_exception' or history_rebuilt
+                or not (invalidator.index_writes_table or no_recorded_save)):
             raise
         target = _resolve(store, invalidator, row, paths={}, check=check, inventory=inventory)
         if not invalidator.index_writes_table:
@@ -234,17 +266,16 @@ def _lookup(store: S3Store, invalidator: IngestInvalidator, row: dict, *, other_
     if paths is None:
         return target, None
     if target is None and no_recorded_save and row.get('tracked_with_ingest_ids'):
-        # This row has never reported a save. Both candidate keys were checked for
-        # records, files, processed entries and passages. Still respect a matching
-        # citation, including one from before the dashboard row existed.
-        source = _legacy_source_filter(row['item_url'], None, paths, include_unknown=False)
-        if any(field in paths for field in SOURCE_FIELDS) and invalidator.search_ids(source):
-            raise DeletionConflict('Search entries cite this failed document and require reconciliation')
+        _check_citations(invalidator, row, None, paths=paths, check=check)
         return None, paths
-    if (not allow_unpublished and not set(IDENTITY_FIELDS).intersection(paths)
+    identity_fields = STORE_KEY_FIELDS if history_rebuilt and target is None else IDENTITY_FIELDS
+    if (not allow_unpublished and not set(identity_fields).intersection(paths)
             and invalidator.search_ids({'match_all': {}})):
         raise RuntimeError('The populated index has no searchable scraper identity fields')
-    _check_legacy(invalidator, row, target, paths=paths, check=check, allow_unpublished=allow_unpublished)
+    if history_rebuilt:
+        _check_citations(invalidator, row, target, paths=paths, check=check)
+    else:
+        _check_legacy(invalidator, row, target, paths=paths, check=check, allow_unpublished=allow_unpublished)
     return target, paths
 
 
@@ -253,6 +284,7 @@ def document_deletion_steps(
     other_rows: Iterable[dict], check: Callable[[], None], visibility_deadline: float,
     clock: Callable[[], float] = time.monotonic, now: float | None = None,
     inventory: set[str] | None = None, branch_alias_keys: frozenset[str] = frozenset(),
+    history_rebuilt: bool | None = None,
     checkpoint: Callable[[Target], None] = lambda _: None,
     before_delete: Callable[[], None] = lambda: None,
 ) -> Generator[SearchWait, None, DeletionResult]:
@@ -265,12 +297,14 @@ def document_deletion_steps(
             (prefix for key in keys for prefix in processed_prefixes(store, key)), check=check,
         )
     journal = bool(invalidator.index_writes_table)
+    if history_rebuilt is None:
+        history_rebuilt = invalidator.index_history_rebuilt(check=check)
     target, paths = _lookup(store, invalidator, row, other_rows=other_rows, check=check,
-                            allow_unpublished=True, inventory=inventory)
+                            allow_unpublished=True, inventory=inventory, history_rebuilt=history_rebuilt)
 
     def refresh(previous: Target | None) -> tuple[Target | None, dict[str, str] | None]:
         current, paths = _lookup(store, invalidator, row, other_rows=other_rows, check=check,
-                                 allow_unpublished=False, inventory=inventory)
+                                 allow_unpublished=False, inventory=inventory, history_rebuilt=history_rebuilt)
         if previous is not None and current is not None:
             if previous.key != current.key:
                 raise DeletionConflict('Both a page and a file match this document')
@@ -278,7 +312,7 @@ def document_deletion_steps(
         return current or previous, paths
 
     known_empty = target is None and (paths is None or (
-        _settled_fetch_failure(row, time.time() if now is None else now)
+        ((journal and _journalled_unpublished(row)) or _settled_fetch_failure(row, time.time() if now is None else now))
         and branch_alias_keys.isdisjoint(keys) and not _has_alias(set(keys), row, other_rows, check=check)
     ))
     acknowledged = set()
@@ -298,7 +332,7 @@ def document_deletion_steps(
         yield SearchWait(max(0.0, visibility_deadline - clock()), rechecking_empty=first_empty)
 
     target, paths = refresh(target)
-    if journal:
+    if journal and not history_rebuilt:
         _require_index_history(row, target)
     if target is None:
         before_delete()
@@ -307,8 +341,10 @@ def document_deletion_steps(
     checkpoint(target)
     before_delete()
     if journal:
-        for seconds in invalidator.reconcile_writes(target.key, check=check):
-            yield SearchWait(seconds)
+        while (outcome := invalidator.reconcile_writes(target.key, check=check)) is not Reconciliation.VERIFIED:
+            if outcome is Reconciliation.NEEDS_REPAIR:
+                raise DeletionNeedsRepair('This document’s index writes need repair before deletion can be verified.')
+            yield SearchWait(VERIFICATION_INTERVAL)
         if paths is None:
             target, paths = refresh(target)
             checkpoint(target)
@@ -323,7 +359,7 @@ def document_deletion_steps(
 
 def _require_index_history(row: dict, target: Target | None) -> None:
     if target is None:
-        complete = row.get('tracked_with_index_journal') is True and _failed_without_recorded_save(row)
+        complete = _journalled_unpublished(row)
     elif target.record:
         complete = target.record.index_journal_since_creation is True
     else:

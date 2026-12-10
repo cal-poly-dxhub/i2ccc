@@ -100,4 +100,9 @@ def test_distributed_ingestion_uses_the_manifest_and_reports_to_the_parent_run(t
     assert fan_out["ItemProcessor"]["States"]["CountCompleted"]["Parameters"]["Key"] == {
         "execution_arn": {"S.$": "$.execution"},
     }
+    progress = states["SetTotalDocuments"]["Parameters"]
+    assert "source_coverage = :coverage" in progress["UpdateExpression"]
+    assert progress["ExpressionAttributeValues"][":coverage"] == {
+        "S.$": "States.JsonToString($.routing_result.Payload.source_coverage)",
+    }
     assert fan_out["ResultWriter"]["Parameters"]["Prefix"] == "results"
