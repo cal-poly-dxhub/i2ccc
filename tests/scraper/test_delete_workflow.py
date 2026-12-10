@@ -454,15 +454,11 @@ def test_nested_document_deletion_keeps_descendants_and_checks_root_from_base_ta
     assert documents.get(ROOT) is None
 
 
-@pytest.mark.parametrize(('while_leased', 'root_outcome'), [
-    (True, 'retained'), (False, 'retained'), (True, 'deleted'), (True, 'newer_ingestion'),
-], ids=['during-failed-delete', 'after-failed-delete', 'successful-delete', 'newer-ingestion'])
-def test_terminal_ingestion_outcome_respects_root_deletion_and_ownership(
-    workflow, monkeypatch, while_leased, root_outcome,
-):
+@pytest.fixture
+def ingestion_run(workflow, monkeypatch):
     from test_ingestion_routing import EXECUTION, INGEST, load_ingest_module
 
-    worker, documents, ddb, request = workflow
+    worker, _, ddb, request = workflow
     ddb.create_table(
         TableName='status', BillingMode='PAY_PER_REQUEST',
         KeySchema=[{'AttributeName': 'pk', 'KeyType': 'HASH'}, {'AttributeName': 'sk', 'KeyType': 'RANGE'}],
@@ -471,14 +467,30 @@ def test_terminal_ingestion_outcome_respects_root_deletion_and_ownership(
     monkeypatch.setenv('INGESTION_STATUS_TABLE', 'status')
     monkeypatch.setattr(request.api, 'INGESTION_STATUS_TABLE', 'status')
     monkeypatch.syspath_prepend(str(INGEST))
-    ingestion = load_ingest_module('routing/ingestion_status.py')
-    ingest_lock = lock_key('ingest-lock')
-    ddb.put_item(TableName=worker.locks, Item={**ingest_lock, 'execution_arn': {'S': EXECUTION}})
-    tracker = ingestion.IngestionStatus()
-    work = {ingestion.id_for(CHILD): documents.get(CHILD)}
-    assert tracker.start(EXECUTION, documents.get(ROOT), work, None)
+    ddb.put_item(TableName=worker.locks, Item={**lock_key('ingest-lock'), 'execution_arn': {'S': EXECUTION}})
+    return load_ingest_module('routing/ingestion_status.py'), EXECUTION
 
-    event = {'detail': {'executionArn': EXECUTION, 'status': 'FAILED'}}
+
+@pytest.mark.parametrize(('while_leased', 'root_outcome', 'terminal_status'), [
+    pytest.param(True, 'retained', 'FAILED', id='during-failed-delete'),
+    pytest.param(False, 'retained', 'FAILED', id='after-failed-delete'),
+    pytest.param(True, 'deleted', 'FAILED', id='successful-delete-failed-ingestion'),
+    pytest.param(True, 'newer_ingestion', 'FAILED', id='newer-ingestion-after-failure'),
+    pytest.param(True, 'deleted', 'SUCCEEDED', id='successful-delete-successful-ingestion'),
+    pytest.param(True, 'newer_ingestion', 'SUCCEEDED', id='newer-ingestion-after-success'),
+])
+def test_terminal_ingestion_outcome_respects_root_deletion_and_ownership(
+    workflow, ingestion_run, monkeypatch, while_leased, root_outcome, terminal_status,
+):
+    worker, documents, ddb, request = workflow
+    ingestion, execution = ingestion_run
+    ingest_lock = lock_key('ingest-lock')
+    tracker = ingestion.IngestionStatus()
+    work_id = ingestion.id_for(CHILD)
+    work = {work_id: documents.get(CHILD)}
+    assert tracker.start(execution, documents.get(ROOT), work, None)
+
+    event = {'detail': {'executionArn': execution, 'status': terminal_status}}
     selection = branch_request(request, ROOT) if root_outcome == 'deleted' else request.select(ROOT)
     job = submit(request, **selection)
     rows = worker.rows
@@ -486,6 +498,8 @@ def test_terminal_ingestion_outcome_respects_root_deletion_and_ownership(
     def deliver_while_leased(check):
         monkeypatch.setattr(worker, 'rows', rows)
         assert tracker.deleting_root(ROOT)
+        if terminal_status == 'SUCCEEDED':
+            tracker.report(execution, work_id, True)
         ingestion.handler(event, CTX)
         assert documents.get(ROOT)['ingestion_status'] == 'in_progress'
         return rows(check)
@@ -496,20 +510,21 @@ def test_terminal_ingestion_outcome_respects_root_deletion_and_ownership(
     assert status(request, job)['status'] == ('deleted' if root_outcome == 'deleted' else 'delete_failed')
     assert not tracker.deleting_root(ROOT)
     if root_outcome != 'retained':
-        pending = tracker.get(ingestion.tracker_key(ingestion.FINALIZATIONS, EXECUTION))
-        assert pending and pending['terminal_status'] == 'FAILED'
+        pending = tracker.get(ingestion.tracker_key(ingestion.FINALIZATIONS, execution))
+        assert pending and pending['terminal_status'] == terminal_status
 
     ddb.delete_item(TableName=worker.locks, Key=ingest_lock)
     if root_outcome == 'newer_ingestion':
-        newer = EXECUTION + '-newer'
+        newer = execution + '-newer'
         ddb.put_item(TableName=worker.locks, Item={**ingest_lock, 'execution_arn': {'S': newer}})
         assert tracker.start(newer, documents.get(ROOT), work, None)
 
     if while_leased:
-        load_ingest_module('routing/ingestion_status.py').handler({'reconcile': True}, CTX)
+        ingestion.handler({'reconcile': True}, CTX)
     else:
         ingestion.handler(event, CTX)
     assert not list(tracker.entries(ingestion.FINALIZATIONS))
+    assert not list(tracker.entries(ingestion.FEED, 'EVENT#'))
 
     if root_outcome == 'deleted':
         assert documents.get(ROOT) is None
@@ -525,7 +540,181 @@ def test_terminal_ingestion_outcome_respects_root_deletion_and_ownership(
     assert code == 200
     saved, = response['items']
     assert saved.get('ingestion_error') == {'S': 'Ingestion failed before all documents were indexed.'}
-    assert tracker.get(ingestion.root_key(EXECUTION, ROOT))['finalized'] == 'failed'
+    assert tracker.get(ingestion.root_key(execution, ROOT))['finalized'] == 'failed'
+
+
+@pytest.mark.parametrize(('member_url', 'report', 'changed', 'terminal', 'error'), [
+    pytest.param(CHILD, True, False, 'SUCCEEDED', None, id='indexed-child'),
+    pytest.param(ROOT, True, False, 'SUCCEEDED', None, id='indexed-root-file'),
+    pytest.param(CHILD, None, False, 'SUCCEEDED', 'Ingestion ended before all documents were indexed.',
+                 id='unreported-file'),
+    pytest.param(CHILD, False, False, 'SUCCEEDED', 'One or more documents could not be indexed.', id='failed-file'),
+    pytest.param(CHILD, True, True, 'SUCCEEDED', 'One or more documents could not be indexed.', id='replaced-child'),
+    pytest.param(CHILD, True, False, 'ABORTED', 'Ingestion aborted.', id='aborted-after-indexing'),
+])
+def test_terminal_ingestion_reconciles_root_after_deletion_is_refused(
+    workflow, ingestion_run, monkeypatch, member_url, report, changed, terminal, error,
+):
+    worker, documents, ddb, request = workflow
+    ingestion, execution = ingestion_run
+    tracker = ingestion.IngestionStatus()
+    work_id = ingestion.id_for(member_url)
+    assert tracker.start(execution, documents.get(ROOT), {work_id: documents.get(member_url)}, None)
+    if changed:
+        documents.table.update_item(Key={'item_url': member_url}, UpdateExpression='SET run_id = :run',
+                                    ExpressionAttributeValues={':run': 'newer-crawl'})
+    job = submit(request, ROOT)
+    event = {'detail': {'executionArn': execution, 'status': terminal}}
+    rows = worker.rows
+
+    def deliver_while_leased(check):
+        monkeypatch.setattr(worker, 'rows', rows)
+        assert tracker.deleting_root(ROOT)
+        if report is not None:
+            tracker.report(execution, work_id, report)
+        ingestion.handler(event, CTX)
+        assert documents.get(ROOT)['ingestion_status'] == 'in_progress'
+        return rows(check)
+
+    monkeypatch.setattr(worker, 'rows', deliver_while_leased)
+    worker.run(job, CTX)
+    assert status(request, job)['status'] == 'delete_failed'
+    assert documents.get(CHILD) is not None
+    assert not tracker.deleting_root(ROOT)
+    pending, = tracker.entries(ingestion.FINALIZATIONS)
+    assert pending['terminal_status'] == terminal
+    before = tracker.get(ingestion.root_key(execution, ROOT))
+    assert (before['remaining'], before['failed']) == (int(report is None), int(report is False or changed))
+
+    ddb.delete_item(TableName=worker.locks, Key=lock_key('ingest-lock'))
+    ingestion.handler({'reconcile': True}, CTX)
+    ingestion.handler(event, CTX)
+    ingestion.handler({'reconcile': True}, CTX)
+    assert not list(tracker.entries(ingestion.FINALIZATIONS))
+    expected = 'failed' if error else 'completed'
+    assert tracker.get(ingestion.root_key(execution, ROOT))['finalized'] == expected
+
+    code, sources = request('GET', '/sources')
+    assert code == 200
+    root, = sources['items']
+    code, feed = request('GET', '/ingest/completions', params={'cursor': '0'})
+    assert code == 200
+    if error:
+        assert root['ingestion_error'] == {'S': error}
+        assert feed['events'] == []
+    else:
+        assert root['ingestion_status'] == {'S': 'completed'}
+        completion, = feed['events']
+        assert completion['url'] == ROOT and feed['cursor'] == '1'
+
+
+@pytest.mark.parametrize('child_removed', [True, False], ids=['row-removed', 'row-retained'])
+def test_partial_branch_cleanup_invalidates_ingestion_even_if_the_indexed_row_survives(
+    workflow, ingestion_run, monkeypatch, child_removed,
+):
+    from test_deletion import put, saved
+
+    worker, documents, ddb, request = workflow
+    ingestion, execution = ingestion_run
+    store_key, path = saved(worker.store, GRANDCHILD, name='Page.txt')
+    put(worker.store, path)
+    documents.table.update_item(Key={'item_url': GRANDCHILD}, UpdateExpression='SET store_key = :key',
+                                ExpressionAttributeValues={':key': store_key})
+    search = Search({GRANDCHILD: {'type': 'text', 'metadata.scraper-key': store_key}})
+    worker.invalidator.opensearch = search
+    sleep = worker.sleep
+
+    def refresh(seconds):
+        sleep(seconds)
+        search.refresh()
+
+    worker.sleep = refresh
+    tracker = ingestion.IngestionStatus()
+    work_id = ingestion.id_for(f's3://{worker.store.bucket}/{path}')
+    assert tracker.start(execution, documents.get(ROOT), {work_id: documents.get(GRANDCHILD)}, None)
+    job = submit(request, **branch_request(request, ROOT))
+    rows = worker.rows
+
+    def deliver_while_leased(check):
+        monkeypatch.setattr(worker, 'rows', rows)
+        assert tracker.deleting_root(ROOT)
+        tracker.report(execution, work_id, True)
+        tracker.end(execution, 'SUCCEEDED')
+        return rows(check)
+
+    def reject_row_removal(*args):
+        raise DeletionConflict('The catalog row could not be removed.')
+
+    monkeypatch.setattr(worker, 'rows', deliver_while_leased)
+    monkeypatch.setattr(worker, 'complete' if child_removed else 'complete_descendant', reject_row_removal)
+    worker.run(job, CTX)
+    assert status(request, job)['status'] == 'delete_failed'
+    assert not worker.store.get(store_key) and not worker.store._objects_under(store_key) and not search.docs
+    assert (documents.get(GRANDCHILD) is None) == child_removed
+
+    ddb.delete_item(TableName=worker.locks, Key=lock_key('ingest-lock'))
+    tracker.reconcile()
+    assert documents.get(ROOT)['ingestion_error'] == 'Source content changed during ingestion.'
+    assert not list(tracker.entries(ingestion.FEED, 'EVENT#'))
+
+
+def test_catalog_only_child_removal_changes_the_ingestion_root_revision(workflow, ingestion_run):
+    worker, documents, _, request = workflow
+    ingestion, execution = ingestion_run
+    tracker = ingestion.IngestionStatus()
+    work_id = ingestion.id_for(ROOT)
+    assert tracker.start(execution, documents.get(ROOT), {work_id: documents.get(ROOT)}, None)
+    job = submit(request, GRANDCHILD, root_url=ROOT)
+    worker.run(job, CTX)
+    assert status(request, job)['status'] == 'deleted' and documents.get(GRANDCHILD) is None
+
+    tracker.report(execution, work_id, True)
+    tracker.end(execution, 'SUCCEEDED')
+    assert documents.get(ROOT)['ingestion_error'] == 'Source content changed during ingestion.'
+    assert not list(tracker.entries(ingestion.FEED, 'EVENT#'))
+
+
+@pytest.mark.parametrize('root_exists', [False, True], ids=['missing', 'reowned-by-another-root'])
+def test_child_removal_can_finish_without_a_current_root(workflow, root_exists):
+    worker, documents, _, request = workflow
+    if root_exists:
+        documents.table.update_item(Key={'item_url': ROOT}, UpdateExpression='SET root_url = :root REMOVE list_key',
+                                    ExpressionAttributeValues={':root': 'https://example.org/other-root'})
+    else:
+        documents.table.delete_item(Key={'item_url': ROOT})
+    prior = documents.get(ROOT)
+
+    job = submit(request, GRANDCHILD, root_url=ROOT)
+    worker.run(job, CTX)
+
+    assert status(request, job)['status'] == 'deleted'
+    assert documents.get(GRANDCHILD) is None
+    assert documents.get(ROOT) == prior
+
+
+def test_child_removal_recovers_after_root_revision_contention(workflow, monkeypatch):
+    worker, documents, ddb, request = workflow
+    job = submit(request, GRANDCHILD, root_url=ROOT)
+    transact = ddb.transact_write_items
+    busy = True
+
+    def conflict_on_root(TransactItems):
+        update = TransactItems[-1].get('Update', {})
+        if busy and 'ingestion_content_revision' in update.get('UpdateExpression', ''):
+            raise ddb.exceptions.TransactionCanceledException({
+                'Error': {'Code': 'TransactionCanceledException'},
+                'CancellationReasons': [{'Code': 'None'}] * (len(TransactItems) - 1) + [{'Code': 'TransactionConflict'}],
+            }, 'TransactWriteItems')
+        return transact(TransactItems=TransactItems)
+
+    monkeypatch.setattr(ddb, 'transact_write_items', conflict_on_root)
+    worker.run(job, CTX)
+    assert status(request, job)['status'] == 'deleting' and documents.get(GRANDCHILD)
+
+    busy = False
+    retry(worker, job)
+    assert status(request, job)['status'] == 'deleted'
+    assert documents.get(GRANDCHILD) is None and documents.get(ROOT)['ingestion_content_revision']
 
 
 def test_stale_snapshot_or_wrong_root_is_not_queued(workflow):

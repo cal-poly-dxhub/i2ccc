@@ -15,10 +15,13 @@ logger = logging.getLogger(__name__)
 
 RETENTION_SECONDS = 30 * 86400
 ROOT_VERSION = "ingestion_revision"
-ROW_FIELDS = ("list_key", "root_url", "run_id", "crawl_ts", "updated_at", "item_status",
-              "store_key", "content_sha256", "source_version", "delete_operation_id", "delete_status")
+DOCUMENT_GENERATION = ("list_key", "root_url", "run_id", "crawl_ts", "updated_at", "item_status",
+                       "store_key", "content_sha256", "source_version")
 CONTENT_REVISION = "ingestion_content_revision"
-ROOT_FIELDS = (*ROW_FIELDS, ROOT_VERSION, CONTENT_REVISION)
+ROOT_GENERATION = (*DOCUMENT_GENERATION, ROOT_VERSION, CONTENT_REVISION)
+DELETE_FIELDS = ("delete_operation_id", "delete_status")
+ROW_FIELDS = (*DOCUMENT_GENERATION, *DELETE_FIELDS)
+ROOT_FIELDS = (*ROOT_GENERATION, *DELETE_FIELDS)
 FEED = "completions"
 HEAD = "HEAD"
 FINALIZATIONS = "pending-finalizations"
@@ -176,8 +179,8 @@ class IngestionStatus:
                 return
             if work.get("outcome"):
                 break
-            member = self.document(work["url"]) or {}
-            matches = snapshot(member, ROW_FIELDS) == work["snapshot"]
+            member = snapshot(self.document(work["url"]) or {}, ROW_FIELDS)
+            matches = snapshot(member, DOCUMENT_GENERATION) == snapshot(work["snapshot"], DOCUMENT_GENERATION)
             succeeded = success and matches
             actions = [
                 *self.active_run(execution),
@@ -194,7 +197,7 @@ class IngestionStatus:
             if succeeded:
                 actions.append({"ConditionCheck": {"TableName": self.documents.name,
                                                 "Key": document_key(work["url"]),
-                                                **exact(work["snapshot"], ROW_FIELDS)}})
+                                                **exact(member, ROW_FIELDS)}})
             if self.transact(*actions):
                 break
             work = self.get(key)
@@ -205,13 +208,13 @@ class IngestionStatus:
             raise RuntimeError(f"Could not record ingestion outcome for {key['sk']}")
         self.finish(root_key)
 
-    def finish(self, key, terminal_error=None):
+    def finish(self, key, terminal_status=None):
         """Return whether the outcome is settled or a different root state takes precedence."""
         for attempt in range(16):
             root = self.get(key)
             if not root or root.get("finalized"):
                 return True
-            if root["remaining"] and not terminal_error:
+            if root["remaining"] and terminal_status is None:
                 return False
             execution = key["pk"]
             current = self.document(root["url"]) or {}
@@ -219,9 +222,20 @@ class IngestionStatus:
                     or current.get("ingestion_status") != PENDING):
                 return True
             current_snapshot = snapshot(current, ROOT_FIELDS)
-            stale = current_snapshot != root["snapshot"]
-            complete = not terminal_error and not stale and not root["failed"]
-            status = COMPLETE if complete else FAILED
+            error = None
+            if snapshot(current_snapshot, ROOT_GENERATION) != snapshot(root["snapshot"], ROOT_GENERATION):
+                error = "Source content changed during ingestion."
+            elif terminal_status is not None and terminal_status != "SUCCEEDED":
+                outcome = terminal_status.lower().replace('_', ' ')
+                error = (f"Ingestion {outcome} before all documents were indexed."
+                         if root["remaining"] else f"Ingestion {outcome}.")
+            elif root.get("blocked_error"):
+                error = root["blocked_error"]
+            elif root["remaining"]:
+                error = "Ingestion ended before all documents were indexed."
+            elif root["failed"]:
+                error = "One or more documents could not be indexed."
+            status = FAILED if error else COMPLETE
             condition = exact(current_snapshot, ROOT_FIELDS)
             condition["ConditionExpression"] += " AND ingestion_execution = :execution AND ingestion_status = :pending"
             condition["ExpressionAttributeValues"].update({
@@ -230,9 +244,7 @@ class IngestionStatus:
             condition["ExpressionAttributeValues"][":revision"] = current.get(CONTENT_REVISION, "0")
             update = ("SET ingestion_status = :status, ingestion_snapshot = :snapshot, "
                       "ingestion_display_revision = :revision")
-            if not complete:
-                error = terminal_error or ("Source content changed during ingestion." if stale else
-                                           root.get("blocked_error") or "One or more documents could not be indexed.")
+            if error:
                 condition["ExpressionAttributeValues"][":error"] = error
                 update += ", ingestion_error = :error"
             actions = [
@@ -244,12 +256,18 @@ class IngestionStatus:
                 {"Update": {"TableName": self.documents.name, "Key": document_key(root["url"]),
                             "UpdateExpression": update, **condition}},
             ]
-            if complete:
+            ended = tracker_key(execution, "ENDED")
+            if terminal_status is not None:
+                actions.append({"ConditionCheck": {"TableName": self.tracker.name, "Key": ended,
+                                                    "ConditionExpression": "terminal_status = :terminal",
+                                                    "ExpressionAttributeValues": {":terminal": terminal_status}}})
+            if status == COMPLETE:
+                if terminal_status is None:
+                    actions.extend(self.active_run(execution))
                 head_key = tracker_key(FEED, HEAD)
                 previous = int((self.get(head_key) or {}).get("sequence", 0))
                 sequence = previous + 1
                 actions.extend((
-                    *self.active_run(execution),
                     {"Update": {"TableName": self.tracker.name, "Key": head_key,
                                 "UpdateExpression": "SET #n = :sequence",
                                 "ConditionExpression": "attribute_not_exists(#n) OR #n = :previous",
@@ -262,7 +280,7 @@ class IngestionStatus:
                 ))
             if self.transact(*actions):
                 return True
-            if self.deleting_root(root["url"]) or (complete and self.get(tracker_key(execution, "ENDED"))):
+            if self.deleting_root(root["url"]) or (terminal_status is None and self.get(ended)):
                 return False
             time.sleep(0.025 * (attempt + 1))
         raise RuntimeError(f"Could not finalize ingestion status for {root['url']}")
@@ -286,11 +304,9 @@ class IngestionStatus:
     def finish_execution(self, job):
         execution = job["sk"]
         status = job["terminal_status"]
-        error = (f"Ingestion {status.lower().replace('_', ' ')} before all documents were indexed."
-                 if status != "SUCCEEDED" else "Ingestion ended before all documents were indexed.")
         settled = True
         for root in self.entries(execution, "ROOT#"):
-            if not root.get("finalized") and not self.finish(tracker_key(execution, root["sk"]), error):
+            if not root.get("finalized") and not self.finish(tracker_key(execution, root["sk"]), status):
                 settled = False
         if settled:
             self.tracker.delete_item(Key=tracker_key(FINALIZATIONS, execution))

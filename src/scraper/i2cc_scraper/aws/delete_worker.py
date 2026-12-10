@@ -16,6 +16,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from ..downloader.commit import store_keys_for_url
 from .deletion import DeletionConflict, DeletionNeedsRepair, document_deletion_steps, processed_prefixes
+from .documents import INGESTION_CONTENT_REVISION, INGESTION_REVISION, ROOT
 from .invalidate import VISIBILITY_DELAY, IngestInvalidator, opensearch_client, wait_for_visibility
 from .s3store import S3Store, read_json, write_json
 from .deletion_gate import (ITEM_PREFIX, ROUTE_LIFETIME, WRITER_PREFIX, DeletionInProgress, WriteScope,
@@ -1054,7 +1055,7 @@ class DeleteWorker:
                 self.complete(operation.key, member, lease.key, lease.owner, empty)
             if alias:
                 work.rows.pop(member.url)
-        except WorkerTimeExhausted:
+        except (WorkerTimeExhausted, StorageLeaseBusy):
             raise
         except Exception as exc:
             message = self.error_message(exc, operation.id)
@@ -1076,12 +1077,19 @@ class DeleteWorker:
                     raise DeletionConflict(STORAGE_CHANGED_MESSAGE)
                 row = {**row, 'store_key': key, 'index_journal_since_creation': True}
 
-        def before_delete():
+        revision_recorded = False
+
+        def before_delete(target):
+            nonlocal revision_recorded
             current = self._member_row(operation, member, lease, descendant=descendants)
             identities = self.routes_for_row(row)
             if self.routes_for_row(current) != identities:
                 raise DeletionConflict(STORAGE_CHANGED_MESSAGE)
             self.arm_cutoff(lease, identities)
+            if target is not None and not revision_recorded:
+                # Physical cleanup can change searchable content before a row is removed.
+                self.transact_with_root_revision(lease.key, lease.owner, current.get('root_url') or member.url)
+                revision_recorded = True
 
         steps = document_deletion_steps(
             self.store, self.invalidator, row, other_rows=work.rows.values(), check=lease.check,
@@ -1139,6 +1147,38 @@ class DeleteWorker:
         return condition_check(self.locks, lock_key, 'delete_owner = :owner AND delete_until > :now',
                                {':owner': string(owner), ':now': number(self.clock())})
 
+    def transact_with_root_revision(self, lock_key, owner, root_url, *actions):
+        """Record a source change under the lease, retrying writes to a shared root."""
+        if not root_url:
+            self.ddb.transact_write_items(TransactItems=[self.lock_condition(lock_key, owner), *actions])
+            return
+        key = {'item_url': string(root_url)}
+        values = {':root': string(ROOT)}
+        revise = {'Update': {'TableName': self.documents, 'Key': key, 'ConditionExpression': 'list_key = :root',
+                             'UpdateExpression': f'SET {INGESTION_REVISION} = :revision, '
+                                                 f'{INGESTION_CONTENT_REVISION} = :revision',
+                             'ExpressionAttributeValues': {**values, ':revision': string(uuid.uuid4().hex)}}}
+        missing = condition_check(self.documents, key, 'attribute_not_exists(list_key) OR list_key <> :root', values)
+        root_action = revise
+        for attempt in range(6):
+            transaction = [self.lock_condition(lock_key, owner), *actions, root_action]
+            try:
+                self.ddb.transact_write_items(TransactItems=transaction)
+                return
+            except self.ddb.exceptions.TransactionCanceledException as exc:
+                reasons = [reason.get('Code') for reason in exc.response.get('CancellationReasons', [])]
+                retryable = {None, 'None', 'TransactionConflict'}
+                if len(reasons) == len(transaction) and reasons[-1] == 'ConditionalCheckFailed' and (
+                    set(reasons[:-1]) <= retryable
+                ):
+                    # An orphan can be removed without creating a replacement root.
+                    root_action = missing if root_action is revise else revise
+                elif not reasons or set(reasons) - retryable:
+                    raise
+                if attempt == 5:
+                    raise StorageLeaseBusy('The source is being updated. Retrying deletion shortly.') from exc
+                self.sleep(0.025 * (attempt + 1))
+
     def operation_update(self, op_key, member, owner, expression, required, values):
         # Old singleton operations store member state at the top level. Groups use a
         # stable list slot, so each transaction updates only its member's state.
@@ -1188,14 +1228,15 @@ class DeleteWorker:
             terminal[':message'] = string(message)
         expr = 'SET @#s = :done' + (', @message = :message' if message else ' REMOVE @message')
         op = self.operation_update(op_key, member, owner, expr, '@#s = :active', terminal)
-        self.ddb.transact_write_items(TransactItems=[
-            self.lock_condition(lock_key, owner),
+        root = owning_root(member.url, member.generation)
+        self.transact_with_root_revision(
+            lock_key, owner, root if root != member.url else None,
             {'Delete': {'TableName': self.documents, 'Key': member.doc_key,
                         'ConditionExpression': 'delete_operation_id = :operation AND ' + where,
                         'ExpressionAttributeNames': names,
                         'ExpressionAttributeValues': {**values, ':operation': op_key['operation_id']}}},
             {'Update': op},
-        ])
+        )
 
     def complete_descendant(self, member, operation, lock_key, owner):
         names, values, where = conditions(member.generation, member.revision_fields)
@@ -1205,14 +1246,16 @@ class DeleteWorker:
             request['ExpressionAttributeValues'] = values
         checkpoint = self.target_checkpoint(operation, member.url)
         try:
-            self.ddb.transact_write_items(TransactItems=[
-                self.lock_condition(lock_key, owner), {'Delete': request},
+            root = owning_root(member.url, member.generation)
+            self.transact_with_root_revision(
+                lock_key, owner, root if root != member.url else None,
+                {'Delete': request},
                 {'Update': {'TableName': self.locks, 'Key': checkpoint,
                             'UpdateExpression': 'SET verified = :verified, expires_at = :expiry',
                             'ConditionExpression': 'attribute_not_exists(verified)',
                             'ExpressionAttributeValues': {':verified': {'BOOL': True},
                                                           ':expiry': number(operation.recovery_until)}}},
-            ])
+            )
         except (BotoCoreError, ClientError):
             if not self.read(self.locks, checkpoint).get('verified'):
                 raise
