@@ -2,25 +2,31 @@ export type SourceType = 'page' | 'document' | 'pdf' | 'video' | 'audio';
 
 export type DeleteStatus = 'queued' | 'deleting' | 'deleted' | 'delete_failed';
 
+export interface DeletionProgress {
+  phase: 'preparing' | 'waiting_for_search' | 'verifying';
+  total?: number;
+  removed?: number;
+}
+
 export interface Deletion {
   id: string;
   status: DeleteStatus;
   message?: string;
+  progress?: DeletionProgress;
   checkFailed?: boolean;
   unconfirmed?: boolean;
 }
 
-export interface DeletionMember {
+export interface DeletionMember extends Pick<Deletion, 'status' | 'message' | 'progress'> {
   url: string;
   rootUrl?: string;
-  status: DeleteStatus;
-  message?: string;
   existingOperationId?: string;
 }
 
 export interface DeletionOperation extends Deletion {
   url?: string;
   rootUrl?: string;
+  includeDescendants?: boolean;
   items?: DeletionMember[];
 }
 
@@ -29,6 +35,7 @@ export interface DeleteTarget {
   title: string;
   addedAt: string;
   rootUrl?: string;
+  includeDescendants?: boolean;
 }
 
 /** Root item status, as stored in the documents table (item_status). */
