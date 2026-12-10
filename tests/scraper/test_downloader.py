@@ -2,7 +2,9 @@
 API logic (with a fake Drive client), and YouTube/Panopto (with a fake yt-dlp / local server).
 No network, no credentials."""
 import copy
+import json
 import threading
+from dataclasses import asdict
 
 import pytest
 
@@ -10,7 +12,7 @@ from scraper_test_helpers import FIXTURES, etag_route, run_cli
 from i2cc_scraper import downloader
 from i2cc_scraper.downloader import (FAILED, NEW, UNCHANGED, UPDATED, Context, Options,
                                      TransientError)
-from i2cc_scraper.drive_api import DriveAPIError
+from i2cc_scraper.drive_api import DriveAPIError, DriveClient
 
 PDF = b'%PDF-1.4 fake pdf'
 
@@ -403,6 +405,43 @@ def test_private_drive_acl_blocks_publication_and_withdraws_an_older_public_reco
         assert s3_store.get(published.key).drive_visibility == 'public'
 
 
+@pytest.mark.parametrize('unavailable', ['root', 'missing_root', 'sub'])
+def test_unavailable_drive_folder_rechecks_published_descendants(split_s3_store, monkeypatch, unavailable):
+    drive = FakeDrive()
+    drive.public.update({'root', 'sub', 'deck', 'doc'})
+    settings = downloader.Config.from_env({'I2CC_REQUIRE_PUBLIC_DRIVE': 'true'})
+    store = split_s3_store
+    with Context(store, drive=drive, config=settings) as ctx:
+        assert downloader.ingest(downloader.Source(DECK, found_on=[ROOT_URL], folder_path='Slides 2026'), ctx).status == NEW
+        planned = json.loads(json.dumps([asdict(item) for item in downloader.expand(ROOT_URL, ctx).items
+                                         if item.url.split('/')[5] == 'doc']))
+        assert len(planned) == 1 and downloader.ingest(planned[0], ctx).status == NEW
+        inherited = store.get('google_drive/doc')
+        independent = store.get('google_drive/deck')
+        assert inherited.drive_visibility == independent.drive_visibility == 'public'
+
+        folder = 'sub' if unavailable == 'sub' else 'root'
+        drive.public.difference_update({folder, 'doc'})
+        if unavailable == 'missing_root':
+            drive.files.pop('root')
+        list_folder = drive.list_folder
+
+        def list_public_folder(file_id):
+            assert file_id != folder
+            return list_folder(file_id)
+
+        monkeypatch.setattr(drive, 'list_folder', list_public_folder)
+        expanded = downloader.expand(ROOT_URL, ctx)
+        assert {item.url.split('/')[5] for item in expanded.items} == {'doc', 'deck'}
+        for item in expanded.items:
+            downloader.ingest(item, ctx)
+
+        withdrawn = store.get(inherited.key)
+        assert withdrawn.drive_visibility == 'restricted' and withdrawn.files == []
+        retained = store.get(independent.key)
+        assert retained.drive_visibility == 'public' and retained.files == independent.files
+
+
 def test_drive_folder_is_stored_item_by_item(store):
     drive = FakeDrive()
     result = downloader.download(ROOT_URL, store, drive=drive)
@@ -692,6 +731,19 @@ def test_expand_public_folder_with_a_private_subfolder(store, monkeypatch):
 def test_expand_raises_when_a_listing_fails_temporarily(store):
     drive = FakeDrive().fail_listing(DriveAPIError(503, 'Drive API HTTP 503: Backend Error'))
     with Context(store, drive=drive) as ctx, pytest.raises(TransientError):
+        downloader.expand(ROOT_URL, ctx)
+
+
+def test_incomplete_drive_listing_page_does_not_complete_expansion(store, monkeypatch):
+    drive = FakeDrive()
+    drive.public.update({'root', 'deck'})
+    client = object.__new__(DriveClient)
+    pages = iter(({'files': [drive.files['deck']], 'nextPageToken': 'second'},
+                  {'files': [], 'incompleteSearch': True}))
+    monkeypatch.setattr(client, '_json', lambda *_: next(pages))
+    monkeypatch.setattr(drive, 'list_folder', client.list_folder)
+    settings = downloader.Config.from_env({'I2CC_REQUIRE_PUBLIC_DRIVE': 'true'})
+    with Context(store, drive=drive, config=settings) as ctx, pytest.raises(TransientError, match='incomplete'):
         downloader.expand(ROOT_URL, ctx)
 
 

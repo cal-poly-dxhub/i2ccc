@@ -133,7 +133,7 @@ class DriveClient:
         items: list[dict] = []
         params = {
             'q': f"'{folder_id}' in parents and trashed = false",
-            'fields': f'nextPageToken,files({FILE_FIELDS})',
+            'fields': f'nextPageToken,incompleteSearch,files({FILE_FIELDS})',
             'pageSize': '1000',
             'orderBy': 'folder,name',
             'supportsAllDrives': 'true',
@@ -141,6 +141,9 @@ class DriveClient:
         }
         while True:
             page = self._json(f'{API}/files', params)
+            if page.get('incompleteSearch'):
+                from .downloader.errors import TransientError
+                raise TransientError(f'Drive returned an incomplete listing for folder {folder_id}.')
             items += page.get('files', [])
             if not page.get('nextPageToken'):
                 return items

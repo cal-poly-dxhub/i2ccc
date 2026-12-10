@@ -6,7 +6,7 @@ from typing import Any, Callable, Iterable, Optional, TYPE_CHECKING
 
 from .api import FETCHERS, as_store, ingest, save_page
 from .commit import _predict_key, deferred_result, failed_result, page_key, store_keys_for_url
-from .drive import Expanded, expand, folder_result
+from .drive import Expanded, drive_publications, expand, folder_result
 from .errors import DeadlineExceeded, DiskFullError, DownloadError, Reason, TransientError, classify_error
 from .google_urls import EXPORT_FORMATS, parse_google_url
 from .models import (DEFERRED, FAILED, _field, Context, DownloadResult, Options,
@@ -104,8 +104,9 @@ def _download_all(entries: Iterable['dict | str | object'], ctx: Context,
     items: list[Source] = []
     failures: dict[str, DownloadResult] = {}           # one per item, even if listed twice
     folders: list[tuple[Source, Expanded]] = []
+    publications = drive_publications(ctx)
     for asset in dedupe(assets, ctx.options):
-        expanded, problem = attempt(asset.url, asset.type, lambda: expand(asset, ctx),
+        expanded, problem = attempt(asset.url, asset.type, lambda: expand(asset, ctx, publications=publications),
                                     asset.link_text)
         if problem:
             results.append(problem)
@@ -200,7 +201,9 @@ def _merge_items(group: list[Source], options: Options) -> Source:
         type=next((s.type for s in group if s.type in FETCHERS), best.type),
         link_text=next((s.link_text for s in from_pages if s.link_text), ''),
         context=next((s.context for s in from_pages if s.context), ''),
-        folder_path=max((s.folder_path for s in group), key=len))
+        folder_path=max((s.folder_path for s in group), key=len),
+        drive_folder_ids=list(dict.fromkeys(folder for item in group for folder in item.drive_folder_ids)),
+        drive_folder_edges=list(dict.fromkeys(edge for item in group for edge in item.drive_folder_edges)))
 
 
 def _link_rank(source: Source, options: Options) -> int:

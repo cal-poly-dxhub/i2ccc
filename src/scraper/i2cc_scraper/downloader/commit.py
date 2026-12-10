@@ -138,6 +138,8 @@ def _commit(ctx: Context, source: Source, kind: str, key: str, files: list[tuple
             unlinked_at='' if found_on or prev is None else prev.unlinked_at,
             is_subscriber_content=source.drive_visibility == 'restricted',
             drive_visibility=source.drive_visibility,
+            drive_folder_ids=_drive_folder_ids(prev, source),
+            drive_folder_edges=_drive_folder_edges(prev, source),
             parent_folder_name=parent_folder_name,
             parent_folder_url=parent_folder_url,
             relative_start_time=None)
@@ -243,6 +245,8 @@ def _merged_record(previous: Record, source: Source, title: str = '', source_ver
                    links=previous.links if links is None else links,
                    unlinked_at='' if found_on else previous.unlinked_at,
                    drive_visibility=source.drive_visibility or previous.drive_visibility,
+                   drive_folder_ids=_drive_folder_ids(previous, source),
+                   drive_folder_edges=_drive_folder_edges(previous, source),
                    is_subscriber_content=(source.drive_visibility == 'restricted' if source.drive_visibility
                                           else previous.is_subscriber_content),
                    parent_folder_name=parent_folder_name,
@@ -293,6 +297,14 @@ def _merge_found_on(previous: Optional[Record], source: Source) -> list[str]:
         if page and page not in found_on:
             found_on.append(page)
     return found_on
+
+
+def _drive_folder_ids(previous: Optional[Record], source: Source) -> list[str]:
+    return list(dict.fromkeys([*(previous.drive_folder_ids if previous else ()), *source.drive_folder_ids]))
+
+
+def _drive_folder_edges(previous: Optional[Record], source: Source) -> list[tuple[str, str]]:
+    return list(dict.fromkeys([*(previous.drive_folder_edges if previous else ()), *source.drive_folder_edges]))
 
 
 def link_keys(urls: Iterable[str]) -> list[str]:

@@ -250,7 +250,7 @@ class ScraperPipeline(Construct):
         plan_inputs = [runs + "crawl.json", f"{key_prefix}google_drive/*.metadata.json"]
         objects(plan_fn, ["s3:GetObject"], plan_inputs, metadata)
         objects(plan_fn, ["s3:PutObject"], [runs + "items.json", runs + "plan.json"], metadata)
-        list_prefixes(plan_fn, plan_inputs, metadata)
+        list_prefixes(plan_fn, [*plan_inputs, f"{key_prefix}google_drive/"], metadata)
         report_inputs = [runs + name for name in (
             "crawl.json", "items.json", "plan.json", "results/*.json")]
         objects(report_fn, ["s3:GetObject"], report_inputs, metadata)
