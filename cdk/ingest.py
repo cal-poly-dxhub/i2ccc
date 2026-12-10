@@ -718,8 +718,10 @@ class RagIngest(Construct):
         for processor in (text_lambda, pdf_lambda, audio_container, video_container):
             processor.add_environment("INDEX_WRITES_TABLE", index_writes_table.table_name)
         for principal in (text_lambda.role, pdf_lambda.role, task_role):
-            principal.add_to_policy(iam.PolicyStatement(actions=["dynamodb:PutItem", "dynamodb:UpdateItem"],
-                                                        resources=[index_writes_table.table_arn]))
+            principal.add_to_policy(iam.PolicyStatement(
+                actions=["dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"],
+                resources=[index_writes_table.table_arn],
+            ))
         status_fn.add_environment("LOCK_TABLE", lock_table.table_name)
         status_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["dynamodb:ConditionCheckItem"], resources=[lock_table.table_arn],

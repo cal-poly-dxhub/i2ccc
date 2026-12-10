@@ -490,11 +490,16 @@ and staged downloads.
 
 ### Search verification
 
-Ingestion records each bulk intent in `INDEX_WRITES_TABLE` before dispatch and tags its passages
-with `scraper-index-write-id`. The journal records the accepted IDs and definitive rejections
-from the response. Ingestion retries throttled actions with a fresh intent. Cleanup can discard
-an intent that never reached dispatch. When a response is missing or incomplete, it can recover
-the IDs through positive observations under the write tag.
+Before each bulk request, one writer claims the next journal entry for the publication in
+`INDEX_WRITES_TABLE` and tags its passages with `scraper-index-write-id`. The journal fingerprints
+the full input and each submitted passage, then records accepted IDs and definitive rejections.
+A whole-file retry skips each accepted occurrence, preserving intentional repetitions.
+A retry can claim changed input after definitive rejection of every earlier submission.
+Each dispatched legacy batch establishes a lower bound on the retry's size. The writer
+verifies passages in the index by ID or write tag when a fingerprint or response is missing.
+An unmatched or unresolved write keeps the file incomplete. Cleanup can discard an intent
+that never reached dispatch. Resetting the processed-file cache preserves journaled writes.
+Use a fresh-index rebuild to replace already indexed embeddings.
 
 Each cleanup pass returns verified, waiting, or needs repair. It persists the observation of
 accepted IDs before deletion and clears the intent after verifying their absence. Retirement
