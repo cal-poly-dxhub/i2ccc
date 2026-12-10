@@ -182,6 +182,12 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
     assert len(processed_policy) == 1
     assert 'quarantine/custom/scraper/' in json.dumps(processed_policy[0]['Condition'])
     for name, resource in resources.items():
-        if resource['Type'] == 'AWS::IAM::Policy' and not name.startswith('Scraper'):
-            assert 'ScraperMetadataBucket' not in json.dumps(resource['Properties'])
+        if resource['Type'] != 'AWS::IAM::Policy' or name.startswith('Scraper'):
+            continue
+        for statement in resource['Properties']['PolicyDocument']['Statement']:
+            if 'ScraperMetadataBucket' in json.dumps(statement):
+                assert name.startswith('RagIngestRoutingLambda')
+                assert statement['Action'] == 's3:GetObject'
+                assert statement['Resource'] == stack.resolve(
+                    stack.scraper.metadata_bucket.arn_for_objects('custom/scraper/*.metadata.json'))
     assert len(app.synth().stacks) == 1

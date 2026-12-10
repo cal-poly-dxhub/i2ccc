@@ -276,9 +276,13 @@ def test_terminal_execution_events_close_the_crawl(env, monkeypatch, status):
 
 def test_the_schedule_closes_crawls_whose_events_were_lost(env, monkeypatch):
     import boto3
-    url, gone = 'https://internet2.edu/forum/', 'https://internet2.edu/gone/'
+    url, gone, starting = ('https://internet2.edu/forum/', 'https://internet2.edu/gone/',
+                           'https://internet2.edu/starting/')
     env.documents.claim_root(url, 'stopped')
     env.documents.claim_root(gone, 'vanished')
+    env.documents.table.update_item(Key={'item_url': gone}, UpdateExpression='SET updated_at = :then',
+                                    ExpressionAttributeValues={':then': '2000-01-01T00:00:00.000Z'})
+    env.documents.claim_root(starting, 'not-visible-yet')
     env.documents.claim_root('https://internet2.edu/busy/', 'running')
     monkeypatch.setenv('SCRAPER_STATE_MACHINE_ARN',
                        'arn:aws:states:us-east-1:000000000000:stateMachine:scraper')
@@ -290,7 +294,7 @@ def test_the_schedule_closes_crawls_whose_events_were_lost(env, monkeypatch):
         def describe_execution(self, *, executionArn):
             name = executionArn.rsplit(':', 1)[1]
             assert executionArn.startswith('arn:aws:states:us-east-1:000000000000:execution:scraper:')
-            if name == 'vanished':
+            if name in ('vanished', 'not-visible-yet'):
                 raise self.exceptions.ExecutionDoesNotExist(
                     {'Error': {'Code': 'ExecutionDoesNotExist'}}, 'DescribeExecution')
             return {'status': 'ABORTED' if name == 'stopped' else 'RUNNING', 'cause': 'Stopped'}
@@ -299,6 +303,7 @@ def test_the_schedule_closes_crawls_whose_events_were_lost(env, monkeypatch):
     handlers.execution_status({}, LAMBDA)
     assert env.documents.get(url)['item_status'] == 'crawl_failed'
     assert env.documents.get(gone)['error_reason'] == 'not_found'
+    assert env.documents.get(starting)['item_status'] == 'crawl_in_progress'
     assert env.documents.get('https://internet2.edu/busy/')['item_status'] == 'crawl_in_progress'
 
 
