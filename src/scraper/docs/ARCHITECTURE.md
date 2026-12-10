@@ -424,9 +424,10 @@ files. `delete` removes the Record first. An interrupted write can leave unliste
 to create a new Record. The downloader retries a conflicting metadata update against the
 latest version. The Record's `etag` serves as the version token and is omitted from its JSON.
 
-`LocalStore` holds a directory lock through publication and cleanup. In S3 the conditional
-write protects the Record alone. If overlapping replacements reuse an older object's name,
-the earlier writer's cleanup can delete a file referenced by the current Record.
+`LocalStore` holds a directory lock through publication and cleanup. S3 writes new content to
+unique generation paths and conditionally publishes the Record. Each publication can retain
+files from its immediate predecessor. A later publication of older bytes gets a fresh path,
+so cleanup of the old generation leaves the current files available.
 
 ### The S3 store (`aws/s3store.py`)
 
@@ -436,7 +437,7 @@ citation title:
 
 ```
 <prefix><key>.metadata.json               the Record, in metadata_bucket (the content bucket if unset)
-<prefix><key>/<hash>/<Title><suffix>      content; <hash> = 12 hex of the main file's SHA-256
+<prefix><key>/<hash>-<uuid>/<Title><suffix> content with the first 12 hex digits of the main file's SHA-256
 <prefix>.staging/<uuid>                   stage(): a multipart upload, 8 MiB parts
 <prefix>.runs/<run id>/...                the state machine's working files (§9), metadata bucket
 ```
@@ -444,9 +445,8 @@ citation title:
 Deployed, `metadata_bucket` is the scraper's own bucket, so the ingest bucket holds only content
 and staged downloads.
 
-- **Names.** The title, folded to safe ASCII (`file_title`), so citations read well; the hash
-  folder means new content always gets new object names (racing writers never overwrite each
-  other's files; unchanged content keeps its names). A title change alone doesn't rename.
+- **Names.** The title is folded to safe ASCII (`file_title`) for citations. A publication
+  adds a UUID to the hash folder. Existing Records can still refer to hash-only folders.
 - **Object metadata:** `member-content`, `source-url`, `parent-folder-name`/`-url` (when the
   Record has them), `relative-start-time` (media), plus `scraper-key` and `scraper-file-id`.
   Ingestion copies all of it into every vector it makes from the file.
@@ -714,19 +714,16 @@ one of `crawl_into_store`, `expand`, `ingest`, returning `asdict(...)`.
 - This repo stops at "content + metadata in the store"; a separate pipeline does ingestion.
 
 **Open**
-- **Overlapping runs and the content itself.** Record updates are conditional (§5), so no
-  `found_on` entry is lost, and in the S3 store new content gets new object names, so different content versions can coexist. Concurrent cleanup can still remove a reused
-  object (§5). Overlapping runs can also download the same item twice.
+- **Overlapping runs.** Record updates are conditional (§5). Overlapping runs can download the
+  same item twice before either publishes it.
 - **No pruning.** Content that disappears from the site stays in the store. An item no page
   links to any more is *flagged* (`unlinked_at`, empty `found_on`) but not removed. Two limits:
   page-to-page links aren't tracked, a Drive folder's files list the *folder* in `found_on` (so a
   page that drops the folder link doesn't flag the files), and extensionless files recognised
   only by their `Content-Type` during a crawl aren't in a page's `links`, so dropping such a
   link doesn't unlink the item.
-- **Content/Record window.** The content files and the Record are written in a safe order (§5)
-  but not atomically together. A crash after a same-named file was replaced and before the Record
-  is rewritten leaves the old Record over new bytes; the next run sees the source's version differs
-  from the Record's and fetches again.
+- **Content/Record window.** An interrupted S3 upload can leave unpublished objects. The
+  ingestion router requires the current Record before routing objects under a new generation path.
 - **i2ccc ingestion.** New video parts inherit the original object's metadata and carry both the original
   `scraper-parent-file-id` and their own `scraper-file-id`. Older parts were uploaded without
   metadata and need reconciliation before their vectors can be identified by scraper ID. Vectors

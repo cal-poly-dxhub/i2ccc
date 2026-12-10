@@ -236,7 +236,8 @@ def prepare_document(store: S3Store, invalidator: IngestInvalidator, row: dict, 
                      other_rows: Iterable[dict], check: Callable[[], None],
                      inventory: set[str] | None = None, now: float | None = None,
                      branch_alias_keys: frozenset[str] = frozenset(),
-                     before_delete: Callable[[], None] = lambda: None) -> PreparedDeletion:
+                     before_delete: Callable[[], None] = lambda: None,
+                     before_target: Callable[[Target], None] = lambda _: None) -> PreparedDeletion:
     """Discover a fenced document and submit one window of known-safe deletes without waiting."""
     if not store.prefix or not invalidator.table or invalidator.opensearch is None or not invalidator.index:
         raise ValueError('Document deletion requires a scraper prefix, processed table and search index')
@@ -256,6 +257,7 @@ def prepare_document(store: S3Store, invalidator: IngestInvalidator, row: dict, 
         else:
             return PreparedDeletion(row, None, set(), first_empty=True)
 
+    before_target(target)
     query = identity_query((file_id(name) for name in target.names), store_key=target.key, paths=paths or {})
     if _tracked_since_creation(row, target) and len(store_keys_for_url(row['item_url'])) == 1:
         before_delete()

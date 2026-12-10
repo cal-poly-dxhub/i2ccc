@@ -1,5 +1,6 @@
 import hashlib
 import json
+from unittest.mock import Mock
 from uuid import uuid4
 
 import boto3
@@ -29,10 +30,10 @@ def delete_api(monkeypatch):
                              KeySchema=[{"AttributeName": field, "KeyType": "HASH"}],
                              AttributeDefinitions=[{"AttributeName": field, "AttributeType": "S"}])
 
-        def request(body=None, *, operation_id=None):
+        def request(body=None, *, operation_id=None, path="/sources/delete"):
             response = handler.lambda_handler({
                 "httpMethod": "GET" if operation_id else "POST",
-                "path": "/sources/delete/status" if operation_id else "/sources/delete",
+                "path": "/sources/delete/status" if operation_id else path,
                 "headers": {"Content-Type": "application/json"},
                 "requestContext": {"stage": "prod", "authorizer": {"claims": {"sub": "admin"}}},
                 "body": json.dumps(body) if body is not None else None,
@@ -63,6 +64,40 @@ def read_operation(ddb, operation_id):
     return ddb.get_item(TableName=handler.DELETIONS_TABLE, Key={"operation_id": {"S": operation_id}})["Item"]
 
 
+def selection(ddb, url, **details):
+    row = read_document(ddb, url) or {}
+    root = row.get("root_url", {}).get("S")
+    return {"url": url, **({"root_url": root} if root else {}), "revision": handler.delete_revision(row), **details}
+
+
+def test_retry_retains_its_claim_when_the_start_response_is_lost(delete_api, monkeypatch):
+    ddb, request = delete_api
+    sfn = Mock()
+    sfn.start_execution.side_effect = ReadTimeoutError(endpoint_url="https://states.example")
+    monkeypatch.setattr(handler, "sfn", sfn)
+    body = {"url": ROOT, "items": [CHILD]}
+
+    assert request(body, path="/sources/retry")[0] == 503
+    claimed = read_document(ddb, ROOT)
+    assert claimed["run_id"] == {"S": sfn.start_execution.call_args.kwargs["name"]}
+    assert claimed["item_status"] == {"S": "crawl_in_progress"}
+    assert request(body, path="/sources/retry")[0] == 409
+
+
+def test_branch_confirmation_rejects_a_new_run_with_the_same_crawl_timestamp(delete_api):
+    ddb, request = delete_api
+    old = put_document(ddb, ROOT, root=True, run_id={"S": "previous"})
+    displayed = {}
+    handler.add_delete_fields(displayed, old)
+    revision = displayed["delete_revision"]["S"]
+    latest = put_document(ddb, ROOT, root=True, run_id={"S": "retried"})
+
+    code, _ = request({"url": ROOT, "revision": revision, "include_descendants": True, "request_id": str(uuid4())})
+
+    assert code == 409
+    assert read_document(ddb, ROOT) == latest
+
+
 def test_group_reserves_valid_rows_once_and_reports_members_in_input_order(delete_api):
     ddb, request = delete_api
     before = read_document(ddb, SIBLING)
@@ -75,8 +110,8 @@ def test_group_reserves_valid_rows_once_and_reports_members_in_input_order(delet
     operation_id = str(uuid4())
     missing = ROOT + "/missing"
     code, result = request({"request_id": operation_id, "items": [
-        {"url": missing, "root_url": ROOT}, {"url": SIBLING, "root_url": ROOT, "crawl_ts": TIMESTAMP},
-        {"url": CHILD, "root_url": ROOT}, {"url": ROOT, "crawl_ts": "stale"},
+        selection(ddb, missing, root_url=ROOT), selection(ddb, SIBLING),
+        selection(ddb, CHILD), selection(ddb, ROOT, revision="0" * 64),
     ]})
     assert code == 202 and result["operation_id"] == operation_id and result["status"] == "queued"
     assert [item["url"] for item in result["items"]] == [missing, SIBLING, CHILD, ROOT]
@@ -102,7 +137,7 @@ def test_group_accepts_twenty_five_documents_as_one_operation(delete_api):
     for url in urls:
         put_document(ddb, url)
 
-    code, result = request({"items": [{"url": url, "root_url": ROOT} for url in urls]})
+    code, result = request({"items": [selection(ddb, url) for url in urls]})
     assert code == 202 and result["status"] == "queued"
     assert result["items"] == [{"url": url, "root_url": ROOT, "status": "queued"} for url in urls]
     assert ddb.scan(TableName=handler.DELETIONS_TABLE)["Count"] == 1
@@ -112,7 +147,7 @@ def test_group_accepts_twenty_five_documents_as_one_operation(delete_api):
 def test_lost_group_response_replays_the_saved_outcome_after_the_document_is_recrawled(delete_api, monkeypatch):
     ddb, request = delete_api
     operation_id = str(uuid4())
-    body = {"request_id": operation_id, "items": [{"url": CHILD, "root_url": ROOT, "crawl_ts": TIMESTAMP}]}
+    body = {"request_id": operation_id, "items": [selection(ddb, CHILD)]}
     transact = ddb.transact_write_items
 
     def lose_response(**kwargs):
@@ -132,7 +167,7 @@ def test_lost_group_response_replays_the_saved_outcome_after_the_document_is_rec
     assert request(body) == (202, {"operation_id": operation_id, "status": "deleted", "items": [
         {"url": CHILD, "root_url": ROOT, "status": "deleted", "message": "Verified."},
     ]})
-    assert request({**body, "items": [{"url": SIBLING, "root_url": ROOT}]})[0] == 409
+    assert request({**body, "items": [selection(ddb, SIBLING)]})[0] == 409
     assert read_document(ddb, CHILD) == recreated
     assert "delete_operation_id" not in read_document(ddb, SIBLING)
 
@@ -150,7 +185,7 @@ def test_group_retries_uncontested_reservations_after_a_generation_changes(delet
         return transact(**kwargs)
 
     monkeypatch.setattr(ddb, "transact_write_items", change_document_before_reservation)
-    code, result = request({"items": [{"url": CHILD, "root_url": ROOT}, {"url": SIBLING, "root_url": ROOT}]})
+    code, result = request({"items": [selection(ddb, CHILD), selection(ddb, SIBLING)]})
     assert code == 202 and attempts == 2
     assert [item["status"] for item in result["items"]] == ["delete_failed", "queued"]
     assert ddb.scan(TableName=handler.DELETIONS_TABLE)["Count"] == 1
@@ -160,7 +195,7 @@ def test_group_retries_uncontested_reservations_after_a_generation_changes(delet
 
 def test_expiration_reports_only_unverified_group_members_as_failed(delete_api):
     ddb, request = delete_api
-    _, result = request({"items": [{"url": CHILD, "root_url": ROOT}, {"url": SIBLING, "root_url": ROOT}]})
+    _, result = request({"items": [selection(ddb, CHILD), selection(ddb, SIBLING)]})
     operation_id = result["operation_id"]
     saved = read_operation(ddb, operation_id)
     saved["status"] = {"S": "deleting"}
@@ -178,7 +213,7 @@ def test_expiration_reports_only_unverified_group_members_as_failed(delete_api):
 
 def test_status_reflects_verified_members_if_group_finalization_stopped(delete_api):
     ddb, request = delete_api
-    _, result = request({"items": [{"url": CHILD, "root_url": ROOT}, {"url": SIBLING, "root_url": ROOT}]})
+    _, result = request({"items": [selection(ddb, CHILD), selection(ddb, SIBLING)]})
     operation_id = result["operation_id"]
     saved = read_operation(ddb, operation_id)
     saved["status"] = {"S": "deleting"}
@@ -194,11 +229,13 @@ def test_status_reflects_verified_members_if_group_finalization_stopped(delete_a
 
 @pytest.mark.parametrize("body", [
     {"items": []},
-    {"items": [{"url": ROOT + f"/{i}"} for i in range(26)]},
-    {"items": [{"url": CHILD, "root_url": ROOT}, {"url": f" {CHILD} "}]},
-    {"items": [{"url": CHILD}], "request_id": "not-a-uuid"},
-    {"items": [{"url": "https://example.net/" + "é" * 1200}]},
-    {"items": [{"url": CHILD}], "url": ROOT},
+    {"items": [{"url": ROOT + f"/{i}", "revision": "0" * 64} for i in range(26)]},
+    {"items": [{"url": CHILD, "revision": "0" * 64}, {"url": f" {CHILD} ", "revision": "0" * 64}]},
+    {"items": [{"url": CHILD, "revision": "0" * 64}], "request_id": "not-a-uuid"},
+    {"items": [{"url": "https://example.net/" + "é" * 1200, "revision": "0" * 64}]},
+    {"items": [{"url": CHILD, "revision": "0" * 64}], "url": ROOT},
+    {"items": [{"url": CHILD, "root_url": ROOT, "crawl_ts": TIMESTAMP}]},
+    {"url": ROOT, "include_descendants": True, "crawl_ts": TIMESTAMP, "request_id": str(uuid4())},
 ])
 def test_invalid_group_requests_leave_no_operations(delete_api, body):
     ddb, request = delete_api

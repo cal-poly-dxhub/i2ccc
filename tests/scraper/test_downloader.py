@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from conftest import FIXTURES, etag_route, run_cli
+from scraper_test_helpers import FIXTURES, etag_route, run_cli
 from i2cc_scraper import downloader
 from i2cc_scraper.downloader import (FAILED, NEW, UNCHANGED, UPDATED, Context, Options,
                                      TransientError)

@@ -1,5 +1,5 @@
 """Cleaning YouTube's rolling automatic captions: each spoken line once, nothing else lost."""
-from conftest import FIXTURES
+from scraper_test_helpers import FIXTURES
 from i2cc_scraper.captions import clean_vtt, clean_vtt_file, srt_to_vtt
 
 # The first 40 lines of the real captions of an Internet2 video (automatic, English).

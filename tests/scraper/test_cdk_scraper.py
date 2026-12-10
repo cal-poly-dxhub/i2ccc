@@ -184,7 +184,11 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
         for statement in resource['Properties']['PolicyDocument']['Statement']:
             if 'ScraperMetadataBucket' in json.dumps(statement):
                 assert name.startswith('RagIngestRoutingLambda')
-                assert statement['Action'] == 's3:GetObject'
-                assert statement['Resource'] == stack.resolve(
-                    stack.scraper.metadata_bucket.arn_for_objects('custom/scraper/*.metadata.json'))
+                pattern = 'custom/scraper/*.metadata.json'
+                if statement['Action'] == 's3:ListBucket':
+                    assert statement['Resource'] == stack.resolve(stack.scraper.metadata_bucket.bucket_arn)
+                    assert statement['Condition'] == {'StringLike': {'s3:prefix': pattern}}
+                else:
+                    assert statement['Action'] == 's3:GetObject'
+                    assert statement['Resource'] == stack.resolve(stack.scraper.metadata_bucket.arn_for_objects(pattern))
     assert len(app.synth().stacks) == 1

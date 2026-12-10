@@ -43,6 +43,7 @@ A root is the URL a crawl was started from.
 | `crawl_ts` | Timestamp the crawl was started ISO 8601 with ms |
 | `item_status` | `crawl_in_progress`, `crawl_complete`, `crawl_failed` |
 | `item_type` | `page`, `document`, `pdf`, `video`, `audio` |
+| `last_crawl` | Last finished run ID, outcome and failure count from the run report |
 | `ingestion_status` | Set by the ingestion workflow to `in_progress`, `completed`, or `failed`. The dashboard checks the stored revision before displaying it. |
 | `list_key` | `"ROOT"` |
 | `level` | Always `0` (the root itself) |
@@ -70,3 +71,14 @@ A child is a URL discovered under a root.
 | List all roots by crawl time | `query_all_roots` | `list_key = "ROOT"` |
 | List children of a root by crawl time | `sort_children_within_root` | `root_url = <root URL>` |
 | Get a single item | Table | `item_url = <URL>` |
+
+## Deletion confirmations and recovery
+
+The sources and children endpoints return a `delete_revision` for each selectable item. Group
+and branch requests send the revision captured when the operator selected the item. The API
+compares the revision and reserves the row in a conditional transaction.
+
+A branch request confirms the parent revision and covers its descendants when the worker first
+acquires the writer lock. The worker saves those generations before removing anything. A
+replacement worker resumes from the saved plan and verified descendant checkpoints. If a newer
+generation appears, the operation reports the conflict and keeps the parent.

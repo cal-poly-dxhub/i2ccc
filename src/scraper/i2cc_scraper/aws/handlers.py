@@ -345,7 +345,8 @@ def report(event: dict, lambda_context) -> dict:
     if documents:
         # Items without a result (retries ran out, a task died) are still in progress: they fail.
         documents.finish(found['url'], run_id, reason='unavailable',
-                         error='Not stored: it kept failing temporarily (or timed out) after retries.')
+                         error='Not stored: it kept failing temporarily (or timed out) after retries.',
+                         failed_documents=len({row['url'] for row in failed if row['url'] != found['url']}))
     return {'run_id': run_id, 'url': found['url'],
             'counts': dict(Counter(r['status'] for r in rows)), 'truncated': found['truncated'],
             'failed': failed[:50], 'report_key': key}

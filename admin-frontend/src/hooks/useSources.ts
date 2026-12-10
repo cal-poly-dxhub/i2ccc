@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
 import * as api from '../services/api';
-import type { Child, Deletion, Source, SourceStatus, SourcesPage } from '../types';
+import type { Child, Deletion, Source, SourcesPage } from '../types';
 import { useDeletion } from './useDeletion';
 
 export interface Notice {
@@ -23,7 +23,6 @@ const IDLE_POLL_MS = 30_000;
 const STATUS_RETRY_MS = 2_000;
 const FIRST_PAGE_INDEX_GRACE_MS = 60_000;
 export const SUCCESS_NOTICE_MS = 5_000;
-const FAILED_CHILD: Child['status'][] = ['crawl_failed', 'ingestion_failed'];
 const CHILD_PAGES_KEY = 'i2-child-pages';
 const EMPTY_SOURCES: Source[] = [];
 
@@ -60,8 +59,7 @@ export function useSources(enabled: boolean) {
   const [wantedChildPages] = useState(restoreChildPages);
   const lastData = useRef<SourcesPage | null>(null);
   const submittedSources = useRef(new Map<string, { source: Source; expiresAt: number }>());
-  // Each listed source's status at the last poll, to spot a crawl finishing
-  const lastStatus = useRef<Map<string, SourceStatus>>(new Map());
+  const crawls = useRef(new Map<string, { url: string; title: string; finished: boolean }>());
   const latestRequest = useRef(0);
   const inFlight = useRef<{ view: string; id: number } | null>(null);
   const latestStatusRequest = useRef(0);
@@ -107,6 +105,11 @@ export function useSources(enabled: boolean) {
     try {
       const result = await api.listSources(pageSize, cursors[page]);
       if (requestId !== latestRequest.current) return;
+      for (const source of result.sources) {
+        if (source.runId && source.status === 'crawl_in_progress' && !crawls.current.has(source.runId)) {
+          crawls.current.set(source.runId, { url: source.url, title: source.title, finished: false });
+        }
+      }
       if (result.sources.length === 0 && page > 0) {
         setPage(page - 1);
         return;
@@ -222,16 +225,45 @@ export function useSources(enabled: boolean) {
     return () => window.clearInterval(id);
   }, [refresh, active, enabled]);
 
-  // A crawl finished: a source that was crawling at the last poll isn't any more. Only the
-  // sources on the current page are polled, so a crawl that finishes elsewhere isn't reported
   useEffect(() => {
-    if (!data) return;
-    const finished = data.sources.filter(
-      (s) => lastStatus.current.get(s.id) === 'crawl_in_progress' && s.status !== 'crawl_in_progress',
-    );
-    lastStatus.current = new Map(data.sources.map((s) => [s.id, s.status]));
-    if (finished.length > 0) setNotice(finishedNotice(finished));
-  }, [data]);
+    if (!enabled) return;
+    const controller = new AbortController();
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const watched = [...crawls.current].filter(([, crawl]) => !crawl.finished);
+        if (watched.length === 0) return;
+        const rows = await api.listCrawlStatuses([...new Set(watched.map(([, crawl]) => crawl.url))], controller.signal);
+        if (controller.signal.aborted) return;
+        const notices: Notice[] = [];
+        for (const [runId, crawl] of watched) {
+          const row = rows.get(crawl.url);
+          const last = row?.last_crawl;
+          if (last?.run_id === runId) {
+            notices.push(crawlNotice(crawl.title, last.outcome, last.failed_documents));
+            crawl.finished = true;
+          } else if (row?.run_id !== runId || row.status !== 'crawl_in_progress') {
+            if (row?.run_id === runId) {
+              notices.push(row.status === 'crawl_failed' ? crawlNotice(crawl.title, 'failed')
+                : { text: `Crawl finished: ${crawl.title}.`, tone: 'warning' });
+            }
+            crawl.finished = true;
+          }
+        }
+        if (notices.length) {
+          setCompletions((previous) => [...previous, ...notices]);
+          refreshAfterCompletion();
+        }
+      } finally {
+        if (!controller.signal.aborted) timer = window.setTimeout(() => { void poll().catch(() => {}); }, ACTIVE_POLL_MS);
+      }
+    };
+    void poll().catch(() => {});
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [enabled]);
 
   // Cursors belong to one page size, so start over from the first page
   const changePageSize = useCallback((size: number) => {
@@ -285,6 +317,7 @@ export function useSources(enabled: boolean) {
         void refresh();
         return;
       }
+      if (source.runId) crawls.current.set(source.runId, { url: source.url, title: source.title, finished: false });
       submittedSources.current.set(source.id, { source, expiresAt: Date.now() + FIRST_PAGE_INDEX_GRACE_MS });
       latestRequest.current++;
       const current = page === 0 ? lastData.current : null;
@@ -307,6 +340,8 @@ export function useSources(enabled: boolean) {
       setNotice(null);
       try {
         const result = await api.retrySource(source.url, options);
+        const runId = result.executionArn.split(':').at(-1);
+        if (runId) crawls.current.set(runId, { url: source.url, title: source.title, finished: false });
         // A poll already in flight read the list before the claim: drop its answer
         latestRequest.current++;
         // The API marked it crawling before starting the run: show that now. The next poll
@@ -327,10 +362,10 @@ export function useSources(enabled: boolean) {
             ? items
               ? 'That document is no longer under this source, or the source is being crawled.'
               : `${source.title} is already being crawled.`
-            : 'The retry could not be started. Please try again.',
+            : error instanceof api.ApiError ? error.message : 'The retry could not be started. Please try again.',
           tone: 'error',
         });
-        if (conflict) refresh();
+        void refresh();
       }
     },
     [refresh],
@@ -376,31 +411,10 @@ function retryMessage(source: Source, result: api.RetryResult, options: RetryOpt
   return `Retrying ${docs} under ${source.title}.${rest}`;
 }
 
-/** The notice for crawls that just finished, toned by the worst outcome among them. */
-function finishedNotice(finished: Source[]): Notice {
-  const outcome = (s: Source) => {
-    if (s.status === 'crawl_failed') return 'failed' as const;
-    return s.children.some((c) => FAILED_CHILD.includes(c.status)) ? ('partial' as const) : ('ok' as const);
-  };
-  const tone = (o: ReturnType<typeof outcome>): Notice['tone'] =>
-    o === 'failed' ? 'error' : o === 'partial' ? 'warning' : 'success';
-
-  if (finished.length === 1) {
-    const [source] = finished;
-    const o = outcome(source);
-    if (o === 'failed') return { text: `Crawl failed: ${source.title}.`, tone: 'error' };
-    if (o === 'ok') return { text: `Crawl finished: ${source.title}.`, tone: 'success' };
-    const n = source.children.filter((c) => FAILED_CHILD.includes(c.status)).length;
-    return { text: `Crawl finished with ${n} failed document${n === 1 ? '' : 's'}: ${source.title}.`, tone: 'warning' };
+function crawlNotice(title: string, outcome: 'failed' | 'partial' | 'completed', n = 0): Notice {
+  if (outcome === 'failed') return { text: `Crawl failed for ${title}.`, tone: 'error' };
+  if (outcome === 'partial') {
+    return { text: `Crawl finished for ${title} with ${n} failed document${n === 1 ? '' : 's'}.`, tone: 'warning' };
   }
-
-  const counts = { ok: 0, partial: 0, failed: 0 };
-  finished.forEach((s) => counts[outcome(s)]++);
-  const parts = [
-    counts.ok && `${counts.ok} complete`,
-    counts.partial && `${counts.partial} with failed documents`,
-    counts.failed && `${counts.failed} failed`,
-  ].filter(Boolean);
-  const worst = counts.failed ? 'failed' : counts.partial ? 'partial' : 'ok';
-  return { text: `${finished.length} crawls finished: ${parts.join(', ')}.`, tone: tone(worst) };
+  return { text: `Crawl finished for ${title}.`, tone: 'success' };
 }
