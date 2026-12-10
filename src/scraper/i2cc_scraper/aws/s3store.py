@@ -137,6 +137,10 @@ class S3Store:
     # -- Store -----------------------------------------------------------------------------
 
     def get(self, key: str) -> Optional[Record]:
+        record = self._manifest(key)
+        return record if record is not None and not record.deleted else None
+
+    def _manifest(self, key: str) -> Optional[Record]:
         try:
             response = get_object(self.client, self.metadata_bucket, self._record_key(key))
         except ClientError as exc:
