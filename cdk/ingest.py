@@ -8,6 +8,7 @@ from aws_cdk import (
     RemovalPolicy,
     Size,
     Stack,
+    SymlinkFollowMode,
 )
 from aws_cdk import (
     aws_dynamodb as dynamodb,
@@ -57,6 +58,7 @@ REBUILD_SUFFIX = re.compile(r".+-rebuild-([0-9a-f]{32})")
 INGEST_DIR = str(PROJECT_ROOT / "src/ingest")
 INGEST_COMPONENTS = ["audio", "pdf", "routing", "text", "video", "video_chunker"]
 SHARED_UTILS_FILES = ["ingest_helpers.py", "opensearch_utils.py"]
+ROUTING_VIDEO_PARTS = "shared_utils/video_parts.py"
 
 
 def _ingest_exclude(
@@ -66,6 +68,7 @@ def _ingest_exclude(
     return (
         [c for c in INGEST_COMPONENTS if c != component]
         + [f"shared_utils/{f}" for f in SHARED_UTILS_FILES if f not in shared]
+        + [ROUTING_VIDEO_PARTS]
         + list(extra)
     )
 
@@ -381,7 +384,7 @@ class RagIngest(Construct):
             "RoutingLambda",
             runtime=lambda_.Runtime.PYTHON_3_13,
             handler="routing.routing_lambda.lambda_handler",
-            code=lambda_.Code.from_asset(INGEST_DIR),
+            code=lambda_.Code.from_asset(INGEST_DIR, follow_symlinks=SymlinkFollowMode.EXTERNAL),
             timeout=Duration.minutes(5),
             memory_size=1024,
             environment={
@@ -403,7 +406,7 @@ class RagIngest(Construct):
             self, "IngestionStatusHandler",
             runtime=lambda_.Runtime.PYTHON_3_13,
             handler="routing.ingestion_status.handler",
-            code=lambda_.Code.from_asset(INGEST_DIR),
+            code=lambda_.Code.from_asset(INGEST_DIR, exclude=[ROUTING_VIDEO_PARTS]),
             timeout=Duration.minutes(5),
             environment={"INGESTION_STATUS_TABLE": status_table.table_name,
                          "PROCESSED_FILES_TABLE": processed_files_table.table_name},

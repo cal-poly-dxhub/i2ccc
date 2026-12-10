@@ -572,81 +572,42 @@ def process_chunk(chunk, last_known_page):
     ), page_number
 
 
-def insert_document(doc: dict, metadata: Dict[str, str]):
-    chunks = doc["chunks"]
+def insert_document(doc: dict, metadata: Dict[str, str]) -> bool:
     list_header_dict = doc["list_header_dict"]
     doc_id = doc["doc_id"]
 
     last_known_page = 1
     documents_to_index = []
 
-    for ids, chunkks in chunks.items():
-        if not chunkks:
-            continue
-        for chunk_ids, chunk in enumerate(chunkks):
-            try:
-                passage_chunk, last_known_page = process_chunk(
-                    chunk, last_known_page
+    for section_id, chunks in doc["chunks"].items():
+        for chunk_id, chunk in enumerate(chunks):
+            passage, last_known_page = process_chunk(chunk, last_known_page)
+            passage, table_base64, table_context = extract_table_content(passage)
+            passage = re.sub(r"<[^>]+>", "", passage)
+            if not passage.strip():
+                continue
+
+            embedding = embeddings_client.embed_query(passage)
+            if not embedding:
+                raise ValueError(f"Missing embedding for {doc_id}, section {section_id}, chunk {chunk_id}")
+
+            documents_to_index.append(
+                create_document(
+                    passage=passage,
+                    embedding=embedding,
+                    type="pdf",
+                    metadata={
+                        "doc_id": doc_id,
+                        "table_context": table_context,
+                        "table_base64": table_base64,
+                        "list": "\n".join(list_header_dict.get(section_id, {}).get(chunk_id, [])),
+                        "page_number": last_known_page,
+                        **metadata,
+                    },
                 )
-                passage_chunk, table_base64, table_context = (
-                    extract_table_content(passage_chunk)
-                )
-                passage_chunk = re.sub(r"<[^>]+>", "", passage_chunk)
-
-                if passage_chunk.strip() or table_base64:
-                    try:
-                        embedding = (
-                            embeddings_client.embed_query(passage_chunk)
-                            if passage_chunk.strip()
-                            else None
-                        )
-
-                        # Only proceed if we have a valid embedding
-                        if embedding is not None:
-                            lists = "\n".join(
-                                list_header_dict.get(ids, {}).get(chunk_ids, [])
-                            )
-
-                            combined_metadata = {
-                                "doc_id": doc_id,
-                                "table_context": table_context,
-                                "table_base64": table_base64,
-                                "list": lists,
-                                "page_number": last_known_page,
-                            }
-                            combined_metadata.update(metadata)
-
-                            document = create_document(
-                                passage=passage_chunk,
-                                embedding=embedding,
-                                type="pdf",
-                                metadata=combined_metadata,
-                            )
-
-                            documents_to_index.append(document)
-                        else:
-                            print(
-                                f"Skipping chunk due to missing embedding. Passage: {passage_chunk[:100]}..."
-                            )
-                    except Exception as e:
-                        print(f"Error generating embedding: {e}")
-
-            except Exception as e:
-                print(f"Error processing chunk: {e}")
-
-    if documents_to_index:
-        success = bulk_add_to_opensearch(documents_to_index)
-        if success:
-            print(
-                f"Successfully bulk indexed {len(documents_to_index)} documents"
             )
-            return True
-        else:
-            print("Failed to bulk index documents")
-            return False
-    else:
-        print("No documents to index")
-        return False
+
+    return bulk_add_to_opensearch(documents_to_index)
 
 
 def process_pdf(s3_uri, metadata, bucket_name, s3_file_path, etag=""):

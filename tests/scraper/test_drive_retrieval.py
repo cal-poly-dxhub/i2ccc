@@ -10,7 +10,7 @@ import requests
 
 from i2cc_scraper import downloader
 from i2cc_scraper.aws import handlers
-from i2cc_scraper.aws.s3store import object_metadata, read_json
+from i2cc_scraper.aws.s3store import file_id, object_metadata, read_json
 from i2cc_scraper.drive_api import DriveAPIError, FOLDER
 from i2cc_scraper.store import Record
 from test_downloader import FakeDrive, ROOT_URL
@@ -54,6 +54,38 @@ def test_search_excludes_unverified_and_withdrawn_drive_generations(split_s3_sto
     store.put_record(replace(record, drive_visibility='restricted', is_subscriber_content=True), expected=record)
 
     assert drive_query(documents) == ['manual', 'collector']
+
+
+def test_incomplete_split_video_keeps_searchable_generation_until_access_is_withdrawn(split_s3_store, drive_query):
+    store = split_s3_store
+    record = Record('google_drive/deck', 'https://drive.google.com/file/d/deck/view', 'google_drive', [], 'a' * 64,
+                    title='Talk', parent_folder_name='Conference', drive_visibility='public')
+    store.put(record, [('.mp4', store.stage([b'video']))])
+    original = store.object_key(record.files[0])
+    parent_id = file_id(original)
+    passages = []
+    for number in (1, 2):
+        key = f'{original[:-4]}_chunk_{number:03d}.mp4'
+        metadata = {**object_metadata(record, key), 'scraper-parent-file-id': parent_id}
+        store.client.put_object(Bucket=store.bucket, Key=key, Body=b'part', Metadata=metadata)
+        passages.append((number, str(number), metadata))
+    for key in (original, f'{original[:-4]}_chunk_001.mp4'):
+        store.client.delete_object(Bucket=store.bucket, Key=key)
+
+    assert set(drive_query(passages)) == {'1', '2'}
+    with pytest.raises(downloader.DownloadError, match='Restore the original video'):
+        store.put_record(replace(record, parent_folder_name='Renamed conference'), expected=record)
+
+    unchanged = store.get(record.key)
+    assert unchanged.etag == record.etag
+    assert unchanged.parent_folder_name == 'Conference'
+    assert set(drive_query(passages)) == {'1', '2'}
+
+    settings = downloader.Config.from_env({'I2CC_REQUIRE_PUBLIC_DRIVE': 'true'})
+    with downloader.Context(store, drive=FakeDrive(), config=settings) as ctx:
+        assert downloader.ingest(record.source_url, ctx).reason == 'access_denied'
+    assert store.get(record.key).files == []
+    assert drive_query(passages) == []
 
 
 @pytest.mark.parametrize('provider', ['api', 'embedded'])

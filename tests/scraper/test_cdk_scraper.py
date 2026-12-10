@@ -1,6 +1,7 @@
 """Synthesize locally: no credentials, Docker builds, AWS lookups, or deployment."""
 import json
 from importlib import import_module
+from pathlib import Path
 
 import pytest
 
@@ -211,3 +212,6 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch, ge
                     assert statement['Action'] == 's3:GetObject'
                     assert statement['Resource'] == stack.resolve(stack.scraper.metadata_bucket.arn_for_objects(pattern))
     assert len(app.synth().stacks) == 1
+    validator, = (tmp_path / 'cdk.out').glob('asset.*/shared_utils/video_parts.py')
+    assert validator.is_file() and not validator.is_symlink()
+    assert validator.read_bytes() == Path(import_module('i2cc_scraper.aws.video_parts').__file__).read_bytes()

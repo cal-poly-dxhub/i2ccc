@@ -19,6 +19,14 @@ ROOT = 'https://example.org/document'
 ARTIFACTS_BUCKET = 'ingestion-artifacts'
 
 
+def load_ingest_module(path):
+    module_path = INGEST / path
+    spec = importlib.util.spec_from_file_location(module_path.stem + '_under_test', module_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 @pytest.fixture
 def routing(aws_backend, split_s3_store, documents, monkeypatch):
     store = split_s3_store
@@ -38,10 +46,7 @@ def routing(aws_backend, split_s3_store, documents, monkeypatch):
     }.items():
         monkeypatch.setenv(name, value)
     monkeypatch.syspath_prepend(str(INGEST))
-    spec = importlib.util.spec_from_file_location('routing_under_test', INGEST / 'routing' / 'routing_lambda.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_ingest_module('routing/routing_lambda.py')
 
 
 def route(routing, **request):
@@ -49,9 +54,13 @@ def route(routing, **request):
     return routing.lambda_handler({'input': request, 'execution': EXECUTION}, context)
 
 
-def routed_keys(store, result):
+def routed_files(store, result):
     with store.client.get_object(Bucket=ARTIFACTS_BUCKET, Key=result['manifest_key'])['Body'] as body:
-        return [item['key'] for item in json.load(body)]
+        return json.load(body)
+
+
+def routed_keys(store, result):
+    return [item['key'] for item in routed_files(store, result)]
 
 
 def test_large_ingestion_routes_every_page_through_an_s3_manifest(routing, split_s3_store):
@@ -105,8 +114,8 @@ def rebuild_cutover(monkeypatch):
     monkeypatch.setattr(creator.boto3, 'Session', lambda **_: session)
     monkeypatch.setattr(sys, 'argv', ['os_index_creator.py', '--complete-rebuild', 'previous', EXECUTION])
 
-    def complete(result):
-        run.update(total=result['count'], completed=result['count'],
+    def complete(result, *, failed=0):
+        run.update(total=result['count'], completed=result['count'] - failed, failed=failed,
                    source_coverage=json.dumps(result.get('source_coverage')))
         creator.main()
 
@@ -132,6 +141,80 @@ def test_rebuild_keeps_the_old_index_when_routing_cannot_read_a_source(
 
     assert 'previous' in rebuild_cutover.indexes
     assert rebuild_cutover.marker not in rebuild_cutover.indexes[rebuild_cutover.current]
+
+
+def test_rebuild_keeps_the_old_index_when_a_pdf_passage_cannot_be_prepared(
+    routing, split_s3_store, documents, rebuild_cutover, monkeypatch,
+):
+    store = split_s3_store
+    record = Record('files/paper', ROOT, 'file', [], 'a' * 64)
+    store.put(record, [('.pdf', store.stage([b'%PDF']))])
+    documents.table.put_item(Item={
+        'item_url': ROOT, 'list_key': 'ROOT', 'item_status': 'crawl_complete',
+        'store_key': record.key, 'content_sha256': record.content_sha256,
+    })
+    result = route(routing)
+    message, = routed_files(store, result)
+
+    boto3.resource('dynamodb').create_table(
+        TableName='index-writes', BillingMode='PAY_PER_REQUEST',
+        KeySchema=[{'AttributeName': 'source_key', 'KeyType': 'HASH'},
+                   {'AttributeName': 'write_id', 'KeyType': 'RANGE'}],
+        AttributeDefinitions=[{'AttributeName': name, 'AttributeType': 'S'} for name in ('source_key', 'write_id')],
+    )
+    monkeypatch.setenv('INDEX_WRITES_TABLE', 'index-writes')
+    monkeypatch.setenv('INDEX_NAME', rebuild_cutover.current)
+    monkeypatch.setenv('SCRAPER_CONTENT_BUCKET', store.bucket)
+    opensearch_utils = load_ingest_module('shared_utils/opensearch_utils.py')
+    ingest_helpers = load_ingest_module('shared_utils/ingest_helpers.py')
+
+    passages = [' '.join([word] * 110) for word in ('first', 'second')]
+    page = SimpleNamespace(tables=[], get_text=lambda **_: '\n'.join(passages))
+    fail_embedding = True
+    indexed = []
+
+    def embed(passage):
+        if fail_embedding and passage == passages[1]:
+            raise TimeoutError('Embedding timed out')
+        return [0.2]
+
+    def bulk(*, body):
+        items = []
+        for document in body[1::2]:
+            indexed.append(document['passage'])
+            items.append({'index': {'status': 201, '_id': str(len(indexed))}})
+        return {'items': items}
+
+    monkeypatch.setattr(opensearch_utils, 'initialize_opensearch', lambda **_: SimpleNamespace(bulk=bulk))
+    for name, module in {
+        'aws_utils': SimpleNamespace(extract_textract_data=lambda *_: (SimpleNamespace(pages=[page]), '')),
+        'ingest_helpers': ingest_helpers,
+        'langchain_aws': SimpleNamespace(BedrockEmbeddings=lambda **_: SimpleNamespace(embed_query=embed)),
+        'opensearch_utils': opensearch_utils,
+        'table_tools': SimpleNamespace(extract_table_content=lambda passage: (passage, '', ''),
+                                       get_table_base64_from_pdf=None),
+        'textractor.data.text_linearization_config': SimpleNamespace(TextLinearizationConfig=lambda **_: None),
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    pdf = load_ingest_module('pdf/main.py')
+
+    context = SimpleNamespace(get_remaining_time_in_millis=lambda: 300_000)
+    failure = pdf.lambda_handler(message, context)
+    with pytest.raises(RuntimeError, match='every routed file'):
+        rebuild_cutover.complete(result, failed=int(failure['statusCode'] != 200))
+    assert 'previous' in rebuild_cutover.indexes
+    assert failure['statusCode'] == 500
+    assert pdf.processed_files_table.get_item(Key={'s3_uri': message['s3_uri']}).get('Item') is None
+    assert indexed == []
+
+    fail_embedding = False
+    success = pdf.lambda_handler(message, context)
+    assert success['statusCode'] == 200
+    assert indexed == passages
+    assert pdf.is_file_processed(pdf.processed_files_table, message['s3_uri'], message['etag'])
+
+    rebuild_cutover.complete(result)
+    assert 'previous' not in rebuild_cutover.indexes
 
 
 @pytest.mark.parametrize(('parts', 'restore_original', 'covered'), [

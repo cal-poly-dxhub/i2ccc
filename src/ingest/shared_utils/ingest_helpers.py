@@ -81,10 +81,10 @@ def is_file_processed(table, s3_uri, etag=""):
 
 
 def mark_file_processed(table, s3_uri, processor, etag=""):
-    """Record s3_uri in the processed-files DynamoDB table.
+    """Record successful ingestion in the processed-files table.
 
-    ``processor`` names the component that handled the file. Errors are
-    logged and swallowed.
+    With an ETag, verify the current object version and propagate cache write failures.
+    Legacy calls log cache write failures.
     """
     if etag:
         bucket, key = parse_s3_uri(s3_uri)
