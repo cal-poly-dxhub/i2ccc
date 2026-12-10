@@ -6,7 +6,33 @@ YOUTUBE = 'youtube'
 PANOPTO = 'panopto'
 GOOGLE_DRIVE = 'google_drive'
 FILE = 'file'  # a document/media file on any other site, recognized by its extension
-ASSET_TYPES = frozenset({YOUTUBE, PANOPTO, GOOGLE_DRIVE, FILE})
+
+
+class SourceRule:
+    def __init__(self, kind: str, hosts: tuple[str, ...], path: re.Pattern[str], query_param: Optional[str] = None):
+        self.kind = kind
+        self.hosts = hosts
+        self.path = path
+        self.query_param = query_param
+
+
+YOUTUBE_HOSTS = ('youtube.com', '*.youtube.com', 'youtube-nocookie.com', '*.youtube-nocookie.com')
+DRIVE_HOSTS = ('drive.google.com',)
+
+# A query parameter, when specified, must have a nonempty value.
+SOURCE_RULES = (
+    SourceRule(YOUTUBE, YOUTUBE_HOSTS, re.compile(r'^/watch/*\Z'), 'v'),
+    SourceRule(YOUTUBE, YOUTUBE_HOSTS, re.compile(r'^/(?:embed|shorts|live|v)/[\w-]+')),
+    SourceRule(YOUTUBE, ('youtu.be',), re.compile(r'^/[\w-]+')),
+    SourceRule(PANOPTO, ('*.panopto.com', '*.panopto.eu'), re.compile(r'/Pages/(?:Viewer|Embed)\.aspx$', re.I), 'id'),
+    SourceRule(GOOGLE_DRIVE, ('docs.google.com',),
+               re.compile(r'^/(?:presentation|document|spreadsheets|file)/d/[\w-]+')),
+    SourceRule(GOOGLE_DRIVE, DRIVE_HOSTS, re.compile(r'^/file/d/[\w-]+')),
+    SourceRule(GOOGLE_DRIVE, DRIVE_HOSTS, re.compile(r'^/drive/(?:u/\d+/)?folders/[\w-]+')),
+    SourceRule(GOOGLE_DRIVE, DRIVE_HOSTS, re.compile(r'^/(?:open|uc|folderview|embeddedfolderview)\Z'), 'id'),
+)
+
+ASSET_TYPES = frozenset(rule.kind for rule in SOURCE_RULES) | {FILE}
 
 FILE_EXTENSIONS = frozenset({
     'pdf', 'ppt', 'pptx', 'pps', 'ppsx', 'doc', 'docx', 'xls', 'xlsx', 'odp', 'odt', 'ods', 'rtf',
@@ -35,36 +61,60 @@ MIME_EXTENSIONS = {
 
 DOMAIN_REGEX = re.compile(r'^(?:https?://)?(?:[^@/\n?#]+@)?(?:www\.)?([^:/\n?#]+)', re.IGNORECASE)
 
-YOUTUBE_DOMAINS = {'youtube.com', 'youtube-nocookie.com', 'youtu.be'}  # and their subdomains
-PANOPTO_DOMAIN_SUFFIXES = ('.panopto.com', '.panopto.eu')
-
 
 def get_domain(url: str) -> str:
     match = DOMAIN_REGEX.match(url.strip())
     return match.group(1).lower() if match else ''
 
 
+def _matches_host(domain: str, hosts: tuple[str, ...]) -> bool:
+    return domain in hosts or any(host.startswith('*.') and domain.endswith(host[1:]) for host in hosts)
+
+
 def is_youtube_host(url: str) -> bool:
-    """True for any YouTube address -- youtube.com and its subdomains (m., music., ...),
-    youtube-nocookie.com, youtu.be -- whether or not the URL is a single video. Such a URL that
-    classify_url() doesn't call a video (a playlist, channel, search or home page) is never
-    crawled: those pages are built by JavaScript, so there's nothing to read."""
+    """Also recognize channels and playlists so the crawler can skip those JavaScript pages."""
     domain = get_domain(url)
-    return domain in YOUTUBE_DOMAINS or domain.endswith(('.youtube.com', '.youtube-nocookie.com'))
+    return any(rule.kind == YOUTUBE and _matches_host(domain, rule.hosts) for rule in SOURCE_RULES)
 
 
 def classify_url(url: str) -> Optional[str]:
     domain = get_domain(url)
-    if is_youtube_host(url):
-        return _classify_youtube(domain, *_path_and_query(url))
-    if domain.endswith(PANOPTO_DOMAIN_SUFFIXES):
-        return _classify_panopto(*_path_and_query(url))
-    if domain in ('docs.google.com', 'drive.google.com'):
-        return _classify_google(domain, *_path_and_query(url))
+    rules = [rule for rule in SOURCE_RULES if _matches_host(domain, rule.hosts)]
+    if rules:
+        path, query = _path_and_query(url)
+        for rule in rules:
+            if rule.path.search(path) and (rule.query_param is None or query.get(rule.query_param)):
+                return rule.kind
+        return None
     if domain and file_extension(url) in FILE_EXTENSIONS:
         return FILE
     return None
 
+
+def _build_youtube_id(url: str) -> str:
+    domain = get_domain(url)
+    path, query = _path_and_query(url)
+
+    if domain == 'youtu.be':
+        video = path.strip('/').split('/')[0]
+    elif path.rstrip('/') == '/watch':
+        video = query['v'][0]
+    else:  # /embed/<id>, /shorts/<id>, /live/<id>, /v/<id>
+        video = path.split('/')[2]
+    return f'{YOUTUBE}:{video}'
+
+def _build_panopto_id(url: str) -> str:
+    _, query = _path_and_query(url)
+
+    return f'{PANOPTO}:{query["id"][0].lower()}'
+
+def _build_google_drive_id(url: str) -> str:
+    path, query = _path_and_query(url)
+
+    match = re.search(r'/(?:d|folders)/([\w-]+)', path)
+    return f'{GOOGLE_DRIVE}:{match.group(1) if match else query["id"][0]}'
+
+ID_FUNCTION_MAP = {YOUTUBE: _build_youtube_id, PANOPTO: _build_panopto_id, GOOGLE_DRIVE: _build_google_drive_id}
 
 def asset_id(url: str) -> Optional[str]:
     """A stable identity for a video/document, so different links to the same one match:
@@ -73,21 +123,13 @@ def asset_id(url: str) -> Optional[str]:
     kind = classify_url(url)
     if kind is None or kind == FILE:
         return None
-    domain = get_domain(url)
-    path, query = _path_and_query(url)
-    if kind == YOUTUBE:
-        if domain == 'youtu.be':
-            video = path.strip('/').split('/')[0]
-        elif path.rstrip('/') == '/watch':
-            video = query['v'][0]
-        else:  # /embed/<id>, /shorts/<id>, /live/<id>, /v/<id>
-            video = path.split('/')[2]
-        return f'{YOUTUBE}:{video}'
-    if kind == PANOPTO:
-        return f'{PANOPTO}:{query["id"][0].lower()}'
-    match = re.search(r'/(?:d|folders)/([\w-]+)', path)
-    return f'{GOOGLE_DRIVE}:{match.group(1) if match else query["id"][0]}'
 
+    id_function = ID_FUNCTION_MAP[kind]
+
+    if id_function is None:
+        return None
+
+    return id_function(url)
 
 def file_extension(url: str) -> str:
     """Lowercase extension of the path's last segment: '.../Slides.PDF?dl=1' -> 'pdf'."""
@@ -107,35 +149,3 @@ def _path_and_query(url: str) -> tuple[str, dict[str, list[str]]]:
         url = 'https://' + url.lstrip('/')
     parsed = urlparse(url.strip())
     return parsed.path, parse_qs(parsed.query)
-
-
-def _classify_youtube(domain: str, path: str, query: dict) -> Optional[str]:
-    if domain == 'youtu.be':  # youtu.be/<video id>
-        return YOUTUBE if re.match(r'^/[\w-]+', path) else None
-    if path.rstrip('/') == '/watch' and query.get('v'):  # youtube.com/watch?v=<id>
-        return YOUTUBE
-    if re.match(r'^/(embed|shorts|live|v)/[\w-]+', path):  # /embed/<id>, /shorts/<id>, ...
-        return YOUTUBE
-    return None  # channels, playlists, search, ...
-
-
-def _classify_panopto(path: str, query: dict) -> Optional[str]:
-    # <tenant>.hosted.panopto.com/Panopto/Pages/Viewer.aspx?id=<session id> (or Embed.aspx)
-    if re.search(r'/Pages/(Viewer|Embed)\.aspx$', path, re.IGNORECASE) and query.get('id'):
-        return PANOPTO
-    return None  # session lists, folders, ...
-
-
-def _classify_google(domain: str, path: str, query: dict) -> Optional[str]:
-    if domain == 'docs.google.com':
-        # Slides/Docs/Sheets (native, or uploaded Office files opened in them)
-        if re.match(r'^/(presentation|document|spreadsheets|file)/d/[\w-]+', path):
-            return GOOGLE_DRIVE
-        return None  # Forms, ...
-    if re.match(r'^/file/d/[\w-]+', path):  # drive.google.com/file/d/<id>/view
-        return GOOGLE_DRIVE
-    if re.match(r'^/drive/(u/\d+/)?folders/[\w-]+', path):  # folders, incl. /drive/u/0/folders/
-        return GOOGLE_DRIVE
-    if path in ('/open', '/uc', '/folderview', '/embeddedfolderview') and query.get('id'):
-        return GOOGLE_DRIVE
-    return None  # My Drive, shared-with-me, ...

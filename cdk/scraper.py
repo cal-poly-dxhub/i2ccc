@@ -19,6 +19,7 @@ Lives in i2ccc's cdk/; create it next to RagIngest, e.g.:
         opensearch_collection_arn=ingest.collection_arn,
         google_credentials_secret=content_sync_google_secret)
 """
+from .paths import PROJECT_ROOT
 from aws_cdk import ArnFormat, CfnOutput, Duration, RemovalPolicy, Size, Stack
 from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_ecr_assets as ecr_assets
@@ -70,7 +71,7 @@ class ScraperPipeline(Construct):
         opensearch_collection_name: str,
         lock_table: dynamodb.ITable | None = None,
         deletions_table: dynamodb.ITable | None = None,
-        code_directory: str = "src/scraper",   # the Lambda image's build context
+        code_directory: str = str(PROJECT_ROOT / "src/scraper"),   # the Lambda image's build context
         google_credentials_secret: secretsmanager.ISecret | None = None,
         key_prefix: str = "i2cc-scraper/",
         allowed_start_domains: tuple[str, ...] = ("internet2.edu",),
