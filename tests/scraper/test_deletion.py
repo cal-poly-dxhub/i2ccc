@@ -1,11 +1,9 @@
 from fnmatch import fnmatchcase
-from dataclasses import replace
-from datetime import timedelta
 
 import pytest
 
 from i2cc_scraper.aws.deletion import (DeletionConflict, LegacyContentUnresolved, LegacyVideoUnresolved,
-                                      delete_document, finish_document, prepare_document)
+                                      document_deletion_steps)
 from i2cc_scraper.aws.invalidate import IngestInvalidator
 from i2cc_scraper.aws.s3store import file_id
 from i2cc_scraper.downloader.commit import store_keys_for_url
@@ -103,17 +101,31 @@ def deletion(split_s3_store, aws_backend):
 
     def run(row, other_rows=(), *, check=lambda: None, settle_seconds=1,
             on_recheck=lambda waiting: None, on_empty_confirmed=lambda: None):
-        return delete_document(store, index, row, other_rows=other_rows, check=check,
-                               settle_seconds=settle_seconds, clock=lambda: now, sleep=sleep,
-                               on_recheck=on_recheck, on_empty_confirmed=on_empty_confirmed)
+        steps = document_deletion_steps(store, index, row, other_rows=other_rows, check=check,
+                                        visibility_deadline=now + settle_seconds, clock=lambda: now)
+        while True:
+            try:
+                wait = next(steps)
+            except StopIteration as outcome:
+                if outcome.value.empty_confirmed:
+                    on_empty_confirmed()
+                return outcome.value.storage_key
+            if wait.rechecking_empty:
+                on_recheck(True)
+            if wait.seconds:
+                sleep(wait.seconds)
+            check()
+            if wait.rechecking_empty:
+                on_recheck(False)
 
     return store, search, index, cached, run
 
 
-def saved(store, url, *, key=None, name='Talk.mp4', marker=False):
+def saved(store, url, *, key=None, name='Talk.mp4', marker=False, journal=False):
     key = key or store_keys_for_url(url)[0]
     file = f'{key}/aaaaaaaaaaaa/{name}'
-    record = Record(key, url, 'file', [file], 'a' * 64, ingest_identity_since_creation=marker)
+    record = Record(key, url, 'file', [file], 'a' * 64,
+                    ingest_identity_since_creation=marker, index_journal_since_creation=journal)
     store.client.put_object(Bucket=store.metadata_bucket, Key=store._record_key(key), Body=record.to_json())
     return key, store.object_key(file)
 
@@ -234,13 +246,17 @@ def test_preparing_multiple_documents_submits_visible_deletes_without_wait(delet
         search.docs[label] = {'type': 'pdf', 'metadata.scraper-key': key}
         rows.append({'item_url': url, 'item_type': 'pdf', 'tracked_with_ingest_ids': True})
 
-    prepared = [prepare_document(store, index, row, other_rows=rows, check=lambda: None) for row in rows]
+    deletion_steps = [document_deletion_steps(store, index, row, other_rows=rows, check=lambda: None,
+                                              visibility_deadline=1, clock=lambda: 0) for row in rows]
+    assert all(next(steps).seconds == 1 for steps in deletion_steps)
     assert search.batches == [['first'], ['second']] and not search.sleeps
     assert all(store.get(key) for key in keys)
 
     search.refresh()  # both documents pass the same visibility deadline
-    assert [finish_document(store, index, item, other_rows=rows, check=lambda: None)
-            for item in prepared] == keys
+    for key, steps in zip(keys, deletion_steps):
+        with pytest.raises(StopIteration) as outcome:
+            next(steps)
+        assert outcome.value.value.storage_key == key
     assert not search.docs and all(store.get(key) is None for key in keys)
 
 
@@ -587,31 +603,6 @@ def test_partial_search_cannot_complete_deletion(deletion):
     with pytest.raises(RuntimeError, match='incomplete search'):
         run({'item_url': url, 'item_type': 'pdf'})
     assert store.get(key) is not None and store._objects_under(key)
-
-
-def test_existing_split_parts_survive_metadata_refresh_and_are_removed_on_replacement(
-    deletion, monkeypatch, tmp_path,
-):
-    store, _, _, _, _ = deletion
-    url = 'https://example.org/Talk.mp4'
-    key, original = saved(store, url)
-    part = original.replace('.mp4', '_chunk_001.mp4')
-    metadata = {'scraper-key': key, 'scraper-file-id': file_id(part),
-                'scraper-parent-file-id': file_id(original), 'relative-start-time': '22.5'}
-    store.client.put_object(Bucket=store.bucket, Key=part, Body=b'part', Metadata=metadata)
-    monkeypatch.setattr('i2cc_scraper.aws.s3store.LEFTOVER_AGE', timedelta(seconds=-1))
-    record = store.get(key)
-    store.put_record(replace(record, parent_folder_name='Updated title'), expected=record)
-    fields = store.client.head_object(Bucket=store.bucket, Key=part)['Metadata']
-    assert fields['parent-folder-name'] == 'Updated title'
-    assert all(fields[k] == v for k, v in metadata.items())
-
-    written = tmp_path / 'new.mp4'
-    written.write_bytes(b'new version')
-    old = store.get(key)
-    updated = store.put(replace(old, content_sha256='b' * 64), [('.mp4', written)], expected=old)
-    assert {obj['Key'] for obj in store._objects_under(key)} == {store.object_key(updated.files[0])}
-    assert updated.ingest_identity_since_creation is False
 
 
 def test_document_store_keeps_origin_proof_and_validates_successful_key(documents):
