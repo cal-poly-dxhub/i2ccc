@@ -8,6 +8,6 @@ RUN pip install -r requirements.txt
 
 COPY pdf/ .
 COPY shared_utils/ingest_helpers.py shared_utils/opensearch_utils.py ./
-COPY writer_gate.py .
+COPY writer_gate.py deletion_gate.py .
 
 CMD ["main.lambda_handler"]

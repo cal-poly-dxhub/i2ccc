@@ -3,6 +3,6 @@
 # Build context is src/ingest, so shared_utils can be copied in.
 FROM public.ecr.aws/lambda/python:3.13
 
-COPY video_chunker/check_file_size.py video_chunker/quarantine_failed_file.py shared_utils/ingest_helpers.py writer_gate.py ${LAMBDA_TASK_ROOT}/
+COPY video_chunker/check_file_size.py video_chunker/quarantine_failed_file.py shared_utils/ingest_helpers.py writer_gate.py deletion_gate.py ${LAMBDA_TASK_ROOT}/
 
 CMD ["check_file_size.lambda_handler"]
