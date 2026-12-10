@@ -76,7 +76,7 @@ def test_each_function_has_only_its_required_actions(policies):
     cleanup = {'s3:DeleteObject', 's3:AbortMultipartUpload', 'dynamodb:DeleteItem',
                'aoss:APIAccessAll'}
     secret = {'secretsmanager:GetSecretValue'}
-    documents = {'dynamodb:UpdateItem'}   # with GetItem (above); Plan also deletes folder rows
+    documents = {'dynamodb:UpdateItem', 'dynamodb:ConditionCheckItem'}
     expected = {
         'Crawl': logs | read | documents | objects | cleanup,
         'Plan': logs | read | documents | {'dynamodb:DeleteItem'} | objects | secret,
@@ -278,7 +278,8 @@ def test_documents_table_access_is_conditional_updates_and_index_reads_only(poli
                 on_indexes |= set(re.findall(r'/index/(\w+)', text))
             else:
                 on_table |= set(as_list(statement['Action']))
-        assert (on_table, on_indexes) == (table_actions, indexes), label
+        assert on_table == table_actions | {'dynamodb:ConditionCheckItem'}, label
+        assert on_indexes == indexes, label
         _, row = next((n, r) for n, r in resources.items() if r['Type'] == 'AWS::Lambda::Function'
                       and n.startswith(f'Scraper{label}Function'))
         assert row['Properties']['Environment']['Variables']['DOCUMENTS_TABLE'] == {'Ref': documents_id}

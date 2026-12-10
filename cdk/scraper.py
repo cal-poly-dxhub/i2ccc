@@ -73,7 +73,6 @@ class ScraperPipeline(Construct):
         lock_table: dynamodb.ITable | None = None,
         deletions_table: dynamodb.ITable | None = None,
         index_writes_table: dynamodb.ITable | None = None,
-        source_scoped_deletion: str = "disabled",
         code_directory: str = "src/scraper",   # the Lambda image's build context
         google_credentials_secret: secretsmanager.ISecret | None = None,
         key_prefix: str = "i2cc-scraper/",
@@ -173,13 +172,13 @@ class ScraperPipeline(Construct):
             fn.add_to_role_policy(iam.PolicyStatement(
                 actions=["dynamodb:ConditionCheckItem"], resources=[lock_table.table_arn],
                 conditions={"ForAllValues:StringLike": {
-                    "dynamodb:LeadingKeys": ["ingest-lock", "scraper-run#*", "source-delete#*"],
+                    "dynamodb:LeadingKeys": ["scraper-run#*", "item-delete#*", "delete-route#*"],
                 },
                             "Null": {"dynamodb:LeadingKeys": "false"}},
             ))
             fn.add_to_role_policy(iam.PolicyStatement(
                 actions=["dynamodb:GetItem"], resources=[lock_table.table_arn],
-                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["scraper-run#*"]},
+                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["scraper-run#*", "delete-route#*"]},
                             "Null": {"dynamodb:LeadingKeys": "false"}},
             ))
             fn.add_to_role_policy(iam.PolicyStatement(
@@ -201,7 +200,7 @@ class ScraperPipeline(Construct):
         def documents_access(fn, *, delete=False, indexes=()):
             fn.add_environment("TRACK_SOURCE_INGESTION", "true")
             fn.add_to_role_policy(iam.PolicyStatement(
-                actions=["dynamodb:GetItem", "dynamodb:UpdateItem"]
+                actions=["dynamodb:GetItem", "dynamodb:ConditionCheckItem", "dynamodb:UpdateItem"]
                 + (["dynamodb:DeleteItem"] if delete else []),
                 resources=[documents_table.table_arn],
             ))
@@ -263,6 +262,9 @@ class ScraperPipeline(Construct):
         if lock_table is not None:
             retire_fn = function("PublicationRetirementFunction", "retire", 512, reserved_concurrent_executions=1)
             writer_permissions(retire_fn)
+            retire_fn.add_to_role_policy(iam.PolicyStatement(
+                actions=["dynamodb:GetItem", "dynamodb:ConditionCheckItem"], resources=[documents_table.table_arn],
+            ))
             records = [pattern + ".metadata.json" for pattern in content]
             objects(retire_fn, ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], records, metadata)
             objects(retire_fn, ["s3:DeleteObject"], retirement_markers, metadata)
@@ -286,11 +288,6 @@ class ScraperPipeline(Construct):
             journal_cleanup_permissions(fn)
             if lock_table is not None:
                 fn.add_to_role_policy(iam.PolicyStatement(actions=["dynamodb:Scan"], resources=[lock_table.table_arn]))
-                fn.add_to_role_policy(iam.PolicyStatement(
-                    actions=["dynamodb:GetItem"], resources=[lock_table.table_arn],
-                    conditions={"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["ingest-lock"]},
-                                "Null": {"dynamodb:LeadingKeys": "false"}},
-                ))
             fn.add_to_role_policy(iam.PolicyStatement(
                 actions=["dynamodb:DeleteItem"], resources=[processed_files_table.table_arn],
                 conditions={
@@ -316,14 +313,13 @@ class ScraperPipeline(Construct):
         if deletions_table is not None:
             if lock_table is None:
                 raise ValueError("Document deletion requires the shared writer lock table")
-            worker = function("DocumentDeletionWorker", "delete", 1024, reserved_concurrent_executions=1)
+            worker = function("DocumentDeletionWorker", "delete", 1024, reserved_concurrent_executions=12)
             worker.add_environment("DELETIONS_TABLE", deletions_table.table_name)
             worker.add_environment("DELETION_QUEUE_INDEX", DELETION_QUEUE_INDEX)
-            worker.add_environment("SOURCE_SCOPED_DELETION", source_scoped_deletion)
             journal_cleanup_permissions(worker)
             worker.add_event_source(lambda_events.DynamoEventSource(
                 deletions_table, starting_position=lambda_.StartingPosition.TRIM_HORIZON,
-                batch_size=1, retry_attempts=2, max_record_age=Duration.hours(1),
+                batch_size=8, parallelization_factor=4, retry_attempts=2, max_record_age=Duration.hours(1),
                 filters=[lambda_.FilterCriteria.filter({"eventName": ["INSERT"]})],
             ))
             events.Rule(
@@ -340,20 +336,20 @@ class ScraperPipeline(Construct):
                 actions=["dynamodb:Query"], resources=[f"{deletions_table.table_arn}/index/{DELETION_QUEUE_INDEX}"],
             ))
             worker.add_to_role_policy(iam.PolicyStatement(
-                actions=["dynamodb:GetItem", "dynamodb:Scan", "dynamodb:UpdateItem", "dynamodb:DeleteItem"],
-                resources=[documents_table.table_arn],
+                actions=["dynamodb:GetItem", "dynamodb:Scan", "dynamodb:UpdateItem", "dynamodb:DeleteItem",
+                         "dynamodb:ConditionCheckItem"], resources=[documents_table.table_arn],
             ))
             worker.add_to_role_policy(iam.PolicyStatement(actions=["dynamodb:Scan"], resources=[lock_table.table_arn]))
             worker.add_to_role_policy(iam.PolicyStatement(
-                actions=["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:ConditionCheckItem"],
+                actions=["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:ConditionCheckItem"],
                 resources=[lock_table.table_arn],
-                conditions={"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["ingest-lock"]},
+                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["item-delete#*"]},
                             "Null": {"dynamodb:LeadingKeys": "false"}},
             ))
             worker.add_to_role_policy(iam.PolicyStatement(
-                actions=["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:ConditionCheckItem"],
+                actions=["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"],
                 resources=[lock_table.table_arn],
-                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["source-delete#*"]},
+                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["delete-route#*"]},
                             "Null": {"dynamodb:LeadingKeys": "false"}},
             ))
             worker.add_to_role_policy(iam.PolicyStatement(
@@ -405,6 +401,7 @@ class ScraperPipeline(Construct):
                 "input": sfn.JsonPath.object_at("$"),
                 "run_id": sfn.JsonPath.string_at("$$.Execution.Name"),
                 "execution_arn": sfn.JsonPath.string_at("$$.Execution.Id"),
+                "execution_start": sfn.JsonPath.string_at("$$.Execution.StartTime"),
             }),
             payload_response_only=True,
         )

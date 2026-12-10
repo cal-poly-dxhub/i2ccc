@@ -284,7 +284,7 @@ def crawl_into_store(start_url: str, ctx: Context, max_depth: int = 1, *,
     def on_page(page: CrawlResult) -> None:
         keys = (*store_keys_for_url(page.url), page_key(page.url))
         try:
-            with ctx.source_scope(keys):
+            with ctx.source_scope(keys, url=page.url, next_parent=page.found_on or None):
                 store_page(page)
         except TransientError as exc:
             pages.append(failed_result(page.url, page.type, exc, page.title))

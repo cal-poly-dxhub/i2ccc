@@ -78,7 +78,10 @@ The sources and children endpoints return a `delete_revision` for each selectabl
 and branch requests send the revision captured when the operator selected the item. The API
 compares the revision and reserves the row in a conditional transaction.
 
-A branch request confirms the parent revision and covers its descendants when the worker first
-acquires the writer lock. The worker saves those generations before removing anything. A
-replacement worker resumes from the saved plan and verified descendant checkpoints. If a newer
-generation appears, the operation reports the conflict and keeps the parent.
+For a branch request, the worker takes a lease on the selected parent URL. Writers check
+their recorded ancestry, so the lease covers this branch while siblings can continue.
+After overlapping writes finish, the worker saves the descendant URLs and their generations.
+It removes children before the parent. A replacement worker uses the saved plan and checkpoints
+to protect the URLs and shared files of children already removed. This prevents a crawl started
+during recovery from republishing them after deletion finishes. If a generation changes, the
+worker reports the conflict and keeps the parent.

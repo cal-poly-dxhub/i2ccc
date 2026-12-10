@@ -2,7 +2,7 @@
 
 import shutil
 
-from aws_cdk import BundlingOptions, Duration, RemovalPolicy
+from aws_cdk import AssetStaging, BundlingOptions, Duration, RemovalPolicy, SymlinkFollowMode
 from aws_cdk import aws_apigateway as apigw
 from aws_cdk import aws_cognito as cognito
 from aws_cdk import aws_dynamodb as dynamodb
@@ -30,7 +30,6 @@ class AdminApi(Construct):
         ingestion_state_machine: sfn.IStateMachine,
         scraper_state_machine: sfn.IStateMachine,
         ingestion_status_table: dynamodb.ITable | None = None,
-        source_scoped_deletion: str = "disabled",
         # Fixed name, to avoid circular references with other constructs
         function_name: str = None,
         **kwargs,
@@ -82,8 +81,12 @@ class AdminApi(Construct):
 
         # Copy the shared urls file into the deployment package
         shutil.copy(SHARED_DIRECTORY / URL_FILE_NAME, ADMIN_API_PATH / URL_FILE_NAME)
+        admin_source = AssetStaging(
+            self, "AdminApiSource", source_path=str(ADMIN_API_PATH),
+            follow=SymlinkFollowMode.EXTERNAL, exclude=["__pycache__", "*.pyc"],
+        )
         code = _lambda.Code.from_asset(
-            str(ADMIN_API_PATH),
+            admin_source.absolute_staged_path,
             bundling=BundlingOptions(
                 image=_lambda.Runtime.PYTHON_3_13.bundling_image,
                 command=[
@@ -98,7 +101,6 @@ class AdminApi(Construct):
             "LOCK_TABLE": lock_table.table_name,
             "RUN_TABLE": run_table.table_name,
             "DELETIONS_TABLE": deletions_table.table_name,
-            "SOURCE_SCOPED_DELETION": source_scoped_deletion,
             "STATE_MACHINE_ARN": ingestion_state_machine.state_machine_arn,
             "SCRAPER_MACHINE_ARN": scraper_state_machine.state_machine_arn
         }
@@ -122,7 +124,7 @@ class AdminApi(Construct):
 
         function.add_to_role_policy(
             iam.PolicyStatement(actions=["dynamodb:GetItem", "dynamodb:BatchGetItem", "dynamodb:Query",
-                                         "dynamodb:UpdateItem"],
+                                         "dynamodb:ConditionCheckItem", "dynamodb:UpdateItem"],
                                 resources=[documents_table.table_arn, documents_table.table_arn + "/index/*"])
         )
         function.add_to_role_policy(iam.PolicyStatement(actions=["dynamodb:GetItem", "dynamodb:PutItem"],
@@ -139,7 +141,16 @@ class AdminApi(Construct):
                 resources=[scraper_state_machine.state_machine_arn],
             )
         )
-        lock_table.grant_read_data(function)
+        function.add_to_role_policy(iam.PolicyStatement(
+            actions=["dynamodb:GetItem"], resources=[lock_table.table_arn],
+            conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["ingest-lock", "delete-route#*"]},
+                        "Null": {"dynamodb:LeadingKeys": "false"}},
+        ))
+        function.add_to_role_policy(iam.PolicyStatement(
+            actions=["dynamodb:ConditionCheckItem"], resources=[lock_table.table_arn],
+            conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["item-delete#*", "delete-route#*"]},
+                        "Null": {"dynamodb:LeadingKeys": "false"}},
+        ))
         run_table.grant_read_data(function)
         if ingestion_status_table is not None:
             function.add_environment("INGESTION_STATUS_TABLE", ingestion_status_table.table_name)

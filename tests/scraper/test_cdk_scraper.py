@@ -124,12 +124,10 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch, ge
         }},
     })
     resources = template.to_json()['Resources']
-    template.has_parameter('SourceScopedDeletion', {
-        'Type': 'String', 'Default': 'disabled', 'AllowedValues': ['disabled', 'enabled'],
-    })
+    assert 'SourceScopedDeletion' not in template.to_json().get('Parameters', {})
     template.has_resource_properties('AWS::Lambda::Function', {
         'ImageConfig': {'Command': ['i2cc_scraper.aws.handlers.delete']},
-        'ReservedConcurrentExecutions': 1,
+        'ReservedConcurrentExecutions': 12,
         'Environment': {'Variables': {
             'SCRAPER_PREFIX': 'custom/scraper/',
             'LOCK_TABLE': stack.resolve(ingest.lock_table.table_name),
@@ -137,11 +135,10 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch, ge
             'DELETION_QUEUE_INDEX': 'queued_deletions',
             'INDEX_NAME': index_name,
             'INDEX_WRITES_TABLE': stack.resolve(ingest.index_writes_table.table_name),
-            'SOURCE_SCOPED_DELETION': {'Ref': 'SourceScopedDeletion'},
         }},
     })
     template.has_resource_properties('AWS::Lambda::EventSourceMapping', {
-        'BatchSize': 1, 'StartingPosition': 'TRIM_HORIZON',
+        'ParallelizationFactor': 4, 'StartingPosition': 'TRIM_HORIZON',
         'FilterCriteria': {'Filters': [{'Pattern': '{"eventName":["INSERT"]}'}]},
     })
     template.has_resource_properties('AWS::DynamoDB::Table', {
@@ -159,6 +156,7 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch, ge
                        if name.startswith('RagIngestTextLambda') and resource['Type'] == 'AWS::Lambda::Function')
     assert text_lambda['PackageType'] == 'Image'
     assert text_lambda['Environment']['Variables']['SCRAPER_PREFIX'] == 'custom/scraper/'
+    assert text_lambda['Environment']['Variables']['DOCUMENTS_TABLE'] == documents_ref
     assert text_lambda['Environment']['Variables']['LOCK_TABLE'] == lock_table_name
     assert text_lambda['Environment']['Variables']['INDEX_WRITES_TABLE'] == stack.resolve(ingest.index_writes_table.table_name)
     template.has_resource_properties('AWS::Lambda::Function', {
@@ -189,7 +187,8 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch, ge
     assert 'quarantine/custom/scraper/' in worker_policies and '/data/' not in worker_policies
     assert 'custom/scraper/pages/*.metadata.json' in worker_policies
     assert '/index/queued_deletions' in worker_policies and 'dynamodb:Query' in worker_policies
-    assert 'source-delete#*' in worker_policies
+    assert 'item-delete#*' in worker_policies and 'delete-route#*' in worker_policies
+    assert 'ingest-lock' not in worker_policies
     input_bucket = ingest.input_assets_bucket
     deletable_objects = next(statement['Resource'] for statement in worker_statements
                              if statement['Action'] == 's3:DeleteObject')
@@ -227,3 +226,17 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch, ge
     validator, = (tmp_path / 'cdk.out').glob('asset.*/shared_utils/video_parts.py')
     assert validator.is_file() and not validator.is_symlink()
     assert validator.read_bytes() == Path(import_module('i2cc_scraper.aws.video_parts').__file__).read_bytes()
+
+    outdir = tmp_path / 'cdk.out'
+    gate = Path(import_module('i2cc_scraper.aws.deletion_gate').__file__).read_bytes()
+    admin_assets = [path.parent for path in outdir.glob('asset.*/handler.py')
+                    if (path.parent / 'url_classifier.py').exists()]
+    writer_assets = [path.parent for path in outdir.glob('asset.*/writer_gate.py')]
+    assert admin_assets and writer_assets
+    for source in admin_assets + writer_assets:
+        staged = source / 'deletion_gate.py'
+        assert not staged.is_symlink() and staged.read_bytes() == gate
+    canonical = Path(import_module('i2cc_scraper.url_classifier').__file__).read_bytes()
+    for source in admin_assets:
+        classifier = source / 'url_classifier.py'
+        assert not classifier.is_symlink() and classifier.read_bytes() == canonical

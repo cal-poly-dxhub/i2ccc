@@ -104,7 +104,7 @@ For an existing deployment, drain older workers before updating the stack. [Scra
 cdk deploy
 ```
 
-Once the updated writers have been verified, deploy with `--parameters SourceScopedDeletion=enabled` to allow eligible single-document deletes during unrelated ingestion. Parent and bulk deletions use the exclusive lease.
+Deletion takes effect with this deployment. Each selected URL has its own lease. Selecting a branch also covers its descendants, so other branches can continue indexing.
 
 ### 4. Deploy the frontend
 

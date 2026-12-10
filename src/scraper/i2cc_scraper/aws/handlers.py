@@ -169,7 +169,13 @@ def _step(phase):
         @functools.wraps(fn)
         def invoke(event, lambda_context):
             run_id = _run_id(event)
-            with scraper_writer(lambda_context, run_id, start=phase == 'crawling'):
+            starting = phase == 'crawling'
+            request = (event.get('input') or {}) if starting else event
+            url = request.get('url') or ''
+            root = url.strip() if isinstance(url, str) else ''
+            with scraper_writer(lambda_context, run_id, start=starting,
+                                execution_start=event.get('execution_start'),
+                                requested_at=request.get('requested_at') if starting else None, root_url=root):
                 try:
                     result = fn(event, lambda_context)
                 except CrawlInProgress:
@@ -300,7 +306,7 @@ def ingest(event: dict, lambda_context) -> dict:
     """One planned item: {"run_id", "url" (the crawl's root), "item"}. An item whose source
     reports it unchanged (same change marker, or the same SHA-256 once fetched) isn't stored again."""
     run_id = _run_id(event)
-    with scraper_writer(lambda_context, run_id):
+    with scraper_writer(lambda_context, run_id, root_url=_root_url(event)):
         return _ingest(event, lambda_context, run_id)
 
 
@@ -309,7 +315,8 @@ def _ingest(event: dict, lambda_context, run_id: str) -> dict:
     item = Source.of(event['item'])
     with _context(lambda_context, drive=True, progress=_reporter(_root_url(event), run_id)) as ctx:
         try:
-            with source_writer(store_keys_for_url(item.url)):
+            with source_writer(store_keys_for_url(item.url), url=item.url,
+                               next_root=_root_url(event), next_parent=next(iter(item.found_on), None)):
                 result = ingest_one(item, ctx)    # TransientError: raised, for the retry
         except DeadlineExceeded as exc:       # a retry would run out of time the same way
             result = failed_result(item.url, item.kind, exc, item.link_text)

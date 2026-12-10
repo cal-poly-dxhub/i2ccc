@@ -8,6 +8,7 @@ from uuid import uuid4
 import boto3
 from boto3.dynamodb.conditions import Key
 from shared_utils.ingest_helpers import INDEXING_PROCESSORS
+from deletion_gate import idle_expression, item_id
 
 RETENTION_SECONDS = 30 * 86400
 ROOT_VERSION = "ingestion_revision"
@@ -103,6 +104,17 @@ class IngestionStatus:
                                 "ConditionExpression": "attribute_not_exists(pk)"}},
         )
 
+    def editable_root(self, url):
+        return {"ConditionCheck": {"TableName": self.lock_table, "Key": {"PK": item_id(url)},
+                                   "ConditionExpression": idle_expression(),
+                                   "ExpressionAttributeValues": {":now": int(time.time())}}}
+
+    def deleting_root(self, url):
+        lease = self.client.get_item(TableName=self.lock_table, Key={"PK": item_id(url)},
+                                     ConsistentRead=True).get("Item", {})
+        now = time.time()
+        return lease.get("delete_until", 0) > now or lease.get("delete_recovery_until", 0) > now
+
     def start(self, execution, root, work, blocked_error):
         url = root["item_url"]
         key = root_key(execution, url)
@@ -127,7 +139,7 @@ class IngestionStatus:
         if blocked_error:
             entry["blocked_error"] = blocked_error
         transaction = (
-            *self.active_run(execution),
+            *self.active_run(execution), self.editable_root(url),
             {"Put": {"TableName": self.tracker.name, "Item": entry,
                      "ConditionExpression": "attribute_not_exists(pk)"}},
             {"Update": {"TableName": self.documents.name, "Key": document_key(url),
@@ -141,7 +153,8 @@ class IngestionStatus:
             if existing:
                 return existing["snapshot"] == saved
             current = self.document(url) or {}
-            if snapshot(current, ROOT_FIELDS) != saved or self.get(tracker_key(execution, "ENDED")):
+            if (snapshot(current, ROOT_FIELDS) != saved or self.get(tracker_key(execution, "ENDED"))
+                    or self.deleting_root(url)):
                 return False
             time.sleep(0.025 * (attempt + 1))
         raise RuntimeError(f"Could not start ingestion status for {url}")
@@ -216,6 +229,7 @@ class IngestionStatus:
                 condition["ExpressionAttributeValues"][":error"] = error
                 update += ", ingestion_error = :error"
             actions = [
+                self.editable_root(root["url"]),
                 {"Update": {"TableName": self.tracker.name, "Key": key,
                             "UpdateExpression": "SET finalized = :finalized",
                             "ConditionExpression": "attribute_not_exists(finalized) AND remaining = :remaining",
@@ -241,7 +255,7 @@ class IngestionStatus:
                 ))
             if self.transact(*actions):
                 return
-            if complete and self.get(tracker_key(execution, "ENDED")):
+            if self.deleting_root(root["url"]) or (complete and self.get(tracker_key(execution, "ENDED"))):
                 return
             time.sleep(0.025 * (attempt + 1))
         raise RuntimeError(f"Could not finalize ingestion status for {root['url']}")

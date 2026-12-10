@@ -15,7 +15,7 @@ from botocore.exceptions import ClientError
 from routing.ingestion_status import COMPLETE, CONTENT_REVISION, IngestionStatus, id_for, root_key
 from shared_utils.ingest_helpers import INDEXING_PROCESSORS
 from shared_utils.video_parts import has_complete_video_parts
-from writer_gate import lambda_writer
+from writer_gate import source_key_for_uri, writer
 
 PROCESSED_FILES_TABLE = os.getenv("PROCESSED_FILES_TABLE")
 dynamodb = boto3.resource("dynamodb")
@@ -273,21 +273,22 @@ def source_work(s3, bucket, prefix, execution, cached, scraper_prefix, coverage)
             coverage["failed"] += sum(root_coverage[url].values())
 
 
-def reset_processed_files():
+def reset_processed_files(remaining_seconds):
     try:
+        prefix = (os.getenv('SCRAPER_PREFIX') or 'i2cc-scraper').rstrip('/') + '/'
         response = processed_files_table.scan()
-
-        with processed_files_table.batch_writer() as batch:
-            for item in response['Items']:
-                batch.delete_item(Key={'s3_uri': item['s3_uri']})
-
-        while 'LastEvaluatedKey' in response:
-            response = processed_files_table.scan(
-                ExclusiveStartKey=response['LastEvaluatedKey']
-            )
+        while True:
             with processed_files_table.batch_writer() as batch:
                 for item in response['Items']:
-                    batch.delete_item(Key={'s3_uri': item['s3_uri']})
+                    uri = item['s3_uri']
+                    if source_key_for_uri(uri, prefix):
+                        with writer(remaining_seconds, uri, cache_only=True):
+                            processed_files_table.delete_item(Key={'s3_uri': uri})
+                    else:
+                        batch.delete_item(Key={'s3_uri': uri})
+            if 'LastEvaluatedKey' not in response:
+                break
+            response = processed_files_table.scan(ExclusiveStartKey=response['LastEvaluatedKey'])
         
         print("Processed files table has been reset (emptied)")
         return {"status": "success", "message": "Processed files table has been reset"}
@@ -299,7 +300,6 @@ def reset_processed_files():
         }
 
 
-@lambda_writer
 def lambda_handler(event, context):
     """Route unprocessed objects under Bucket/Prefix or clear the cache on a reset request."""
     s3 = boto3.client("s3")
@@ -312,7 +312,7 @@ def lambda_handler(event, context):
     prefix = request.get("Prefix") or ""
 
     if request.get("cache") == "reset":
-        result = reset_processed_files()
+        result = reset_processed_files(context.get_remaining_time_in_millis() // 1000)
         if not execution:
             return result
         if result["status"] != "success":
