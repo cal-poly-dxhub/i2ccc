@@ -148,7 +148,6 @@ class _FolderInventory:
     unavailable: set[str] = field(default_factory=set)
     observed_children: dict[str, set[str]] = field(default_factory=dict)
     readable_folders: set[str] = field(default_factory=set)
-    listed_subfolders: set[str] = field(default_factory=set)
 
 
 def drive_publications(ctx: Context) -> Callable[[], list[Record]]:
@@ -267,7 +266,6 @@ def _expand_public(ctx: Context, folder_id: str, path: tuple[tuple[str, str], ..
             ctx.progress.discovered(entry_url, 'folder' if kind == 'folder' else GOOGLE_DRIVE,
                                     parent=folder_url, title=entry_name)
             if kind == 'folder':
-                inventory.listed_subfolders.add(entry_id)
                 if entry_id not in seen:
                     _expand_public(ctx, entry_id, here, seen, inventory, expanded)
                 continue
@@ -314,8 +312,6 @@ def _queue_recheck(record: Optional[Record], seen: set[str], expanded: Expanded)
 
 def _queue_folder_rechecks(publications: Callable[[], list[Record]], inventory: _FolderInventory,
                            seen: set[str], expanded: Expanded) -> None:
-    legacy_ancestors = (inventory.readable_folders if inventory.listed_subfolders <= inventory.readable_folders
-                        else set())
     for record in publications():
         file_id = record.key.split('/', 1)[1]
         if f'file:{file_id}' in seen:
@@ -327,10 +323,10 @@ def _queue_folder_rechecks(publications: Callable[[], list[Record]], inventory: 
             file_id not in inventory.observed_children[parent] for parent in listed_parents)
         missing_folder = any(parent in inventory.readable_folders and child not in inventory.observed_children[parent]
                              for parent, child in record.drive_folder_edges)
-        legacy_associations = legacy_ancestors.intersection(record.drive_folder_ids).difference(parents)
+        legacy_associations = inventory.readable_folders.intersection(record.drive_folder_ids).difference(parents)
         legacy_associations.difference_update(folder for edge in record.drive_folder_edges for folder in edge)
-        legacy_folder_missing = parents and legacy_associations and parents.isdisjoint(inventory.readable_folders)
-        if (missing_file or missing_folder or legacy_folder_missing
+        legacy_location_uncertain = legacy_associations and parents.isdisjoint(inventory.readable_folders)
+        if (missing_file or missing_folder or legacy_location_uncertain
                 or inventory.unavailable.intersection(parents.union(record.drive_folder_ids))):
             _queue_recheck(record, seen, expanded)
 
@@ -381,9 +377,6 @@ def _expand_api(ctx: Context, meta: dict, path: tuple[tuple[str, str], ...], see
             for child in children
         }
         inventory.readable_folders.add(folder_id)
-        inventory.listed_subfolders.update(child['id'] for child in children if child['mimeType'] == FOLDER)
-        inventory.listed_subfolders.update(child['shortcutDetails']['targetId'] for child in children
-                                           if child['mimeType'] == SHORTCUT)
     for child in children:
         child_url = _drive_web_url(child)
         public = not require_public
@@ -401,8 +394,6 @@ def _expand_api(ctx: Context, meta: dict, path: tuple[tuple[str, str], ...], see
                         inventory.unavailable.add(target_id)
                         _queue_recheck(ctx.store.get(make_key('google_drive', target_id)), seen, expanded)
                     raise
-                if require_public and child['mimeType'] not in (FOLDER, SHORTCUT):
-                    inventory.listed_subfolders.discard(target_id)
                 child_url = _drive_web_url(child)
             mime = child['mimeType']
             if require_public and not ctx.drive.has_public_access(child['id']):

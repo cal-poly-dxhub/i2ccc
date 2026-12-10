@@ -141,11 +141,11 @@ def test_missing_drive_folder_entries_are_rechecked_before_chat_retrieval(split_
     planned = run('second')
 
     if omission == 'legacy_unreadable_sibling':
-        assert planned['items'] == 1 and planned['failures'] == 1
-        assert set(drive_query(hits)) == set(published)
-        return
+        report = read_json(store.client, planned['bucket'], handlers._run_key(store, 'second', 'plan.json'))
+        assert [failure['url'] for failure in report['failures']] == ['https://drive.google.com/drive/folders/pending']
     assert set(drive_query(hits)) == {'pdf', 'deck'}
-    assert planned['items'] == 3 and planned['failures'] == 0
+    assert planned['items'] == 3
+    assert planned['failures'] == int(omission == 'legacy_unreadable_sibling')
     withdrawn = store.get(published['doc'].key)
     assert withdrawn.drive_visibility == 'restricted' and withdrawn.files == []
     retained = store.get(published['pdf'].key)

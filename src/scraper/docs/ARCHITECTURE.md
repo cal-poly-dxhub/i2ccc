@@ -321,10 +321,10 @@ What gets downloaded for a file:
 by `folder_result()` (status, `partial`/`error` reason, `children`). `expand()` walks the tree,
 follows shortcuts, skips loops and duplicates, and tags each file with its direct `found_on`
 folder, `folder_path`, ancestor IDs, and observed parent-child folder pairs. For older records
-with only ancestor IDs and a direct folder, a crawl that reads every listed subfolder schedules
-an individual recheck if a known ancestor was read and the direct folder was absent. Records
-written before ancestry tracking can be matched by their recorded direct folder. Listing
-failures become `failures`, and temporary failures raise.
+with only ancestor IDs, reading a known ancestor triggers an individual permission check when
+the file's direct folder remains unresolved. Records written before ancestry tracking can be
+matched by their recorded direct folder. Listing failures become `failures`, and temporary
+failures raise.
 
 **YouTube (`youtube.py`)** — a YouTube link is never crawled: a video link goes straight to the
 downloader, and any other YouTube page (playlist, channel, search, home) is refused —
