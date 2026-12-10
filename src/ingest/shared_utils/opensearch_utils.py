@@ -7,6 +7,7 @@ processors import it as a top-level module:
 
 import logging
 import os
+import time
 from collections import defaultdict
 from uuid import uuid4
 
@@ -20,6 +21,7 @@ REGION = os.getenv("AWS_REGION")
 OPENSEARCH_ENDPOINT = os.getenv("OPENSEARCH_ENDPOINT")
 INDEX_NAME = os.getenv("INDEX_NAME")
 JOURNAL_BATCH_SIZE = 128
+JOURNAL_ATTEMPTS = 3
 
 
 def initialize_opensearch(*, max_retries=3):
@@ -56,39 +58,54 @@ def _bulk_body(documents):
     return body
 
 
-def _acknowledged_ids(response, expected):
+def _bulk_outcomes(response, expected):
     actions = response.get("items", [])
-    if len(actions) != expected:
-        return None
-    accepted = []
-    for item in actions:
-        result = item.get("index", {})
-        status = result.get("status", 0)
-        if status in (200, 201) and not result.get("error") and result.get("_id"):
-            accepted.append(result["_id"])
-        elif not (400 <= status < 500 and status not in (408, 429) and result.get("error")):
-            return None
-    return accepted if len(accepted) == len(set(accepted)) else None
+    accepted, rejected = set(), {}
+    if not isinstance(actions, list) or len(actions) > expected:
+        return [], rejected
+    for position, action in enumerate(actions):
+        result = action.get("index") if isinstance(action, dict) else None
+        if not isinstance(result, dict):
+            continue
+        status, ident = result.get("status"), result.get("_id")
+        if status in (200, 201) and not result.get("error") and isinstance(ident, str) and ident:
+            accepted.add(ident)
+        elif len(actions) == expected and isinstance(status, int) and 400 <= status < 500 and status != 408:
+            rejected[str(position)] = status
+    return sorted(accepted), rejected
+
+
+def _submit_journaled(client, journal, source_key, file_id, parent_file_id, batch):
+    key = {"source_key": source_key, "write_id": uuid4().hex}
+    intent = {**key, "file_id": file_id, "expected": len(batch), "prepared": True}
+    if parent_file_id:
+        intent["parent_file_id"] = parent_file_id
+    tagged = [{**doc, "metadata": {**doc["metadata"], "scraper-index-write-id": key["write_id"]}} for doc in batch]
+    body = _bulk_body(tagged)
+    journal.put_item(Item=intent, ConditionExpression="attribute_not_exists(write_id)")
+    journal.update_item(Key=key, ConditionExpression="attribute_exists(write_id)",
+                        UpdateExpression="SET dispatched_at = :now REMOVE prepared",
+                        ExpressionAttributeValues={":now": int(time.time())})
+    accepted, rejected = _bulk_outcomes(client.bulk(body=body), len(batch))
+    id_field = "accepted_ids" if len(accepted) + len(rejected) == len(batch) else "acknowledged_ids"
+    journal.update_item(Key=key, ConditionExpression="attribute_exists(write_id)",
+                        UpdateExpression=f"SET {id_field} = :ids, rejected_actions = :rejected",
+                        ExpressionAttributeValues={":ids": accepted, ":rejected": rejected})
+    return len(accepted), [batch[int(position)] for position, status in rejected.items() if status == 429]
 
 
 def _index_journaled(client, journal, source_key, file_id, parent_file_id, documents):
-    accepted_all = True
+    indexed = 0
     for start in range(0, len(documents), JOURNAL_BATCH_SIZE):
         batch = documents[start:start + JOURNAL_BATCH_SIZE]
-        key = {"source_key": source_key, "write_id": uuid4().hex}
-        intent = {**key, "file_id": file_id, "expected": len(batch)}
-        if parent_file_id:
-            intent["parent_file_id"] = parent_file_id
-        journal.put_item(Item=intent)
-        tagged = [{**doc, "metadata": {**doc["metadata"], "scraper-index-write-id": key["write_id"]}}
-                  for doc in batch]
-        response = client.bulk(body=_bulk_body(tagged))
-        accepted = _acknowledged_ids(response, len(batch))
-        if accepted is not None:
-            journal.update_item(Key=key, UpdateExpression="SET accepted_ids = :ids",
-                                ExpressionAttributeValues={":ids": accepted})
-        accepted_all = accepted_all and accepted is not None and len(accepted) == len(batch)
-    return accepted_all
+        for attempt in range(JOURNAL_ATTEMPTS):
+            accepted, batch = _submit_journaled(client, journal, source_key, file_id, parent_file_id, batch)
+            indexed += accepted
+            if not batch:
+                break
+            if attempt + 1 < JOURNAL_ATTEMPTS:
+                time.sleep(0.25 * 2 ** attempt)
+    return indexed == len(documents)
 
 
 def bulk_add_to_opensearch(documents: list[dict]) -> bool:

@@ -23,6 +23,7 @@ from ..downloader.errors import TransientError
 from ..store import (KEY_PATTERN, METADATA_SUFFIX, STAGING_DIR, UNCHECKED, ConflictError, Content, Record,
                      Staged, check_expected, check_key, check_suffix)
 from . import writer_gate
+from .invalidate import Reconciliation
 from .writer_gate import source_mutation
 
 log = logging.getLogger('i2cc_scraper.aws')
@@ -463,13 +464,31 @@ class S3Store:
             active = set(record.files) | split_video_parts(objects, record.files)
             if names & active or any(not name.startswith(record.key + '/') for name in names):
                 raise ValueError(f'Invalid retirement identities for {record.key}')
+            invalidator = self.invalidator
+            journaled = bool(getattr(invalidator, 'index_writes_table', None))
+            if journaled:
+                rebuilt = invalidator.index_history_rebuilt(check=check)
+                if not (rebuilt or record.index_journal_since_creation):
+                    log.warning('Retirement of %s needs reconciliation of its pre-journal index history', record.key)
+                    return
+                ids = {name: file_id(self.object_key(name)) for name in names}
+                outcome = invalidator.reconcile_writes(record.key, file_ids=set(ids.values()), check=check)
+                if outcome is Reconciliation.WAITING:
+                    return
+                if outcome is Reconciliation.NEEDS_REPAIR:
+                    log.warning('Retirement of %s needs repair of an unresolved index write', record.key)
+                    return
+                cached = {uri: ident for name, ident in ids.items() for uri in (
+                    self.uri(name), f's3://{self.bucket}/quarantine/{self.object_key(name)}',
+                )}
+                invalidator.invalidate_files(cached, check=check)
             pending = set(names)
             try:
                 for name in sorted(names):
                     check()
                     try:
-                        if self.invalidator is not None:
-                            self.invalidator.invalidate(self.uri(name), file_id(self.object_key(name)))
+                        if invalidator is not None and not journaled:
+                            invalidator.invalidate(self.uri(name), file_id(self.object_key(name)))
                         self._delete([obj['Key'] for obj in objects.get(name, ())])
                     except Exception:
                         log.warning('S3 retirement for %s remains pending', name, exc_info=True)

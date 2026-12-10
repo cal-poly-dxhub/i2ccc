@@ -487,20 +487,22 @@ and staged downloads.
 
 ### Search verification
 
-Before sending each bulk write for passages with scraper identities, ingestion records the
-write intent in `INDEX_WRITES_TABLE` and tags the passages with `scraper-index-write-id`. It
-records the accepted document IDs when the bulk response establishes them. Cleanup waits until
-the accepted passages appear, persists that observation, deletes the exact IDs, and verifies
-their absence before clearing the journal entry. After an uncertain bulk response, the journal
-can recover the IDs if the expected batch appears under its write tag. When that evidence
-remains incomplete or unobservable, verification stays unresolved. Retirement markers keep
-those entries available for a later scheduled run.
+Ingestion records each bulk intent in `INDEX_WRITES_TABLE` before dispatch and tags its passages
+with `scraper-index-write-id`. The journal records the accepted IDs and definitive rejections
+from the response. Ingestion retries throttled actions with a fresh intent. Cleanup can discard
+an intent that never reached dispatch. When a response is missing or incomplete, it can recover
+the IDs through positive observations under the write tag.
 
-Verified dashboard deletion requires journal coverage from the source's creation. Ordinary
-updates retain the existing history status. Sources that predate the journal require
-reconciliation from trusted inputs. A rebuild can remove passages whose identity predates
-current ingestion metadata. Legacy video parts require attributable source identities.
-[Scraper rollout](../README.md#rollout)
+Each cleanup pass returns verified, waiting, or needs repair. It persists the observation of
+accepted IDs before deletion and clears the intent after verifying their absence. Retirement
+checks the retired files and their split parts in one journal traversal. Unresolved submissions
+keep their evidence, and a dashboard deletion releases its lease when the journal needs repair.
+
+Both callers require journal coverage from creation or a completed rebuild of the active
+index. The rebuild routes ingestion to a fresh index with its own journal and processing cache.
+Completion verifies the new run and retires the previous index before recording coverage. A row
+created with the journal can establish that it never published indexable content when its
+storage, journal, cache, and citation checks also agree. [Rebuild runbook](../README.md#rebuild-an-index-that-needs-reconciliation)
 
 ### The decision procedure
 

@@ -374,7 +374,8 @@ def post_crawl(body):
 
 
 @pytest.mark.parametrize("body, depth", [({"url": "https://internet2.edu/a"}, 1), ({"url": "https://internet2.edu/a", "depth": 3}, 3), ({"url": "  https://internet2.edu/a ", "depth": 0}, 0)])
-def test_crawl_starts_the_scraper(body, depth):
+def test_crawl_starts_the_scraper(body, depth, monkeypatch):
+    monkeypatch.setenv("TRACK_INDEX_WRITES", "true")
     with patch.object(handler, "sfn") as sfn, patch.object(handler, "ddb") as ddb:
         ddb.get_item.return_value = {}
 
@@ -383,6 +384,7 @@ def test_crawl_starts_the_scraper(body, depth):
             write = ddb.update_item.call_args.kwargs
             assert write["ConditionExpression"] == "attribute_not_exists(item_url)"
             assert write["ExpressionAttributeValues"][":run_id"] == {"S": kwargs["name"]}
+            assert write["ExpressionAttributeValues"][":published_indexable_content"] == {"BOOL": False}
             return {"executionArn": CRAWL_ARN}
 
         sfn.start_execution.side_effect = start_execution

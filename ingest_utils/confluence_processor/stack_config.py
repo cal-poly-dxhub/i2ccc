@@ -39,6 +39,8 @@ STACK_OUTPUTS = {
     "step_function_arn": "StepFunctionArn",
     "processed_files_table": "ProcessedFilesTableName",
     "opensearch_endpoint": "OpensearchAPIEndpoint",
+    "deployed_search_index": "SearchIndexName",
+    "ingest_run_table": "IngestRunTableName",
     "rag_api_endpoint": "RagAPIEndpoint",
     "proxy_api_endpoint": "ProxyAPIEndpoint",
 }

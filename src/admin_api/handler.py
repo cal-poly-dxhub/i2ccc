@@ -231,6 +231,7 @@ def reserve_new_source(url: str, depth: int, run_id: str) -> dict | None:
     }
     if os.environ.get("TRACK_INDEX_WRITES") == "true":
         fields["tracked_with_index_journal"] = {"BOOL": True}
+        fields["published_indexable_content"] = {"BOOL": False}
     key = {"item_url": {"S": url}}
     try:
         ddb.update_item(

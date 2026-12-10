@@ -59,7 +59,8 @@ def test_the_workflow_reports_into_the_given_documents_table_and_owns_no_table(t
     assert states['RecordFailure']['Parameters']['run_id.$'] == '$$.Execution.Name'
 
 
-def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
+@pytest.mark.parametrize('generation', ['', 'a' * 32], ids=['original', 'rebuild'])
+def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch, generation):
     from aws_cdk import aws_lambda as lambda_
     from cdk.main import RagChatbotStack
 
@@ -71,11 +72,12 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
         return from_asset(path, **options)
     monkeypatch.setattr(lambda_.Code, 'from_asset', unbundled)
     app = cdk.App(outdir=str(tmp_path / 'cdk.out'))
+    index_name = f'test-index-rebuild-{generation}' if generation else 'test-index'
     stack = RagChatbotStack(
         app, 'RagChatbotStack',
         embeddings_model_id='amazon.titan-embed-text-v2:0',
         video_text_model_id='test-model',
-        opensearch_collection_name='test-collection', opensearch_index_name='test-index',
+        opensearch_collection_name='test-collection', opensearch_index_name=index_name,
         chat_model='test-model', embedding_model='amazon.titan-embed-text-v2:0',
         chat_prompt='Test prompt', classifier_model='test-model', document_filter_model='test-model',
         platform_classifier_prompt='Test prompt', document_filter_prompt='Test prompt',
@@ -90,6 +92,8 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
     admin = stack.node.find_child('AdminApi')
     documents_ref = stack.resolve(admin.documents_table.table_name)
     ingest = stack.node.find_child('RagIngest')
+    assert ingest.processed_files_table.node.id == 'ProcessedFilesTable' + generation
+    assert ingest.index_writes_table.node.id == 'IndexWrites' + generation
     content_sync = stack.node.find_child('ContentSync')
     template = Template.from_stack(stack)
     template.has_resource_properties('AWS::Lambda::Function', {
@@ -130,6 +134,8 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
             'LOCK_TABLE': stack.resolve(ingest.lock_table.table_name),
             'DELETIONS_TABLE': stack.resolve(admin.deletions_table.table_name),
             'DELETION_QUEUE_INDEX': 'queued_deletions',
+            'INDEX_NAME': index_name,
+            'INDEX_WRITES_TABLE': stack.resolve(ingest.index_writes_table.table_name),
             'SOURCE_SCOPED_DELETION': {'Ref': 'SourceScopedDeletion'},
         }},
     })
@@ -159,6 +165,7 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
         'Environment': {'Variables': {
             'SCRAPER_PREFIX': 'custom/scraper/',
             'SCRAPER_METADATA_BUCKET': stack.resolve(stack.scraper.metadata_bucket.bucket_name),
+            'OPENSEARCH_INDEX': index_name,
         }},
     })
     template.has_resource_properties('AWS::Lambda::Function', {

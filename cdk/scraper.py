@@ -391,7 +391,7 @@ class ScraperPipeline(Construct):
             policy=Stack.of(self).to_json_string([{
                 "Rules": [{"ResourceType": "index",
                            "Resource": [f"index/{opensearch_collection_name}/{opensearch_index_name}"],
-                           "Permission": ["aoss:ReadDocument", "aoss:WriteDocument"]}],
+                           "Permission": ["aoss:DescribeIndex", "aoss:ReadDocument", "aoss:WriteDocument"]}],
                 "Principal": search_principals,
             }]),
         )

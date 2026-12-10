@@ -5,6 +5,7 @@ import re
 import time
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
@@ -397,6 +398,73 @@ def test_the_invalidator_clears_the_processed_entry_and_the_vectors(aws_backend,
     IngestInvalidator(table, search, 'chatbot-vs', dynamodb=aws_backend.dynamodb).invalidate(uri, 'F1')
     assert 'Item' not in aws_backend.dynamodb.get_item(TableName=table, Key={'s3_uri': {'S': uri}})
     assert search.docs == {'other': 'F2'}
+
+
+def test_pre_journal_retirement_preserves_its_marker_until_the_index_is_rebuilt(
+        split_s3_store, aws_backend, monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'ingest_utils'))
+    from os_index_creator import complete_rebuild, prepare_rebuild
+
+    class IndexLifecycle:
+        def __init__(self):
+            self.mappings = {'previous': {}}
+            self.drop_index = False
+
+        def create(self, *, index, body):
+            assert index not in self.mappings
+            self.mappings[index] = body['mappings']
+
+        def get_mapping(self, *, index):
+            return {index: {'mappings': self.mappings[index]}}
+
+        def exists(self, *, index):
+            return index in self.mappings
+
+        def delete(self, *, index):
+            if self.drop_index:
+                del self.mappings[index]
+                previous_search.docs.clear()
+
+        def put_mapping(self, *, index, body):
+            self.mappings[index].update(body)
+
+    store = split_s3_store
+    previous = store.put(record(sha='1' * 64), [('.pdf', local(tmp_path, 'old.pdf', b'old'))], expected=None)
+    assert not previous.index_journal_since_creation
+    for table in ('previous-writes', 'rebuild-writes'):
+        aws_backend.dynamodb.create_table(
+            TableName=table, BillingMode='PAY_PER_REQUEST',
+            KeySchema=[{'AttributeName': 'source_key', 'KeyType': 'HASH'}, {'AttributeName': 'write_id', 'KeyType': 'RANGE'}],
+            AttributeDefinitions=[{'AttributeName': name, 'AttributeType': 'S'} for name in ('source_key', 'write_id')],
+        )
+    previous_search = FakeSearch({})
+    store.invalidator = IngestInvalidator(opensearch=previous_search, index='previous',
+                                         dynamodb=aws_backend.dynamodb, index_writes_table='previous-writes')
+    replacement = store.put(record(sha='2' * 64), [('.pdf', local(tmp_path, 'new.pdf', b'new'))], expected=previous)
+    previous_search.docs['late'] = file_id(store.object_key(previous.files[0]))
+
+    store.reconcile_retirements()
+    assert store.get(previous.key).retired_files == previous.files
+    assert previous_search.docs.keys() == {'late'}
+    assert store.read(replacement.files[0]) == b'new'
+
+    search = FakeSearch({})
+    search.indices = IndexLifecycle()
+    index = prepare_rebuild(search, 'previous')
+    store.invalidator = IngestInvalidator(opensearch=search, index=index,
+                                         dynamodb=aws_backend.dynamodb, index_writes_table='rebuild-writes')
+    with pytest.raises(RuntimeError, match='still exists'):
+        complete_rebuild(search, index, 'previous')
+    store.reconcile_retirements()
+    assert store.get(previous.key).retirement_marker
+
+    search.indices.drop_index = True
+    complete_rebuild(search, index, 'previous')
+    store.reconcile_retirements()
+    assert not previous_search.docs
+    assert store.get(previous.key).retired_files == []
+    assert not store.get(previous.key).index_journal_since_creation
+    assert keys(store) == replacement.files
 
 
 # --- Records in a bucket of their own --------------------------------------------------------------

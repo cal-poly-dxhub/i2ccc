@@ -227,10 +227,12 @@ def test_a_link_only_listing_reveals_as_a_folder_loses_the_row_the_crawl_gave_it
 
 # --- a crawl again, and late workers -------------------------------------------------------------
 
-def test_crawling_a_root_again_refreshes_its_rows_and_fences_out_the_old_run(documents, clock):
+def test_crawling_a_root_again_refreshes_its_rows_and_fences_out_the_old_run(documents, clock, monkeypatch):
+    monkeypatch.setenv('INDEX_WRITES_TABLE', 'index-writes')
     documents.claim_root(ROOT, 'r1')
     old = documents.reporter(ROOT, 'r1')
     old.discovered(PDF, 'file', parent=ROOT, depth=1)
+    assert documents.get(PDF)['published_indexable_content'] is False
     old.content(PDF, 'stored', result=stored(sha='1' * 64))
     first = documents.get(PDF)
     documents.finish(ROOT, 'r1')
@@ -243,6 +245,8 @@ def test_crawling_a_root_again_refreshes_its_rows_and_fences_out_the_old_run(doc
     assert again['crawl_ts'] > first['crawl_ts'] and again['content_sha256'] == '1' * 64
     old.content(PDF, 'failed', reason='error')                   # a late task from run 1
     assert documents.get(PDF)['item_status'] == 'crawl_in_progress'
+    new.content(PDF, 'skipped', reason='not_downloadable')
+    assert documents.get(PDF)['published_indexable_content'] is True
     new.content(PDF, 'stored', result=stored(sha='1' * 64, status='unchanged'))
     assert documents.get(PDF)['item_status'] == 'crawl_success'
 

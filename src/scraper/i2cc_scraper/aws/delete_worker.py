@@ -15,7 +15,7 @@ from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 from botocore.exceptions import BotoCoreError, ClientError
 
 from ..downloader.commit import store_keys_for_url
-from .deletion import DeletionConflict, document_deletion_steps, processed_prefixes
+from .deletion import DeletionConflict, DeletionNeedsRepair, document_deletion_steps, processed_prefixes
 from .invalidate import VISIBILITY_DELAY, IngestInvalidator, opensearch_client, wait_for_visibility
 from .s3store import S3Store, read_json, write_json
 from .writer_gate import RUN_LIFETIME, SOURCE_DELETE_PREFIX, source_lock_key
@@ -234,6 +234,7 @@ class DeletionWork:
     aliases: dict[str, str]
     branch_alias_keys: frozenset[str]
     progress: DeletionProgress
+    history_rebuilt: bool
 
 
 class DeleteWorker:
@@ -711,7 +712,8 @@ class DeleteWorker:
                 prefixes = {prefix for key in keys for prefix in processed_prefixes(self.store, key)}
             inventory = self.invalidator.processed_uris(prefixes, check=lease.check)
             work = DeletionWork(operation, lease, rows, roots_with_children, inventory, aliases,
-                                frozenset(aliases.values()), progress)
+                                frozenset(aliases.values()), progress,
+                                self.invalidator.index_history_rebuilt(check=lease.check))
             for batch in batches:
                 if failure := (yield from self._delete_batch(work, batch, descendants=True)):
                     url, reason = failure
@@ -800,6 +802,9 @@ class DeleteWorker:
             message = self.error_message(exc, operation.id)
             if descendants:
                 lease.check(force=True)
+                if isinstance(exc, DeletionNeedsRepair):
+                    reason = f'The parent was kept because {member.url} could not be deleted. {message}'
+                    raise DeletionConflict(reason) from exc
                 return member.url, message
             self.fail(operation.key, member, lease.owner, message)
 
@@ -816,6 +821,7 @@ class DeleteWorker:
             self.store, self.invalidator, row, other_rows=work.rows.values(), check=lease.check,
             visibility_deadline=lease.visibility_deadline, clock=self.monotonic, now=self.clock(),
             inventory=work.inventory, branch_alias_keys=work.branch_alias_keys,
+            history_rebuilt=work.history_rebuilt,
             checkpoint=lambda target: self.checkpoint_target(operation, member, target, lease.key, lease.owner),
             before_delete=lease.arm_cutoff,
         )

@@ -9,15 +9,8 @@ import argparse
 import boto3
 import json
 import sys
-from os_index_creator import check_create_index
+from os_index_creator import check_create_index, search_client
 from confluence_processor.stack_config import load_config
-
-def check_create_opensearch_index(config):
-    """Check/create OpenSearch index using the function from os_index_creator."""
-    print("Checking OpenSearch index...")
-    domain_index = config["opensearch_index_name"]
-    check_create_index(domain_index)
-
 
 def reset_dynamodb_cache(config):
     """Reset the DynamoDB cache by deleting all items in the table."""
@@ -67,12 +60,13 @@ def main():
     # Load configuration
     # Only resolve the stack values this invocation uses
     needs = ((() if args.arn else ("step_function_arn",))
+             + (() if args.skip_index_check else ("opensearch_endpoint",))
              + (("processed_files_table",) if args.reset_cache else ()))
     config = load_config(needs=needs)
     
     # Check/create OpenSearch index unless skipped
     if not args.skip_index_check:
-        check_create_opensearch_index(config)
+        check_create_index(search_client(config), config["opensearch_index_name"])
     
     # Determine step function ARN
     step_function_arn = args.arn

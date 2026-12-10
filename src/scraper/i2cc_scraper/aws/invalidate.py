@@ -8,7 +8,8 @@ Serverless has no delete-by-query: the vectors are found by search, then deleted
 import logging
 import os
 import time
-from typing import Callable, Iterable, Optional
+from enum import IntEnum
+from typing import Callable, Collection, Iterable, Optional
 
 log = logging.getLogger('i2cc_scraper.aws')
 
@@ -21,6 +22,12 @@ DELETE_WINDOW = 5000
 VISIBILITY_DELAY = 75.0  # the classic Serverless vector collection refreshes about once a minute
 VERIFICATION_INTERVAL = 2.0
 INDEX_WRITE_FIELD = 'metadata.scraper-index-write-id'
+
+
+class Reconciliation(IntEnum):
+    VERIFIED = 0
+    WAITING = 1
+    NEEDS_REPAIR = 2
 
 
 def identity_query(file_ids: Iterable[str] = (), *, store_key: str = '', paths: dict[str, str]) -> dict:
@@ -60,33 +67,43 @@ class IngestInvalidator:
         self.check = check
 
     def invalidate(self, s3_uri: str, file_id: str) -> None:
+        if self.opensearch is not None and self.index_writes_table:
+            prefix = (os.getenv('SCRAPER_PREFIX') or 'i2cc-scraper').rstrip('/') + '/'
+            _, _, name = s3_uri.removeprefix('s3://').partition('/')
+            name = name.removeprefix('quarantine/')
+            if name.startswith(prefix):
+                store_key = '/'.join(name[len(prefix):].split('/', 2)[:2])
+                result = self.reconcile_writes(store_key, file_ids={file_id}, check=self.check)
+                if result is Reconciliation.WAITING:
+                    raise RuntimeError(f'Index write verification is pending for {s3_uri}')
+                if result is Reconciliation.NEEDS_REPAIR:
+                    raise RuntimeError(f'Index write verification needs repair for {s3_uri}')
+        self.invalidate_files({s3_uri: file_id})
+
+    def invalidate_files(self, files: dict[str, str], *, check: Callable[[], None] = lambda: None) -> None:
+        if not files:
+            return
         if self.opensearch is not None:
             deadline = time.monotonic() + 300
 
-            def check() -> None:
+            def check_deadline() -> None:
                 self.check()
+                check()
                 if time.monotonic() >= deadline:
                     raise TimeoutError('Timed out while clearing indexed chunks')
 
-            check()
-            if self.index_writes_table:
-                prefix = (os.getenv('SCRAPER_PREFIX') or 'i2cc-scraper').rstrip('/') + '/'
-                _, _, name = s3_uri.removeprefix('s3://').partition('/')
-                name = name.removeprefix('quarantine/')
-                if name.startswith(prefix):
-                    store_key = '/'.join(name[len(prefix):].split('/', 2)[:2])
-                    if next(iter(self.reconcile_writes(store_key, file_id=file_id, check=check)), None) is not None:
-                        raise RuntimeError(f'Index write verification is pending for {s3_uri}')
+            check_deadline()
             paths = self.exact_paths()
-            query = identity_query((file_id,), paths=paths)
+            query = identity_query(files.values(), paths=paths)
             removed = 0
-            while (batch := self.delete_visible(query, check=check)) == DELETE_WINDOW:
+            while (batch := self.delete_visible(query, check=check_deadline)) == DELETE_WINDOW:
                 removed += batch
-                wait_for_visibility(VISIBILITY_DELAY, check=check)
+                wait_for_visibility(VISIBILITY_DELAY, check=check_deadline)
             removed += batch
             if removed:
-                log.info('Removed %d indexed chunks of %s', removed, s3_uri)
-        self.clear_processed((s3_uri,), check=self.check)
+                log.info('Removed %d indexed chunks from %d files', removed, len(files))
+        self.check()
+        self.clear_processed(files, check=check)
 
     def has_index_writes(self, store_key: str, *, check: Callable[[], None]) -> bool:
         if not self.index_writes_table:
@@ -98,60 +115,98 @@ class IngestInvalidator:
         )
         return bool(response.get('Items'))
 
+    def index_history_rebuilt(self, *, check: Callable[[], None]) -> bool:
+        from .index_generation import has_rebuild_evidence
+
+        return bool(self.index_writes_table and has_rebuild_evidence(self.opensearch, self.index, check=check))
+
     def reconcile_writes(self, store_key: str, *, check: Callable[[], None],
-                         file_id: str | None = None) -> Iterable[float]:
-        if not self.index_writes_table:
-            return
+                         file_ids: Collection[str] | None = None) -> Reconciliation:
+        outcome = Reconciliation.VERIFIED
+        if not self.index_writes_table or (file_ids is not None and not file_ids):
+            return outcome
+        check()
         pages = self.dynamodb.get_paginator('query').paginate(
             TableName=self.index_writes_table, ConsistentRead=True,
             KeyConditionExpression='source_key = :source', ExpressionAttributeValues={':source': {'S': store_key}},
         )
         for page in pages:
+            check()
             for entry in page.get('Items', []):
-                if file_id is None or file_id in (entry['file_id']['S'], entry.get('parent_file_id', {}).get('S')):
-                    yield from self._reconcile_write(
-                        {'source_key': entry['source_key'], 'write_id': entry['write_id']}, check=check,
-                    )
+                if file_ids is None or (entry['file_id']['S'] in file_ids
+                                        or entry.get('parent_file_id', {}).get('S') in file_ids):
+                    outcome = max(outcome, self._reconcile_write(entry, check=check))
+        return outcome
 
-    def _reconcile_write(self, key, *, check):
+    def _reconcile_write(self, entry, *, check):
         from opensearchpy.exceptions import NotFoundError
 
-        while True:
-            check()
-            entry = self.dynamodb.get_item(TableName=self.index_writes_table, Key=key, ConsistentRead=True).get('Item')
-            if not entry:
-                return
+        key = {attribute: entry[attribute] for attribute in ('source_key', 'write_id')}
+        check()
+        if entry.get('prepared', {}).get('BOOL') and 'dispatched_at' not in entry:
             try:
-                ids = self._observe_write(entry)
-            except NotFoundError as exc:
-                if exc.error != 'index_not_found_exception':
-                    raise
-                ids = None
-            if ids is not None:
-                break
-            yield VERIFICATION_INTERVAL
-
-        if ids and not entry.get('observed', {}).get('BOOL'):
-            check()
-            try:
-                # Preserve the proof that every write was observed even if deletion loses its response.
-                self.dynamodb.update_item(
-                    TableName=self.index_writes_table, Key=key, ConditionExpression='attribute_exists(write_id)',
-                    UpdateExpression='SET accepted_ids = :ids, observed = :yes',
-                    ExpressionAttributeValues={':ids': {'L': [{'S': ident} for ident in ids]}, ':yes': {'BOOL': True}},
+                self.dynamodb.delete_item(
+                    TableName=self.index_writes_table, Key=key,
+                    ConditionExpression='prepared = :yes AND attribute_not_exists(dispatched_at)',
+                    ExpressionAttributeValues={':yes': {'BOOL': True}},
                 )
             except self.dynamodb.exceptions.ConditionalCheckFailedException:
-                return
+                return Reconciliation.WAITING
+            return Reconciliation.VERIFIED
+
+        try:
+            ids = self._observe_write(entry)
+        except NotFoundError as exc:
+            if exc.error != 'index_not_found_exception':
+                raise
+            ids = None
+        if ids is None:
+            return self._unobserved_write(entry, key, check=check)
+        if ids and not entry.get('observed', {}).get('BOOL'):
+            # Preserve proof of visibility before issuing a deletion that can lose its response.
+            if not self._update_write(key, 'SET accepted_ids = :ids, observed = :yes',
+                                      {':ids': {'L': [{'S': ident} for ident in ids]}, ':yes': {'BOOL': True}}, check):
+                return Reconciliation.VERIFIED
         if ids:
-            check()
-            self._delete_ids(ids)
-            query = {'ids': {'values': ids}}
-            check()
-            while self.search_ids(query):
-                yield VERIFICATION_INTERVAL
+            acknowledged = entry.get('delete_acknowledged', {}).get('BOOL')
+            if not acknowledged:
                 check()
+                self._delete_ids(ids)
+            check()
+            if self.search_ids({'ids': {'values': ids}}):
+                if not acknowledged and not self._update_write(
+                    key, 'SET delete_acknowledged = :yes', {':yes': {'BOOL': True}}, check,
+                ):
+                    return Reconciliation.VERIFIED
+                return Reconciliation.WAITING
         check()
         self.dynamodb.delete_item(TableName=self.index_writes_table, Key=key)
+        return Reconciliation.VERIFIED
+
+    def _unobserved_write(self, entry, key, *, check):
+        if 'accepted_ids' in entry:
+            return Reconciliation.WAITING
+        now = int(time.time())
+        since = entry.get('dispatched_at') or entry.get('unknown_since')
+        if since is not None:
+            if now >= int(since['N']) + VISIBILITY_DELAY:
+                return Reconciliation.NEEDS_REPAIR
+            return Reconciliation.WAITING
+        if not self._update_write(key, 'SET unknown_since = if_not_exists(unknown_since, :now)',
+                                  {':now': {'N': str(now)}}, check):
+            return Reconciliation.VERIFIED
+        return Reconciliation.WAITING
+
+    def _update_write(self, key, expression, values, check) -> bool:
+        check()
+        try:
+            self.dynamodb.update_item(
+                TableName=self.index_writes_table, Key=key, ConditionExpression='attribute_exists(write_id)',
+                UpdateExpression=expression, ExpressionAttributeValues=values,
+            )
+        except self.dynamodb.exceptions.ConditionalCheckFailedException:
+            return False
+        return True
 
     def _observe_write(self, entry):
         if 'accepted_ids' in entry:
@@ -161,11 +216,12 @@ class IngestInvalidator:
             if set(self.search_ids({'ids': {'values': ids}}, size=len(ids))) == set(ids):
                 return ids
             return None
-        expected = int(entry['expected']['N'])
+        expected = int(entry['expected']['N']) - len(entry.get('rejected_actions', {}).get('M', {}))
         field = self.exact_paths((INDEX_WRITE_FIELD,)).get(INDEX_WRITE_FIELD)
-        if field:
+        if field and expected > 0:
             ids = self.search_ids({'term': {field: entry['write_id']['S']}}, size=expected + 1)
-            if len(ids) == expected:
+            acknowledged = {value['S'] for value in entry.get('acknowledged_ids', {}).get('L', [])}
+            if len(ids) == expected and acknowledged.issubset(ids):
                 return ids
         return None
 

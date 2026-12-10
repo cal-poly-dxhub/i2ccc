@@ -48,7 +48,9 @@ CHANGED = ('new', 'updated')
 STORED = (*CHANGED, 'unchanged')
 MESSAGE_LIMIT = 500
 INGESTION_REVISION = 'ingestion_revision'
-STORAGE_IDENTITY_FIELDS = ('store_key', 'ingest_identity_since_creation', 'index_journal_since_creation', 'source_scope_safe')
+PUBLISHED_INDEXABLE_CONTENT = 'published_indexable_content'
+STORAGE_IDENTITY_FIELDS = ('store_key', 'ingest_identity_since_creation', 'index_journal_since_creation',
+                           'source_scope_safe', PUBLISHED_INDEXABLE_CONTENT)
 INGESTION_CONTENT_REVISION = 'ingestion_content_revision'
 
 
@@ -238,6 +240,7 @@ class DocumentsStore:
             tracking = {'tracked_with_ingest_ids': True}
             if os.environ.get('INDEX_WRITES_TABLE'):
                 tracking['tracked_with_index_journal'] = True
+                tracking[PUBLISHED_INDEXABLE_CONTENT] = ('if_not_exists', False)
             self._update(url, tracking, condition='run_id = :owner',
                          values={':owner': sets['run_id']})
         return True
@@ -437,12 +440,14 @@ class DocumentsProgress:
         if result.get('files') or result.get('type'):
             sets['item_type'] = item_type(result.get('type', ''), url, result.get('files'))
         store_key = result.get('key')
-        if (not failed and result.get('status') in STORED and store_key
-                and store_key in (keys := store_keys_for_url(url))):
-            sets['store_key'] = store_key
-            sets['ingest_identity_since_creation'] = result.get('ingest_identity_since_creation') is True
-            sets['index_journal_since_creation'] = result.get('index_journal_since_creation') is True
-            sets['source_scope_safe'] = keys == (store_key,)
+        if not failed and result.get('status') in STORED:
+            if store_key or result.get('files') or result.get('content_sha256'):
+                sets[PUBLISHED_INDEXABLE_CONTENT] = True
+            if store_key and store_key in (keys := store_keys_for_url(url)):
+                sets['store_key'] = store_key
+                sets['ingest_identity_since_creation'] = result.get('ingest_identity_since_creation') is True
+                sets['index_journal_since_creation'] = result.get('index_journal_since_creation') is True
+                sets['source_scope_safe'] = keys == (store_key,)
         if result.get('content_sha256'):           # what is stored now, and its marker (if any)
             sets['content_sha256'] = result['content_sha256']
             if result.get('source_version'):
