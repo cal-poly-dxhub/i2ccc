@@ -1,6 +1,7 @@
+import hashlib
 import re
 from typing import Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urldefrag, urlparse
 
 YOUTUBE = 'youtube'
 PANOPTO = 'panopto'
@@ -139,3 +140,27 @@ def _classify_google(domain: str, path: str, query: dict) -> Optional[str]:
     if path in ('/open', '/uc', '/folderview', '/embeddedfolderview') and query.get('id'):
         return GOOGLE_DRIVE
     return None  # My Drive, shared-with-me, ...
+
+def url_key(url: str) -> str:
+    """Normalized form for deciding whether two URLs are the same thing, used for crawl()'s
+    `found` set. Videos/Drive files: their identity (asset_id), whatever the link looks like.
+    Anything else: lowercase scheme/host, no 'www.', no trailing slash, no fragment."""
+    identity = asset_id(url)
+    if identity:
+        return identity
+    parsed = urlparse(urldefrag(url)[0])
+    path = parsed.path.rstrip('/') or '/'
+    query = f'?{parsed.query}' if parsed.query else ''
+    return f'{parsed.scheme.lower()}://{get_domain(url)}{path}{query}'
+
+
+
+def possible_storage_keys(url: str) -> tuple[str, ...]:
+    """Identities to fence when creating a dashboard row before inspecting its content."""
+    identity = url_key(url)
+    if identity.startswith(('youtube:', 'panopto:', 'google_drive:')):
+        return (identity.replace(':', '/', 1),)
+    digest = hashlib.sha1(identity.encode()).hexdigest()[:16]
+    if classify_url(url) == FILE:
+        return (f'files/{digest}',)
+    return f'pages/{digest}', f'files/{digest}'

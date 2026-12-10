@@ -44,7 +44,7 @@ from .netguard import (  # noqa: F401  (UnsafeURLError re-exported)
     GuardedAdapter, UnsafeURLError, domain_allowed, validate_start_url)
 from .url_classifier import (  # asset types re-exported for callers using scraper.YOUTUBE etc.
     FILE, GOOGLE_DRIVE, PANOPTO, YOUTUBE, asset_id, classify_url, extension_for_mime,  # noqa: F401
-    get_domain, is_youtube_host)
+    get_domain, url_key, is_youtube_host)
 
 # HTTP statuses retried as temporary failures (see Config.retries).
 RETRY_STATUSES = (429, 500, 502, 503, 504)
@@ -677,19 +677,6 @@ def _clean_text(text: str) -> str:
 # =============================================================================================
 # URL helpers
 # =============================================================================================
-
-def url_key(url: str) -> str:
-    """Normalized form for deciding whether two URLs are the same thing, used for crawl()'s
-    `found` set. Videos/Drive files: their identity (asset_id), whatever the link looks like.
-    Anything else: lowercase scheme/host, no 'www.', no trailing slash, no fragment."""
-    identity = asset_id(url)
-    if identity:
-        return identity
-    parsed = urlparse(urldefrag(url)[0])
-    path = parsed.path.rstrip('/') or '/'
-    query = f'?{parsed.query}' if parsed.query else ''
-    return f'{parsed.scheme.lower()}://{get_domain(url)}{path}{query}'
-
 
 def _domain_allowed(url: str, allowed_domains: set[str]) -> bool:
     return domain_allowed(get_domain(url), allowed_domains)
