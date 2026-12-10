@@ -129,6 +129,7 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
             'SCRAPER_PREFIX': 'custom/scraper/',
             'LOCK_TABLE': stack.resolve(ingest.lock_table.table_name),
             'DELETIONS_TABLE': stack.resolve(admin.deletions_table.table_name),
+            'DELETION_QUEUE_INDEX': 'queued_deletions',
         }},
     })
     template.has_resource_properties('AWS::Lambda::EventSourceMapping', {
@@ -138,6 +139,12 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
     template.has_resource_properties('AWS::DynamoDB::Table', {
         'KeySchema': [{'AttributeName': 'operation_id', 'KeyType': 'HASH'}],
         'StreamSpecification': {'StreamViewType': 'KEYS_ONLY'},
+        'GlobalSecondaryIndexes': [{
+            'IndexName': 'queued_deletions',
+            'KeySchema': [{'AttributeName': 'status', 'KeyType': 'HASH'},
+                          {'AttributeName': 'deadline', 'KeyType': 'RANGE'}],
+            'Projection': {'ProjectionType': 'KEYS_ONLY'},
+        }],
     })
     lock_table_name = stack.resolve(ingest.lock_table.table_name)
     text_lambda = next(resource['Properties'] for name, resource in resources.items()
@@ -161,6 +168,7 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
                                   if resource['Type'] == 'AWS::IAM::Policy' and 'DocumentDeletionWorker' in key})
     assert 'quarantine/custom/scraper/' in worker_policies and '/data/' not in worker_policies
     assert 'custom/scraper/pages/*.metadata.json' in worker_policies
+    assert '/index/queued_deletions' in worker_policies and 'dynamodb:Query' in worker_policies
     processed_policy = [statement for key, policy in resources.items()
                         if policy['Type'] == 'AWS::IAM::Policy' and 'DocumentDeletionWorker' in key
                         for statement in policy['Properties']['PolicyDocument']['Statement']

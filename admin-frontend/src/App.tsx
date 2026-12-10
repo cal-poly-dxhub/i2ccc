@@ -161,7 +161,7 @@ function SourcesSkeleton() {
             <th scope="col" className="px-5 py-3 font-semibold">Source</th>
             <th scope="col" className="w-[7.5rem] px-5 py-3 font-semibold">Type</th>
             <th scope="col" className="w-[7.5rem] px-5 py-3 font-semibold">Added</th>
-            <th scope="col" className="w-[15rem] px-5 py-3 font-semibold">Status</th>
+            <th scope="col" className="w-[17rem] px-5 py-3 font-semibold">Status</th>
           </tr>
         </thead>
         <tbody>

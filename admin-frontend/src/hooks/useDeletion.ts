@@ -65,9 +65,12 @@ function unconfirmedJob(id: string, target: DeleteTarget): Job {
 }
 
 function deletionResult(operation: DeletionOperation, target: DeleteTarget): DeletionMember | undefined {
+  if (target.includeDescendants && !operation.includeDescendants) return;
+  if (operation.includeDescendants && !operation.url) return;
   if (operation.items) return operation.items.find((member) => key(member) === key(target));
   if (operation.url !== undefined && key({ url: operation.url, rootUrl: operation.rootUrl }) !== key(target)) return;
-  return { url: target.url, rootUrl: target.rootUrl, status: operation.status, message: operation.message };
+  return { url: target.url, rootUrl: target.rootUrl, status: operation.status,
+    message: operation.message, progress: operation.progress };
 }
 
 function outcomeNotice(results: readonly Pick<Deletion, 'status' | 'message'>[], title?: string): Notice {
@@ -182,7 +185,8 @@ export function useDeletion(
       }
       if (stopped || sending.current.has(id)) return;
       const next = new Map(latest.current);
-      const acknowledged = draft && operation?.items && members.every((job) => deletionResult(operation, job.target));
+      const acknowledged = draft && operation && (operation.items || operation.includeDescendants) &&
+        members.every((job) => deletionResult(operation, job.target));
       if (draft && requests.get(draft)?.targets && (acknowledged || missing)) {
         if (acknowledged) requests.delete(draft);
         else requests.set(draft, { id });
@@ -214,11 +218,14 @@ export function useDeletion(
             next.set(slot, { ...current, checkFailed: true });
             changed = true;
           }
-        } else if (current.checkFailed || member.status !== current.status || member.message !== current.message) {
+        } else if (current.checkFailed || member.status !== current.status || member.message !== current.message ||
+            member.progress?.phase !== current.progress?.phase || member.progress?.removed !== current.progress?.removed ||
+            member.progress?.total !== current.progress?.total) {
           next.set(slot, {
             id: member.existingOperationId ?? id,
             status: member.existingOperationId ? 'queued' : member.status,
             message: member.existingOperationId ? undefined : member.message,
+            progress: member.existingOperationId ? undefined : member.progress,
             target: current.target,
           });
           changed = true;
@@ -262,10 +269,12 @@ export function useDeletion(
 
   const prepareDelete = useCallback((targets: DeleteTarget[]) => {
     const title = targets.length === 1 ? targets[0].title : undefined;
+    const branch = targets.length === 1 && targets[0].includeDescendants;
     const chunks: { chunk: DeleteTarget[]; fingerprint: string; id: string }[] = [];
     for (let start = 0; start < targets.length; start += api.MAX_DELETE_ITEMS) {
       const chunk = targets.slice(start, start + api.MAX_DELETE_ITEMS);
-      const fingerprint = JSON.stringify(chunk.map((target) => [target.rootUrl, target.url, target.addedAt]));
+      const fingerprint = JSON.stringify(chunk.map((target) =>
+        branch ? [target.rootUrl, target.url, target.addedAt, true] : [target.rootUrl, target.url, target.addedAt]));
       const id = requests.get(fingerprint)?.id ?? window.crypto.randomUUID();
       chunks.push({ chunk, fingerprint, id });
     }
@@ -283,13 +292,15 @@ export function useDeletion(
         saveRequests(requests);
         sending.current.add(id);
         try {
-          const operation = await api.deleteDocuments(chunk, id);
-          const items = operation.items;
+          const operation = await (branch ? api.deleteBranch(chunk[0], id) : api.deleteDocuments(chunk, id));
           const results = chunk.flatMap((target) => {
             const result = deletionResult(operation, target);
             return result ? [{ target, result }] : [];
           });
-          if (operation.id !== id || !items || items.length !== chunk.length || results.length !== chunk.length) {
+          const validScope = branch
+            ? operation.includeDescendants && operation.url && !operation.items
+            : operation.items?.length === chunk.length && !operation.includeDescendants;
+          if (operation.id !== id || !validScope || results.length !== chunk.length) {
             throw new Error('The server did not confirm every selected document.');
           }
           const next = new Map(latest.current);
@@ -305,11 +316,13 @@ export function useDeletion(
               id: jobId, target,
               status: result.existingOperationId ? 'queued' : result.status,
               message: result.existingOperationId ? undefined : result.message,
+              progress: result.existingOperationId ? undefined : result.progress,
             });
           }
           update(next);
           requests.delete(fingerprint);
-          outcomes.push(...items.filter((item) => !deletionPending(item) && !item.existingOperationId));
+          outcomes.push(...results.map(({ result }) => result)
+            .filter((item) => !deletionPending(item) && !item.existingOperationId));
           callbacks.current.refresh();
         } catch (error) {
           if (error instanceof api.ApiError && [400, 403, 404, 409, 422].includes(error.status)) {

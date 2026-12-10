@@ -35,6 +35,8 @@ from aws_cdk import aws_stepfunctions as sfn
 from aws_cdk import aws_stepfunctions_tasks as tasks
 from constructs import Construct
 
+from .admin_api import DELETION_QUEUE_INDEX
+
 
 class _RunItemsReader(sfn.S3JsonItemReader):
     """The dynamic key always resolves to a run's plan, never an arbitrary bucket object."""
@@ -269,6 +271,7 @@ class ScraperPipeline(Construct):
                 raise ValueError("Document deletion requires the shared writer lock table")
             worker = function("DocumentDeletionWorker", "delete", 1024, reserved_concurrent_executions=1)
             worker.add_environment("DELETIONS_TABLE", deletions_table.table_name)
+            worker.add_environment("DELETION_QUEUE_INDEX", DELETION_QUEUE_INDEX)
             worker.add_event_source(lambda_events.DynamoEventSource(
                 deletions_table, starting_position=lambda_.StartingPosition.TRIM_HORIZON,
                 batch_size=1, retry_attempts=2, max_record_age=Duration.hours(1),
@@ -276,6 +279,9 @@ class ScraperPipeline(Construct):
             ))
             worker.add_to_role_policy(iam.PolicyStatement(
                 actions=["dynamodb:GetItem", "dynamodb:UpdateItem"], resources=[deletions_table.table_arn],
+            ))
+            worker.add_to_role_policy(iam.PolicyStatement(
+                actions=["dynamodb:Query"], resources=[f"{deletions_table.table_arn}/index/{DELETION_QUEUE_INDEX}"],
             ))
             worker.add_to_role_policy(iam.PolicyStatement(
                 actions=["dynamodb:GetItem", "dynamodb:Scan", "dynamodb:UpdateItem", "dynamodb:DeleteItem"],

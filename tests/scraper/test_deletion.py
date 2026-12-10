@@ -561,8 +561,10 @@ def test_failed_crawl_with_partial_upload_cleans_up_by_file_id(deletion):
     put(store, name)
     cached(name)
     search.docs['chunk'] = {'type': 'pdf', 'metadata.scraper-file-id': file_id(name)}
-    row = {'item_url': url, 'item_type': 'pdf', 'item_status': 'crawl_failed', 'tracked_with_ingest_ids': True}
+    row = {'item_url': url, 'item_type': 'pdf', 'item_status': 'crawl_failed', 'tracked_with_ingest_ids': True,
+           'error_reason': 'fetch_error', 'updated_at': '2025-01-01T00:00:00Z'}
     assert run(row) == key
+    assert search.sleeps
     assert not search.docs and not store._objects_under(key)
     assert not index.processed_uris([f's3://{store.bucket}/'], check=lambda: None)
 

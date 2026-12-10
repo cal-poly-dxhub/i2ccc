@@ -8,7 +8,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 import logging
 from time import sleep, time
-from typing import Any, Annotated
+from typing import Any, Annotated, Literal
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
 from datetime import datetime, UTC
@@ -64,6 +64,7 @@ MAX_DELETE_ITEMS = 25
 DELETE_NOT_FOUND = "This crawl document was not found."
 DELETE_CHANGED = "The document changed since it was displayed. Refresh and try again."
 DELETE_STOPPED = "Deletion stopped before it could be verified. Try again."
+DELETE_QUEUE_BUSY = "An ingestion or parent deletion is in progress. Try again when it finishes."
 
 # TODO: build from the ALLOWED_ORIGINS environment variable
 cors_config = CORSConfig(allow_origin="*")
@@ -440,6 +441,11 @@ class GroupDeleteRequest(BaseModel):
         return items
 
 
+class BranchDeleteRequest(DeleteRequest):
+    include_descendants: Literal[True]
+    request_id: uuid.UUID
+
+
 def deletion_active(row: dict) -> bool:
     return (row.get("delete_status", {}).get("S") in DELETE_ACTIVE
             and int(row.get("delete_deadline", {}).get("N", "0")) > int(time()))
@@ -453,6 +459,8 @@ def operation_get(operation_id: str) -> dict:
 def operation_response(operation: dict) -> dict:
     result = {field: operation[field]["S"] for field in ("operation_id", "url", "root_url", "status", "message")
               if field in operation}
+    if "branch_generation" in operation:
+        result["include_descendants"] = True
     expired = result["status"] in DELETE_ACTIVE and int(operation["deadline"]["N"]) <= int(time())
     if "url" not in operation:
         result["items"] = []
@@ -468,6 +476,10 @@ def operation_response(operation: dict) -> dict:
             result["status"] = "deleted" if statuses == {"deleted"} else "delete_failed"
     elif expired:
         result.update(status="delete_failed", message=DELETE_STOPPED)
+    if result["status"] == "deleting" and (progress := operation.get("progress", {}).get("M")):
+        result["progress"] = {"phase": progress["phase"]["S"]}
+        if "total" in progress:
+            result["progress"].update(total=int(progress["total"]["N"]), removed=int(progress["removed"]["N"]))
     return result
 
 
@@ -513,6 +525,18 @@ def put_operation(operation: dict) -> dict:
                     "ConditionExpression": "attribute_not_exists(operation_id)"}}
 
 
+def deletion_queue_condition() -> dict:
+    return {"ConditionCheck": {"TableName": LOCK_TABLE, "Key": {"PK": {"S": LOCK_KEY}},
+                               "ConditionExpression": "attribute_not_exists(execution_arn) AND "
+                                                      "(attribute_not_exists(branch_delete) OR expires_at <= :now)",
+                               "ExpressionAttributeValues": {":now": {"N": str(int(time()))}}}}
+
+
+def deletion_queue_busy(exc) -> bool:
+    reasons = exc.response.get("CancellationReasons", [])
+    return bool(reasons and reasons[0].get("Code") == "ConditionalCheckFailed")
+
+
 def delete_operation(operation_id: str) -> dict:
     now = int(time())
     return {"operation_id": {"S": operation_id}, "status": {"S": "queued"},
@@ -539,9 +563,11 @@ def request_single_delete(request: DeleteRequest):
     if request.root_url is not None:
         operation["root_url"] = {"S": request.root_url}
     try:
-        ddb.transact_write_items(TransactItems=[reserve_document(request.url, row, operation),
+        ddb.transact_write_items(TransactItems=[deletion_queue_condition(), reserve_document(request.url, row, operation),
                                                  put_operation(operation)])
-    except ddb.exceptions.TransactionCanceledException:
+    except ddb.exceptions.TransactionCanceledException as exc:
+        if deletion_queue_busy(exc):
+            return {"message": DELETE_QUEUE_BUSY}, 409
         latest = ddb.get_item(TableName=DOCUMENTS_TABLE, Key=key, ConsistentRead=True).get("Item", {})
         if deletion_active(latest) and delete_generation(latest) == delete_generation(row):
             return {"operation_id": latest["delete_operation_id"]["S"], "status": latest["delete_status"]["S"]}, 202
@@ -570,9 +596,42 @@ def group_delete_member(request: DeleteRequest, before: dict, current: dict) -> 
     return {**member, "status": {"S": "delete_failed"}, "message": {"S": message}}
 
 
-def replay_group_delete(operation: dict, request_hash: str):
+def replay_delete(operation: dict, request_hash: str):
     if operation.get("request_hash") != {"S": request_hash}:
         return {"message": "This request ID has already been used for a different selection."}, 409
+    return operation_response(operation), 202
+
+
+def request_branch_delete(request: BranchDeleteRequest):
+    operation_id = str(request.request_id)
+    request_hash = delete_hash(request.model_dump(exclude={"request_id"}, exclude_none=True))
+    if saved := operation_get(operation_id):
+        return replay_delete(saved, request_hash)
+    row = ddb.get_item(TableName=DOCUMENTS_TABLE, Key={"item_url": {"S": request.url}},
+                       ConsistentRead=True).get("Item", {})
+    if error := delete_snapshot_error(request, row):
+        message, code = error
+        return {"message": message}, code
+    if deletion_active(row) or row.get("item_status") == {"S": CRAWL_IN_PROGRESS}:
+        return {"message": "This item is being crawled or deleted. Try again when it finishes."}, 409
+
+    operation = delete_operation(operation_id)
+    # Only the parent is reserved at submission. The worker discovers its descendants
+    # under the writer lock, independent of the dashboard's pagination.
+    operation.update(url={"S": request.url}, branch_generation={"M": delete_generation(row)},
+                     request_hash={"S": request_hash})
+    if request.root_url is not None:
+        operation["root_url"] = {"S": request.root_url}
+    try:
+        ddb.transact_write_items(TransactItems=[deletion_queue_condition(), reserve_document(request.url, row, operation),
+                                                 put_operation(operation)])
+    except ddb.exceptions.TransactionCanceledException as exc:
+        if saved := operation_get(operation_id):
+            return replay_delete(saved, request_hash)
+        if deletion_queue_busy(exc):
+            return {"message": DELETE_QUEUE_BUSY}, 409
+        return {"message": "The parent changed before deletion started. Refresh and try again."}, 409
+    audit("delete_branch", "queued", url=request.url, root_url=request.root_url, operation_id=operation_id)
     return operation_response(operation), 202
 
 
@@ -580,7 +639,7 @@ def request_group_delete(request: GroupDeleteRequest):
     operation_id = str(request.request_id or uuid.uuid4())
     request_hash = delete_hash([item.model_dump(exclude_none=True) for item in request.items])
     if request.request_id and (saved := operation_get(operation_id)):
-        return replay_group_delete(saved, request_hash)
+        return replay_delete(saved, request_hash)
 
     urls = [item.url for item in request.items]
     projection = ", ".join(("item_url", *DELETE_GENERATION, *DELETE_FIELDS))
@@ -595,10 +654,12 @@ def request_group_delete(request: GroupDeleteRequest):
         operation["members"] = {"L": [{"M": member} for member in members]}
         operation["status"] = {"S": "queued" if reservations else "delete_failed"}
         try:
-            ddb.transact_write_items(TransactItems=[put_operation(operation), *reservations])
+            ddb.transact_write_items(TransactItems=[deletion_queue_condition(), put_operation(operation), *reservations])
         except ddb.exceptions.TransactionCanceledException as exc:
             if saved := operation_get(operation_id):
-                return replay_group_delete(saved, request_hash)
+                return replay_delete(saved, request_hash)
+            if deletion_queue_busy(exc):
+                return {"message": DELETE_QUEUE_BUSY}, 409
             if any(reason.get("Code") not in (None, "None", "ConditionalCheckFailed", "TransactionConflict")
                    for reason in exc.response.get("CancellationReasons", [])):
                 raise
@@ -612,8 +673,10 @@ def request_group_delete(request: GroupDeleteRequest):
 
 
 @app.post("/sources/delete")
-def request_delete(request: Annotated[DeleteRequest | GroupDeleteRequest, Body()]):
+def request_delete(request: Annotated[BranchDeleteRequest | DeleteRequest | GroupDeleteRequest, Body()]):
     """Reserve the selected documents atomically with their operation record."""
+    if isinstance(request, BranchDeleteRequest):
+        return request_branch_delete(request)
     if isinstance(request, GroupDeleteRequest):
         return request_group_delete(request)
     return request_single_delete(request)
