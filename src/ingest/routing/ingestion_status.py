@@ -1,5 +1,6 @@
 from copy import deepcopy
 import hashlib
+import logging
 import os
 import time
 from datetime import datetime, timezone
@@ -10,6 +11,8 @@ from boto3.dynamodb.conditions import Key
 from shared_utils.ingest_helpers import INDEXING_PROCESSORS
 from deletion_gate import idle_expression, item_id
 
+logger = logging.getLogger(__name__)
+
 RETENTION_SECONDS = 30 * 86400
 ROOT_VERSION = "ingestion_revision"
 ROW_FIELDS = ("list_key", "root_url", "run_id", "crawl_ts", "updated_at", "item_status",
@@ -18,6 +21,7 @@ CONTENT_REVISION = "ingestion_content_revision"
 ROOT_FIELDS = (*ROW_FIELDS, ROOT_VERSION, CONTENT_REVISION)
 FEED = "completions"
 HEAD = "HEAD"
+FINALIZATIONS = "pending-finalizations"
 PENDING = "in_progress"
 COMPLETE = "completed"
 FAILED = "failed"
@@ -202,15 +206,18 @@ class IngestionStatus:
         self.finish(root_key)
 
     def finish(self, key, terminal_error=None):
+        """Return whether the outcome is settled or a different root state takes precedence."""
         for attempt in range(16):
             root = self.get(key)
-            if not root or root.get("finalized") or (root["remaining"] and not terminal_error):
-                return
+            if not root or root.get("finalized"):
+                return True
+            if root["remaining"] and not terminal_error:
+                return False
             execution = key["pk"]
             current = self.document(root["url"]) or {}
             if (current.get("list_key") != "ROOT" or current.get("ingestion_execution") != execution
                     or current.get("ingestion_status") != PENDING):
-                return
+                return True
             current_snapshot = snapshot(current, ROOT_FIELDS)
             stale = current_snapshot != root["snapshot"]
             complete = not terminal_error and not stale and not root["failed"]
@@ -224,8 +231,8 @@ class IngestionStatus:
             update = ("SET ingestion_status = :status, ingestion_snapshot = :snapshot, "
                       "ingestion_display_revision = :revision")
             if not complete:
-                error = ("Source content changed during ingestion." if stale else
-                         terminal_error or root.get("blocked_error") or "One or more documents could not be indexed.")
+                error = terminal_error or ("Source content changed during ingestion." if stale else
+                                           root.get("blocked_error") or "One or more documents could not be indexed.")
                 condition["ExpressionAttributeValues"][":error"] = error
                 update += ", ingestion_error = :error"
             actions = [
@@ -254,23 +261,54 @@ class IngestionStatus:
                                       "expires_at": expires_at()}}},
                 ))
             if self.transact(*actions):
-                return
+                return True
             if self.deleting_root(root["url"]) or (complete and self.get(tracker_key(execution, "ENDED"))):
-                return
+                return False
             time.sleep(0.025 * (attempt + 1))
         raise RuntimeError(f"Could not finalize ingestion status for {root['url']}")
 
     def end(self, execution, status):
-        self.tracker.put_item(Item={**tracker_key(execution, "ENDED"), "expires_at": expires_at()})
-        for root in self.entries(execution, "ROOT#"):
-            self.finish(tracker_key(execution, root["sk"]),
-                        f"Ingestion {status.lower().replace('_', ' ')} before all documents were indexed."
-                        if status != "SUCCEEDED" else "Ingestion ended before all documents were indexed.")
+        ended = tracker_key(execution, "ENDED")
+        pending = tracker_key(FINALIZATIONS, execution)
+        outcome = {"terminal_status": status, "expires_at": expires_at()}
+        job = {**pending, **outcome}
+        if not self.transact(
+            {"Put": {"TableName": self.tracker.name, "Item": {**ended, **outcome},
+                     "ConditionExpression": "attribute_not_exists(terminal_status)"}},
+            {"Put": {"TableName": self.tracker.name, "Item": job}},
+        ):
+            if not (self.get(ended) or {}).get("terminal_status"):
+                raise RuntimeError(f"Could not record terminal ingestion status for {execution}")
+            job = self.get(pending)
+        if job:
+            self.finish_execution(job)
 
-    def entries(self, execution, prefix):
-        params = {"KeyConditionExpression": Key("pk").eq(execution) & Key("sk").begins_with(prefix),
-                  "ConsistentRead": True}
-        for page in self.client.get_paginator("query").paginate(TableName=self.tracker.name, **params):
+    def finish_execution(self, job):
+        execution = job["sk"]
+        status = job["terminal_status"]
+        error = (f"Ingestion {status.lower().replace('_', ' ')} before all documents were indexed."
+                 if status != "SUCCEEDED" else "Ingestion ended before all documents were indexed.")
+        settled = True
+        for root in self.entries(execution, "ROOT#"):
+            if not root.get("finalized") and not self.finish(tracker_key(execution, root["sk"]), error):
+                settled = False
+        if settled:
+            self.tracker.delete_item(Key=tracker_key(FINALIZATIONS, execution))
+
+    def reconcile(self):
+        for job in self.entries(FINALIZATIONS):
+            try:
+                self.finish_execution(job)
+            except Exception:
+                logger.exception("Could not reconcile ingestion status for %s", job["sk"])
+
+    def entries(self, scope, prefix=None):
+        condition = Key("pk").eq(scope)
+        if prefix is not None:
+            condition &= Key("sk").begins_with(prefix)
+        for page in self.client.get_paginator("query").paginate(
+            TableName=self.tracker.name, KeyConditionExpression=condition, ConsistentRead=True,
+        ):
             yield from page["Items"]
 
 
@@ -283,6 +321,9 @@ def handler(event, context):
     if not os.environ.get("DOCUMENTS_TABLE"):
         return
     status = IngestionStatus()
+    if event.get("reconcile"):
+        status.reconcile()
+        return
     if "detail" in event:
         detail = event["detail"]
         status.end(detail["executionArn"], detail["status"])

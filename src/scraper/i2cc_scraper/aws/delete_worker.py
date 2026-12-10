@@ -193,6 +193,12 @@ class StorageLease:
 
 
 @dataclass
+class WriterCheck:
+    lease: StorageLease
+    after_routing: bool
+
+
+@dataclass
 class DeletionProgress:
     publish: Callable[[str, int | None, int], None]
     clock: Callable[[], float]
@@ -573,9 +579,10 @@ class DeleteWorker:
             self.ddb.transact_write_items(TransactItems=[{'Update': hold}, *updates])
             lease.armed.update(batch)
 
-    def active_conflicts(self, lease):
+    def active_conflicts(self, leases: list[StorageLease], context) -> list[bool]:
         now = int(self.clock())
-        subject = lease.key['PK']['S']
+        subjects = {lease.key['PK']['S']: lease for lease in leases}
+        conflicting = set()
         pages = self.ddb.get_paginator('scan').paginate(
             TableName=self.locks, ConsistentRead=True,
             ProjectionExpression='PK, writer_subjects, writer_ancestors, writer_identities, '
@@ -585,23 +592,28 @@ class DeleteWorker:
             ExpressionAttributeValues={':writer': string(WRITER_PREFIX), ':item': string(ITEM_PREFIX), ':now': number(now)},
         )
         for page in pages:
-            lease.check()
+            self.check_time(context)
             for entry in page.get('Items', ()):
                 if entry['PK']['S'].startswith(ITEM_PREFIX):
-                    if lease.branch and subject in entry.get('delete_ancestors', {}).get('SS', ()):
-                        return True
+                    ancestors = entry.get('delete_ancestors', {}).get('SS', ())
+                    conflicting.update(
+                        subject for subject in ancestors if subject in subjects and subjects[subject].branch
+                    )
                     continue
-                if subject in entry.get('writer_subjects', {}).get('SS', ()):
-                    return True
-                if lease.branch and subject in entry.get('writer_ancestors', {}).get('SS', ()):
-                    return True
+                writer_subjects = set(entry.get('writer_subjects', {}).get('SS', ()))
+                writer_ancestors = set(entry.get('writer_ancestors', {}).get('SS', ()))
                 identities = set(entry.get('writer_identities', {}).get('SS', ()))
-                if lease.branch:
-                    identities.update(entry.get('writer_ancestor_identities', {}).get('SS', ()))
                 identities.update(identity_ids(store_keys=entry.get('source_keys', {}).get('SS', ())))
-                if not lease.routes.keys().isdisjoint(identities):
-                    return True
-        return False
+                ancestor_identities = entry.get('writer_ancestor_identities', {}).get('SS', ())
+                conflicting.update(
+                    subject for subject, lease in subjects.items()
+                    if subject in writer_subjects or not lease.routes.keys().isdisjoint(identities)
+                    or (lease.branch and (subject in writer_ancestors
+                                         or not lease.routes.keys().isdisjoint(ancestor_identities)))
+                )
+            if len(conflicting) == len(subjects):
+                break
+        return [lease.key['PK']['S'] in conflicting for lease in leases]
 
     def run(self, operation_id, context):
         self.run_many((operation_id,), context)
@@ -761,17 +773,26 @@ class DeleteWorker:
         try:
             while pending:
                 waiting, prepared = [], []
-                for ready_at, steps in pending:
-                    if ready_at <= self.monotonic():
-                        ready_at = next(steps, None)
-                    if isinstance(ready_at, Member):
-                        prepared.append((ready_at, steps))
-                    elif ready_at is not None:
-                        waiting.append((ready_at, steps))
+                writer_checks = defaultdict(list)
+                for request, steps in pending:
+                    if isinstance(request, (int, float)) and request <= self.monotonic():
+                        request = next(steps, None)
+                    if isinstance(request, WriterCheck):
+                        writer_checks[request.after_routing].append((request.lease, steps))
+                    elif isinstance(request, Member):
+                        prepared.append((request, steps))
+                    elif request is not None:
+                        waiting.append((request, steps))
+                for checks in writer_checks.values():
+                    waiting.extend(self._resume_after_scan(
+                        checks, lambda leases: self.active_conflicts(leases, context),
+                    ))
                 if prepared:
-                    waiting.extend(self._resume_prepared(prepared, context))
+                    waiting.extend(self._resume_after_scan(
+                        prepared, lambda members: self._selection_inventories(members, context),
+                    ))
                 pending = waiting
-                if pending:
+                if pending and all(isinstance(request, (int, float)) for request, _ in pending):
                     yield min(ready_at for ready_at, _ in pending)
         finally:
             for _, steps in pending:
@@ -781,30 +802,34 @@ class DeleteWorker:
         if operation.group:
             self.finalize_group(operation.key, self.read(self.operations, operation.key))
 
-    def _resume_prepared(self, prepared, context):
-        def check():
-            self.check_time(context)
-
-        members = [member for member, _ in prepared]
+    @staticmethod
+    def _resume_after_scan(pending, scan):
         try:
-            rows = self._selection_rows(members, check)
-            processed = self.processed_inventory(members, check)
-            history_rebuilt = self.invalidator.index_history_rebuilt(check=check)
+            results = scan([target for target, _ in pending])
         except WorkerTimeExhausted:
             raise
         except Exception as exc:
-            for _, steps in prepared:
+            for _, steps in pending:
                 try:
                     steps.throw(exc)
                 except StopIteration:
                     pass
             return
-        for member, steps in prepared:
+        for (_, steps), result in zip(pending, results, strict=True):
             try:
-                ready_at = steps.send(SelectionInventory(rows[member.url], processed, history_rebuilt))
+                request = steps.send(result)
             except StopIteration:
                 continue
-            yield ready_at, steps
+            yield request, steps
+
+    def _selection_inventories(self, members, context):
+        def check():
+            self.check_time(context)
+
+        rows = self._selection_rows(members, check)
+        processed = self.processed_inventory(members, check)
+        history_rebuilt = self.invalidator.index_history_rebuilt(check=check)
+        return [SelectionInventory(rows[member.url], processed, history_rebuilt) for member in members]
 
     def _selection_rows(self, members, check):
         selected = {member.url: {} for member in members}
@@ -829,9 +854,7 @@ class DeleteWorker:
         try:
             with self.storage_lease(operation, member, context, deadline) as lease:
                 try:
-                    plan, removed = yield from self._wait_under_lease(
-                        lease, self.fence_selection(operation, member, lease),
-                    )
+                    plan, removed = yield from self.fence_selection(operation, member, lease)
                     shared = None
                     if operation.group:
                         shared = yield member
@@ -872,13 +895,19 @@ class DeleteWorker:
         except self.ddb.exceptions.ConditionalCheckFailedException:
             pass
 
-    def drain_writers(self, lease):
+    def drain_writers(self, lease, *, after_routing=False):
         until = self.monotonic() + WRITER_DRAIN_SECONDS
-        while self.active_conflicts(lease):
+        request = WriterCheck(lease, after_routing)
+        while True:
+            conflicting = yield request
+            lease.check()
+            if not conflicting:
+                return
             now = self.monotonic()
             if now >= until:
                 raise StorageLeaseBusy('This item has a write or deletion in progress. Retrying when it finishes.')
             yield min(until, now + WRITER_POLL_SECONDS)
+            lease.check()
 
     def fence_selection(self, operation, member, lease):
         yield from self.drain_writers(lease)
@@ -899,7 +928,7 @@ class DeleteWorker:
         self.route_targets(lease, identities)
         # A write admitted before routing can touch the subject through another URL,
         # through an ancestor that moved, or through a shared storage key.
-        yield from self.drain_writers(lease)
+        yield from self.drain_writers(lease, after_routing=True)
 
         lease.visibility_deadline = self.monotonic() + VISIBILITY_DELAY
         return plan, removed

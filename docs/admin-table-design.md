@@ -49,6 +49,10 @@ A root is the URL a crawl was started from.
 | `level` | Always `0` (the root itself) |
 | `crawl_depth` | The depth the root was crawled to (0-3), so it can be re-crawled the same way. Kept by a retry of some of its items. Missing on roots crawled before it was added |
 
+The ingestion tracker saves the terminal execution outcome before finalizing root rows.
+A scheduled check retries finalization when a deletion lease blocks it. Each update
+requires the root to still belong to the same ingestion execution.
+
 ## Child Item
 
 A child is a URL discovered under a root.

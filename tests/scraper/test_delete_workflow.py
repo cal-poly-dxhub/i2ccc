@@ -454,6 +454,80 @@ def test_nested_document_deletion_keeps_descendants_and_checks_root_from_base_ta
     assert documents.get(ROOT) is None
 
 
+@pytest.mark.parametrize(('while_leased', 'root_outcome'), [
+    (True, 'retained'), (False, 'retained'), (True, 'deleted'), (True, 'newer_ingestion'),
+], ids=['during-failed-delete', 'after-failed-delete', 'successful-delete', 'newer-ingestion'])
+def test_terminal_ingestion_outcome_respects_root_deletion_and_ownership(
+    workflow, monkeypatch, while_leased, root_outcome,
+):
+    from test_ingestion_routing import EXECUTION, INGEST, load_ingest_module
+
+    worker, documents, ddb, request = workflow
+    ddb.create_table(
+        TableName='status', BillingMode='PAY_PER_REQUEST',
+        KeySchema=[{'AttributeName': 'pk', 'KeyType': 'HASH'}, {'AttributeName': 'sk', 'KeyType': 'RANGE'}],
+        AttributeDefinitions=[{'AttributeName': key, 'AttributeType': 'S'} for key in ('pk', 'sk')],
+    )
+    monkeypatch.setenv('INGESTION_STATUS_TABLE', 'status')
+    monkeypatch.setattr(request.api, 'INGESTION_STATUS_TABLE', 'status')
+    monkeypatch.syspath_prepend(str(INGEST))
+    ingestion = load_ingest_module('routing/ingestion_status.py')
+    ingest_lock = lock_key('ingest-lock')
+    ddb.put_item(TableName=worker.locks, Item={**ingest_lock, 'execution_arn': {'S': EXECUTION}})
+    tracker = ingestion.IngestionStatus()
+    work = {ingestion.id_for(CHILD): documents.get(CHILD)}
+    assert tracker.start(EXECUTION, documents.get(ROOT), work, None)
+
+    event = {'detail': {'executionArn': EXECUTION, 'status': 'FAILED'}}
+    selection = branch_request(request, ROOT) if root_outcome == 'deleted' else request.select(ROOT)
+    job = submit(request, **selection)
+    rows = worker.rows
+
+    def deliver_while_leased(check):
+        monkeypatch.setattr(worker, 'rows', rows)
+        assert tracker.deleting_root(ROOT)
+        ingestion.handler(event, CTX)
+        assert documents.get(ROOT)['ingestion_status'] == 'in_progress'
+        return rows(check)
+
+    if while_leased:
+        monkeypatch.setattr(worker, 'rows', deliver_while_leased)
+    worker.run(job, CTX)
+    assert status(request, job)['status'] == ('deleted' if root_outcome == 'deleted' else 'delete_failed')
+    assert not tracker.deleting_root(ROOT)
+    if root_outcome != 'retained':
+        pending = tracker.get(ingestion.tracker_key(ingestion.FINALIZATIONS, EXECUTION))
+        assert pending and pending['terminal_status'] == 'FAILED'
+
+    ddb.delete_item(TableName=worker.locks, Key=ingest_lock)
+    if root_outcome == 'newer_ingestion':
+        newer = EXECUTION + '-newer'
+        ddb.put_item(TableName=worker.locks, Item={**ingest_lock, 'execution_arn': {'S': newer}})
+        assert tracker.start(newer, documents.get(ROOT), work, None)
+
+    if while_leased:
+        load_ingest_module('routing/ingestion_status.py').handler({'reconcile': True}, CTX)
+    else:
+        ingestion.handler(event, CTX)
+    assert not list(tracker.entries(ingestion.FINALIZATIONS))
+
+    if root_outcome == 'deleted':
+        assert documents.get(ROOT) is None
+        return
+    if root_outcome == 'newer_ingestion':
+        current = documents.get(ROOT)
+        assert current['ingestion_execution'] == newer and current['ingestion_status'] == 'in_progress'
+        assert 'ingestion_error' not in current
+        return
+
+    assert documents.get(CHILD) is not None
+    code, response = request('GET', '/sources')
+    assert code == 200
+    saved, = response['items']
+    assert saved.get('ingestion_error') == {'S': 'Ingestion failed before all documents were indexed.'}
+    assert tracker.get(ingestion.root_key(EXECUTION, ROOT))['finalized'] == 'failed'
+
+
 def test_stale_snapshot_or_wrong_root_is_not_queued(workflow):
     _, _, _, request = workflow
     assert request('POST', '/sources/delete', body={'url': CHILD, 'root_url': ROOT, 'crawl_ts': 'old'})[0] == 409
@@ -601,14 +675,15 @@ def test_visibility_deadline_starts_after_the_post_fence_writer_scan(workflow, m
     worker, _, ddb, request = workflow
     now = 0.0
     worker.monotonic = lambda: now
-    scan_writers, scan_documents = worker.active_conflicts, worker.rows
+    original_scan, scan_documents = ddb.scan, worker.rows
     waits = []
 
-    def active_writers(lease):
+    def scan(**params):
         nonlocal now
-        assert ddb.get_item(TableName='locks', Key=lock_key(item_id(CHILD))).get('Item')
-        now += 10
-        return scan_writers(lease)
+        if params['TableName'] == worker.locks:
+            assert ddb.get_item(TableName='locks', Key=lock_key(item_id(CHILD))).get('Item')
+            now += 10
+        return original_scan(**params)
 
     def rows(check):
         nonlocal now
@@ -621,7 +696,7 @@ def test_visibility_deadline_starts_after_the_post_fence_writer_scan(workflow, m
         waits.append(seconds)
         now += seconds
 
-    monkeypatch.setattr(worker, 'active_conflicts', active_writers)
+    monkeypatch.setattr(ddb, 'scan', scan)
     monkeypatch.setattr(worker, 'rows', rows)
     worker.sleep = sleep
     job = submit(request, CHILD, root_url=ROOT)
@@ -1069,7 +1144,7 @@ def test_group_shares_post_fence_inventory_and_removes_late_passages(workflow, m
 
     def scan(**args):
         table = args['TableName']
-        if table in (documents.table.name, 'processed'):
+        if table in (worker.locks, documents.table.name, 'processed'):
             fenced = {identity for identity in routes if 'lease_key' in worker.read(worker.locks, lock_key(identity))}
             scans.append((table, fenced))
         return original_scan(**args)
@@ -1103,14 +1178,15 @@ def test_group_shares_post_fence_inventory_and_removes_late_passages(workflow, m
     assert outcome['status'] == 'deleted'
     assert all(m['status'] == 'deleted' and 'message' not in m for m in outcome['items'])
     assert all(documents.get(url) is None for url in urls)
-    assert scans == [(documents.table.name, routes), ('processed', routes)]
+    assert scans == [(worker.locks, set()), (worker.locks, routes),
+                     (documents.table.name, routes), ('processed', routes)]
     assert set(verified) == uris
     assert elapsed == 77 and polls == [2]
     assert search.docs == {'neighbor': neighbor}
     assert original_get(TableName='processed', Key={'s3_uri': {'S': neighbor_uri}}).get('Item')
 
 
-def test_group_keeps_an_alias_published_while_a_member_drains_its_writer(workflow):
+def test_group_keeps_an_alias_admitted_between_its_writer_checks(workflow, monkeypatch):
     from contextlib import ExitStack
 
     from test_deletion import put, saved
@@ -1136,11 +1212,20 @@ def test_group_keeps_an_alias_published_while_a_member_drains_its_writer(workflo
 
     job = submit_group(request, ready, shared)['operation_id']
     advance = worker.sleep
+    original_scan = ddb.scan
+    writer_started = False
     with scraper_writer(CTX, root_url=ROOT), ExitStack() as writers:
-        writers.enter_context(source_writer((shared_key,), url=alias, next_root=ROOT))
+        def scan(**params):
+            nonlocal writer_started
+            result = original_scan(**params)
+            if params['TableName'] == worker.locks and not writer_started:
+                writers.enter_context(source_writer((shared_key,), url=alias, next_root=ROOT))
+                writer_started = True
+            return result
 
         def sleep(seconds):
             if documents.get(alias) is None:
+                assert writer_started
                 assert 'delete_owner' in worker.read(worker.locks, lock_key(item_id(shared)))
                 documents.table.put_item(Item={'item_url': alias, 'root_url': ROOT, 'store_key': shared_key,
                                                'item_status': 'crawl_success', 'item_type': 'pdf'})
@@ -1149,6 +1234,7 @@ def test_group_keeps_an_alias_published_while_a_member_drains_its_writer(workflo
             advance(seconds)
 
         worker.sleep = sleep
+        monkeypatch.setattr(ddb, 'scan', scan)
         worker.run(job, CTX)
 
     outcome = status(request, job)
@@ -1229,10 +1315,11 @@ def test_worker_claim_sets_one_deadline_even_if_interrupted(workflow, monkeypatc
     class Interrupted(BaseException):
         pass
 
-    def stop(check):
+    def stop(**params):
+        assert params['TableName'] == worker.locks
         raise Interrupted()
 
-    monkeypatch.setattr(worker, 'active_conflicts', stop)
+    monkeypatch.setattr(ddb, 'scan', stop)
     with pytest.raises(Interrupted):
         worker.run(op, CTX)
     job = ddb.get_item(TableName='deletions', Key={'operation_id': {'S': op}}, ConsistentRead=True)['Item']
@@ -1790,7 +1877,7 @@ def test_transient_queue_lookup_failure_does_not_serialize_deletions(indexed_wor
     assert all(status(request, job)['status'] == 'deleted' for job in (first, *waiting_jobs))
 
 
-def test_twenty_five_documents_and_following_selection_use_separate_jobs(indexed_workflow):
+def test_twenty_five_documents_and_following_selection_use_separate_jobs(indexed_workflow, monkeypatch):
     worker, documents, ddb, request = indexed_workflow
     urls = [ROOT + f'/agenda-{i}.pdf' for i in range(26)]
     with documents.table.batch_writer() as batch:
@@ -1799,11 +1886,22 @@ def test_twenty_five_documents_and_following_selection_use_separate_jobs(indexed
     first = submit_group(request, *urls[:25])['operation_id']
     last = submit_group(request, urls[25])['operation_id']
     assert first != last and ddb.scan(TableName='deletions', Select='COUNT')['Count'] == 2
+    original_scan = ddb.scan
+    lock_scans = 0
+
+    def scan(**params):
+        nonlocal lock_scans
+        if params['TableName'] == worker.locks:
+            lock_scans += 1
+        return original_scan(**params)
+
+    monkeypatch.setattr(ddb, 'scan', scan)
     worker.run(first, CTX)
     assert status(request, first)['status'] == 'deleted'
     assert all(m['status'] == 'deleted' for m in status(request, first)['items'])
     assert status(request, last)['status'] == 'deleted'
     assert documents.get(ROOT) and all(documents.get(url) is None for url in urls)
+    assert lock_scans == 4
 
 
 def test_mixed_selection_finishes_uncontended_items_and_recovers_a_busy_item(workflow):

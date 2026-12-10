@@ -124,6 +124,13 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch, ge
         }},
     })
     resources = template.to_json()['Resources']
+    status_retry = next(resource['Properties'] for name, resource in resources.items()
+                        if name.startswith('RagIngestReconcileIngestionStatus')
+                        and resource['Type'] == 'AWS::Events::Rule')
+    target, = status_retry['Targets']
+    assert status_retry['ScheduleExpression'] == 'rate(1 minute)'
+    assert target['Arn'] == stack.resolve(ingest.status_handler.function_arn)
+    assert json.loads(target['Input']) == {'reconcile': True}
     assert 'SourceScopedDeletion' not in template.to_json().get('Parameters', {})
     template.has_resource_properties('AWS::Lambda::Function', {
         'ImageConfig': {'Command': ['i2cc_scraper.aws.handlers.delete']},
