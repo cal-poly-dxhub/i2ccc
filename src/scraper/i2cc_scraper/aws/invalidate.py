@@ -345,6 +345,19 @@ class IngestInvalidator:
             uris.update(item['s3_uri']['S'] for item in page.get('Items', []))
         return uris
 
+    def invalidate_processed_success(self, uris: Iterable[str], *, check: Callable[[], None]) -> None:
+        """Keep the file identities available while deletion can still fail partway."""
+        for uri in uris:
+            check()
+            try:
+                self.dynamodb.update_item(
+                    TableName=self.table, Key={'s3_uri': {'S': uri}}, ConditionExpression='attribute_exists(s3_uri)',
+                    UpdateExpression='SET invalidated_by_deletion = :invalidated REMOVE processor',
+                    ExpressionAttributeValues={':invalidated': {'BOOL': True}},
+                )
+            except self.dynamodb.exceptions.ConditionalCheckFailedException:
+                pass
+
     def clear_processed(self, uris: Iterable[str], *, check: Callable[[], None] = lambda: None) -> None:
         if self.table:
             for uri in uris:

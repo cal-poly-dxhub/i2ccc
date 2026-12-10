@@ -1077,19 +1077,20 @@ class DeleteWorker:
                     raise DeletionConflict(STORAGE_CHANGED_MESSAGE)
                 row = {**row, 'store_key': key, 'index_journal_since_creation': True}
 
-        revision_recorded = False
+        cleanup_prepared = False
 
         def before_delete(target):
-            nonlocal revision_recorded
+            nonlocal cleanup_prepared
             current = self._member_row(operation, member, lease, descendant=descendants)
             identities = self.routes_for_row(row)
             if self.routes_for_row(current) != identities:
                 raise DeletionConflict(STORAGE_CHANGED_MESSAGE)
             self.arm_cutoff(lease, identities)
-            if target is not None and not revision_recorded:
+            if target is not None and not cleanup_prepared:
                 # Physical cleanup can change searchable content before a row is removed.
                 self.transact_with_root_revision(lease.key, lease.owner, current.get('root_url') or member.url)
-                revision_recorded = True
+                self.invalidator.invalidate_processed_success(target.processed, check=lease.check)
+                cleanup_prepared = True
 
         steps = document_deletion_steps(
             self.store, self.invalidator, row, other_rows=work.rows.values(), check=lease.check,

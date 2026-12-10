@@ -1572,7 +1572,8 @@ class RagIngest(Construct):
             conditions={"StringLike": {"s3:prefix": manifest_pattern}},
         ))
         for fn, actions in (
-            (self.routing_handler, ["dynamodb:Scan", "dynamodb:GetItem", "dynamodb:UpdateItem"]),
+            (self.routing_handler, ["dynamodb:Scan", "dynamodb:GetItem", "dynamodb:UpdateItem",
+                                    "dynamodb:ConditionCheckItem"]),
             (self.status_handler, ["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:ConditionCheckItem"]),
         ):
             fn.add_environment("DOCUMENTS_TABLE", documents_table.table_name)

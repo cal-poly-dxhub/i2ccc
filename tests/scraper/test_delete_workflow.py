@@ -674,6 +674,96 @@ def test_catalog_only_child_removal_changes_the_ingestion_root_revision(workflow
     assert not list(tracker.entries(ingestion.FEED, 'EVENT#'))
 
 
+@pytest.mark.parametrize('when', ['while-leased', 'released-during-cache-scan', 'fresh-after-release'])
+def test_interrupted_branch_cleanup_cannot_reuse_cached_success(workflow, ingestion_run, monkeypatch, when):
+    from i2cc_scraper.aws.s3store import object_metadata
+    from shared_utils.ingest_helpers import is_file_processed
+    from test_deletion import saved
+    from test_ingestion_routing import ARTIFACTS_BUCKET, load_ingest_module, route, routed_keys
+
+    worker, documents, _, request = workflow
+    ingestion, execution = ingestion_run
+    store = worker.store
+    store.client.create_bucket(Bucket=ARTIFACTS_BUCKET)
+    for env, value in {'SCRAPER_METADATA_BUCKET': store.metadata_bucket, 'SCRAPER_PREFIX': store.prefix,
+                       'INGEST_MANIFEST_BUCKET': ARTIFACTS_BUCKET, 'DEFAULT_BUCKET': store.bucket}.items():
+        monkeypatch.setenv(env, value)
+    routing = load_ingest_module('routing/routing_lambda.py')
+    monkeypatch.setattr(routing, 'time', worker.clock)
+
+    def publish(url):
+        store_key, path = saved(store, url, name='Page.txt')
+        record = store.get(store_key)
+        result = store.client.put_object(Bucket=store.bucket, Key=path, Body=b'contents',
+                                         Metadata=object_metadata(record, path))
+        documents.table.update_item(Key={'item_url': url}, UpdateExpression='SET store_key = :key, content_sha256 = :sha',
+                                    ExpressionAttributeValues={':key': store_key, ':sha': record.content_sha256})
+        return store_key, path, result['ETag']
+
+    sibling = ROOT + '/sibling'
+    documents.table.put_item(Item={'item_url': sibling, 'root_url': ROOT, 'parent_url': ROOT,
+                                  'item_status': 'crawl_success'})
+    store_key, path, etag = publish(GRANDCHILD)
+    _, sibling_path, _ = publish(sibling)
+    uri = f's3://{store.bucket}/{path}'
+    routing.processed_files_table.put_item(Item={'s3_uri': uri, 'processor': 'text_lambda', 'etag': etag})
+    search = Search({'indexed-child': {'type': 'text', 'metadata.scraper-key': store_key}})
+    worker.invalidator.opensearch = search
+    sleep = worker.sleep
+
+    def refresh(seconds):
+        sleep(seconds)
+        search.refresh()
+
+    worker.sleep = refresh
+    job = submit(request, **branch_request(request, CHILD, root_url=ROOT))
+    original_delete = store.client.delete_object
+    runs = []
+
+    def fail_to_remove_object(**kwargs):
+        if kwargs['Key'] == path:
+            assert not search.docs
+            if when == 'while-leased':
+                runs.append(route(routing))
+            raise RuntimeError('The stored object could not be removed.')
+        return original_delete(**kwargs)
+
+    monkeypatch.setattr(store.client, 'delete_object', fail_to_remove_object)
+    if when == 'released-during-cache-scan':
+        scan_cache = routing.get_processed_files
+
+        def scan_then_delete():
+            cached = scan_cache()
+            assert cached[uri]['processor'] == 'text_lambda'
+            worker.run(job, CTX)
+            return cached
+
+        monkeypatch.setattr(routing, 'get_processed_files', scan_then_delete)
+        runs.append(route(routing))
+    else:
+        worker.run(job, CTX)
+        if when == 'fresh-after-release':
+            worker.sleep(0.01)
+            runs.append(route(routing))
+
+    assert status(request, job)['status'] == 'delete_failed'
+    assert documents.get(GRANDCHILD) and store.get(store_key) and not search.docs
+    assert routing.processed_files_table.get_item(Key={'s3_uri': uri})['Item']['invalidated_by_deletion']
+    assert not is_file_processed(routing.processed_files_table, uri)
+    result, = runs
+    expected_work = {path, sibling_path} if when == 'fresh-after-release' else {sibling_path}
+    assert set(routed_keys(store, result)) == expected_work
+    assert result['source_coverage'] == {
+        'complete': True, 'expected': 2, 'covered': len(expected_work), 'failed': 2 - len(expected_work), 'excluded': {},
+    }
+    tracker = ingestion.IngestionStatus()
+    if when != 'fresh-after-release':
+        tracker.report(execution, ingestion.id_for(f's3://{store.bucket}/{sibling_path}'), True)
+        tracker.end(execution, 'SUCCEEDED')
+        assert documents.get(ROOT)['ingestion_status'] == 'failed'
+    assert not list(tracker.entries(ingestion.FEED, 'EVENT#'))
+
+
 @pytest.mark.parametrize('root_exists', [False, True], ids=['missing', 'reowned-by-another-root'])
 def test_child_removal_can_finish_without_a_current_root(workflow, root_exists):
     worker, documents, _, request = workflow

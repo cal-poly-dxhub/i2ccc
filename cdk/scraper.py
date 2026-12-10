@@ -372,7 +372,8 @@ class ScraperPipeline(Construct):
             worker.add_to_role_policy(iam.PolicyStatement(actions=["dynamodb:Scan"],
                                                            resources=[processed_files_table.table_arn]))
             worker.add_to_role_policy(iam.PolicyStatement(
-                actions=["dynamodb:GetItem", "dynamodb:DeleteItem"], resources=[processed_files_table.table_arn],
+                actions=["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"],
+                resources=[processed_files_table.table_arn],
                 conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": [
                     f"s3://{bucket.bucket_name}/{pattern}" for pattern in removable]},
                     "Null": {"dynamodb:LeadingKeys": "false"}},

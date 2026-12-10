@@ -211,7 +211,16 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch, ge
                         if statement['Resource'] == stack.resolve(ingest.processed_files_table.table_arn)
                         and 'dynamodb:GetItem' in statement['Action']]
     assert len(processed_policy) == 1
+    assert 'dynamodb:UpdateItem' in processed_policy[0]['Action']
     assert 'quarantine/custom/scraper/' in json.dumps(processed_policy[0]['Condition'])
+    routing_document_actions = {
+        action for name, resource in resources.items()
+        if name.startswith('RagIngestRoutingLambda') and resource['Type'] == 'AWS::IAM::Policy'
+        for statement in resource['Properties']['PolicyDocument']['Statement']
+        if statement['Resource'] == stack.resolve(admin.documents_table.table_arn)
+        for action in statement['Action']
+    }
+    assert 'dynamodb:ConditionCheckItem' in routing_document_actions
     for name, resource in resources.items():
         if resource['Type'] != 'AWS::IAM::Policy' or name.startswith('Scraper'):
             continue
