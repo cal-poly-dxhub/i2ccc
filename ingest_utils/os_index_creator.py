@@ -108,10 +108,18 @@ def verify_ingestion(config, execution_arn):
             or json.loads(execution.get("input", "null")) != {}):
         raise RuntimeError("Completion requires a successful full ingestion from the deployed stack")
     table = session.resource("dynamodb").Table(config["ingest_run_table"])
-    run = table.get_item(Key={"execution_arn": execution_arn}, ConsistentRead=True).get("Item", {})
-    if (run.get("search_index") != config["deployed_search_index"] or "total" not in run
-            or run.get("completed", 0) != run["total"] or run.get("failed", 0) != 0):
-        raise RuntimeError("Ingestion did not complete every routed file for the rebuild generation")
+    run = table.get_item(Key={"execution_arn": execution_arn}, ConsistentRead=True).get("Item")
+    if run is None:
+        raise RuntimeError(f"No ingestion run record for {execution_arn} in {config['ingest_run_table']}")
+    if run.get("search_index") != config["deployed_search_index"]:
+        raise RuntimeError(f"Ingestion recorded search_index={run.get('search_index')!r}, "
+                           f"expected deployed index {config['deployed_search_index']!r}")
+    if "total" not in run:
+        raise RuntimeError(f"Ingestion run {execution_arn} has no routed-file total")
+    completed, failed = run.get("completed", 0), run.get("failed", 0)
+    if completed != run["total"] or failed != 0:
+        raise RuntimeError(f"Ingestion did not complete every routed file: "
+                           f"total={run['total']}, completed={completed}, failed={failed}")
     if not full_source_coverage(run.get("source_coverage")):
         raise RuntimeError("Ingestion did not cover the complete source inventory for the rebuild generation")
 
@@ -146,7 +154,14 @@ def main():
                          help="Create and print a fresh index name for the rebuild rollout")
     rebuild.add_argument("--complete-rebuild", nargs=2, metavar=("PREVIOUS_INDEX", "INGESTION_EXECUTION_ARN"),
                          help="Retire the previous index after verifying the deployed rebuild ingestion")
+    rebuild.add_argument("--check-rebuild-run", metavar="INGESTION_EXECUTION_ARN",
+                         help="Check the ingestion run against the deployed index without changing either index")
     args = parser.parse_args()
+    if args.check_rebuild_run:
+        config = load_config(needs=("deployed_search_index", "step_function_arn", "ingest_run_table"))
+        verify_ingestion(config, args.check_rebuild_run)
+        print(f"Ingestion verified for deployed index {config['deployed_search_index']}.")
+        return
     migrating = args.prepare_rebuild or args.complete_rebuild is not None
     needs = ("opensearch_endpoint", "deployed_search_index") if migrating else ("opensearch_endpoint",)
     if args.complete_rebuild is not None:

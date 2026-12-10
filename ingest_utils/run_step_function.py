@@ -9,13 +9,14 @@ import argparse
 import boto3
 import json
 import sys
+from botocore.utils import ArnParser
 from os_index_creator import check_create_index, search_client
 from confluence_processor.stack_config import load_config
 
 def reset_dynamodb_cache(config):
     """Reset the DynamoDB cache by deleting all items in the table."""
     table_name = config['processed_files_table']
-    dynamodb = boto3.resource('dynamodb')
+    dynamodb = boto3.resource('dynamodb', region_name=config['aws_region'])
     table = dynamodb.Table(table_name)
     
     print(f"Resetting DynamoDB cache table: {table_name}")
@@ -37,7 +38,8 @@ def reset_dynamodb_cache(config):
         return False
 def run_step_function(step_function_arn, input_data):
     """Run a Step Function execution with the provided ARN and input data."""
-    client = boto3.client('stepfunctions')
+    region = ArnParser().parse_arn(step_function_arn)['region']
+    client = boto3.client('stepfunctions', region_name=region)
     
     try:
         response = client.start_execution(

@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from tempfile import NamedTemporaryFile
 from typing import Any, Dict, List
 
 import boto3
@@ -189,8 +190,9 @@ def process_document(document, local_pdf_path: str) -> [Dict, Dict]:
     return header_split, page_mapping
 
 
-def chunk_document(header_split, file, BUCKET, page_mapping):
+def chunk_document(header_split, file, artifact_bucket, page_mapping):
     """Document chunking"""
+    doc_id = os.path.basename(file)
     max_words = 200
     chunks = {}
     table_header_dict = {}
@@ -212,8 +214,6 @@ def chunk_document(header_split, file, BUCKET, page_mapping):
         list_header_dict[title_ids] = {}
         chunk_counter = 0
         last_known_page = 1
-
-        doc_id = os.path.basename(file)
 
         for item_ids, item in enumerate(items.split("<headers>")):
             lines = sub_header_content_splitter(item)
@@ -522,25 +522,11 @@ def chunk_document(header_split, file, BUCKET, page_mapping):
             chunk_header_mapping[title_ids][chunk_counter] = lines
         chunks[title_ids] = title_chunks
 
-    for x in chunk_header_mapping:
-        if chunk_header_mapping[x]:
-            try:
-                title_pattern = re.compile(
-                    r"<title>(.*?)(?:</title>|$)", re.DOTALL
-                )
-                title_match = re.search(
-                    title_pattern, chunk_header_mapping[x][0][0]
-                )
-                title_ = title_match.group(1) if title_match else ""
-            except:
-                continue
-
-    with open(f"/tmp/{doc_id}.json", "w") as f:
-        json.dump(chunk_header_mapping, f)
-    s3.upload_file(
-        f"/tmp/{doc_id}.json", BUCKET, f"chunked_jsons/{doc_id}.json"
-    )
-    os.remove(f"/tmp/{doc_id}.json")
+    if artifact_bucket:
+        with NamedTemporaryFile(mode="w", encoding="utf-8") as chunk_file:
+            json.dump(chunk_header_mapping, chunk_file)
+            chunk_file.flush()
+            s3.upload_file(chunk_file.name, artifact_bucket, f"chunked_jsons/{doc_id}.json")
 
     doc = {
         "chunks": chunks,
@@ -613,12 +599,13 @@ def insert_document(doc: dict, metadata: Dict[str, str]) -> bool:
 def process_pdf(s3_uri, metadata, bucket_name, s3_file_path, etag=""):
     print(f"Processing {os.path.basename(s3_file_path)}")
 
-    document, local_pdf_path = extract_textract_data(s3, s3_uri, bucket_name)
+    artifact_bucket = None if metadata.get("scraper-key") else bucket_name
+    document, local_pdf_path = extract_textract_data(s3, s3_uri, artifact_bucket)
 
     header_split, page_mapping = process_document(document, local_pdf_path)
 
     doc_chunks = chunk_document(
-        header_split, s3_file_path, bucket_name, page_mapping
+        header_split, s3_file_path, artifact_bucket, page_mapping
     )
 
     success = insert_document(doc_chunks, metadata)

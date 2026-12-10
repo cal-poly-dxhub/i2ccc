@@ -3,6 +3,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import signal
 import time
@@ -13,6 +14,7 @@ from functools import wraps
 import boto3
 
 SOURCE_DELETE_PREFIX = 'source-delete#'
+ADMISSION_ATTEMPTS = 6
 
 
 def source_key_for_uri(uri, prefix):
@@ -87,7 +89,15 @@ def writer(max_seconds, uri='', etag='', *, global_write=False):
         actions.append({'ConditionCheck': {'TableName': table, 'Key': {'PK': {'S': SOURCE_DELETE_PREFIX + source}},
                                            'ConditionExpression': condition,
                                            'ExpressionAttributeValues': {':now': {'N': str(now)}}}})
-    client.transact_write_items(TransactItems=actions)
+    for attempt in range(ADMISSION_ATTEMPTS):
+        try:
+            client.transact_write_items(TransactItems=actions)
+            break
+        except client.exceptions.TransactionCanceledException as exc:
+            reasons = {r.get('Code') for r in exc.response.get('CancellationReasons', [])}
+            if reasons - {'None'} != {'TransactionConflict'} or attempt + 1 == ADMISSION_ATTEMPTS:
+                raise
+            time.sleep(random.uniform(0, 0.05 * 2 ** attempt))
     try:
         if source:
             # A queued task can outlive its object. Validate its input while publication is fenced.

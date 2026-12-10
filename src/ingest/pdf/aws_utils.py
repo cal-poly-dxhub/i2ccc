@@ -6,18 +6,19 @@ from textractor.data.constants import TextractFeatures
 REGION_NAME = os.getenv("AWS_REGION")
 
 
-def extract_textract_data(s3, s3_file, bucket_name):
+def extract_textract_data(s3, s3_file, artifact_bucket):
     """Extract structured text data using Textract."""
 
     extractor = Textractor(region_name=REGION_NAME)
 
-    file_name, ext = os.path.splitext(s3_file)
+    file_name = os.path.splitext(s3_file)[0]
+    output_path = f"s3://{artifact_bucket}/textract-output/{file_name}/" if artifact_bucket else ""
 
     document = extractor.start_document_analysis(
         file_source=s3_file,
         features=[TextractFeatures.LAYOUT, TextractFeatures.TABLES],
         save_image=False,
-        s3_output_path=f"s3://{bucket_name}/textract-output/{file_name}/",
+        s3_output_path=output_path,
     )
 
     print("Document analysis started... ")

@@ -43,6 +43,7 @@ class Target:
     key: str
     record: Record | None
     objects: set[str]  # stored originals, parts and quarantined copies
+    textract_outputs: set[str]
     names: set[str]    # canonical object keys, including absent files from Record/cache
     recorded_names: set[str]  # canonical keys that a retry can recover after object removal
     processed: set[str]
@@ -75,8 +76,13 @@ def _collect(store: S3Store, invalidator: IngestInvalidator, key: str, *,
         or any(not name.startswith(key + '/') for name in names_from_record)
     ):
         raise DeletionConflict('The scraper record does not match its storage identity')
-    objects = {obj['Key'] for quarantine in (False, True)
-               for obj in store._objects_under(key, quarantine=quarantine, check=check)}
+    objects, textract_outputs = set(), set()
+    for quarantine in (False, True):
+        prefix = store.document_prefix(key, quarantine=quarantine)
+        objects.update(obj['Key'] for obj in store._list_objects(prefix, check=check))
+        # Textractor stripped the URI scheme but kept the input bucket in the output prefix.
+        textract_prefix = f'textract-output/{store.bucket}/{prefix}'
+        textract_outputs.update(obj['Key'] for obj in store._list_objects(textract_prefix, check=check))
     bucket_uri = f's3://{store.bucket}/'
     prefixes = processed_prefixes(store, key)
     cache = (invalidator.processed_uris(prefixes, check=check) if inventory is None
@@ -84,7 +90,8 @@ def _collect(store: S3Store, invalidator: IngestInvalidator, key: str, *,
     recorded_names = {store.object_key(name) for name in names_from_record}
     recorded_names.update(uri.removeprefix(bucket_uri).removeprefix('quarantine/') for uri in cache)
     names = recorded_names | {name.removeprefix('quarantine/') for name in objects}
-    return Target(key, record, objects, names, recorded_names, cache)
+    return Target(key, record, objects=objects, textract_outputs=textract_outputs, names=names,
+                  recorded_names=recorded_names, processed=cache)
 
 
 def _resolve(store: S3Store, invalidator: IngestInvalidator, row: dict, *,
@@ -96,7 +103,7 @@ def _resolve(store: S3Store, invalidator: IngestInvalidator, row: dict, *,
     targets = []
     for key in keys:
         target = _collect(store, invalidator, key, check=check, inventory=inventory)
-        if (key == known or target.record is not None or target.objects or target.processed
+        if (key == known or target.record is not None or target.objects or target.textract_outputs or target.processed
                 or (invalidator.index_writes_table and invalidator.has_index_writes(key, check=check))
                 or (any(field in paths for field in STORE_KEY_FIELDS)
                     and invalidator.search_ids(identity_query(store_key=key, paths=paths)))):
@@ -374,16 +381,16 @@ def _remove_target(store: S3Store, invalidator: IngestInvalidator, target: Targe
         yield from invalidator.verify_deletion(query, check=check, acknowledged=acknowledged)
     # Keep every file identity discoverable through the final search. For some old files,
     # the object itself is the only record of its exact identity.
-    deferred = []
+    deferred = set(target.textract_outputs)
     for key in sorted(target.objects):
         if key.removeprefix('quarantine/') not in target.recorded_names:
-            deferred.append(key)
+            deferred.add(key)
             continue
         check()
         store.client.delete_object(Bucket=store.bucket, Key=key)
     if query is not None:
         yield from invalidator.verify_deletion(query, check=check, acknowledged=acknowledged)
-    for key in deferred:
+    for key in sorted(deferred):
         check()
         store.client.delete_object(Bucket=store.bucket, Key=key)
     invalidator.clear_processed(target.processed, check=check)
@@ -391,7 +398,7 @@ def _remove_target(store: S3Store, invalidator: IngestInvalidator, target: Targe
     # strongly before claiming success; the original snapshot cannot verify a delete.
     verified = invalidator.existing_processed(target.processed, check=check)
     remaining = _collect(store, invalidator, target.key, check=check, inventory=verified)
-    if remaining.objects or remaining.processed:
+    if remaining.objects or remaining.textract_outputs or remaining.processed:
         raise RuntimeError('Stored objects or processed-file entries remain after deletion')
     if remaining.record is not None:
         check()

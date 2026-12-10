@@ -409,13 +409,14 @@ class S3Store:
 
     def _objects_under(self, key: str, *, quarantine: bool = False,
                        check: Callable[[], None] = lambda: None) -> list[dict]:
-        objects = []
-        paginator = self.client.get_paginator('list_objects_v2')
         prefix = self.document_prefix(key, quarantine=quarantine)
-        for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix):
+        return list(self._list_objects(prefix, check=check))
+
+    def _list_objects(self, prefix: str, *, check: Callable[[], None]) -> Iterable[dict]:
+        pages = self.client.get_paginator('list_objects_v2').paginate(Bucket=self.bucket, Prefix=prefix)
+        for page in pages:
             check()
-            objects += page.get('Contents', [])
-        return objects
+            yield from page.get('Contents', [])
 
     def _relative_name(self, key: str) -> str:
         quarantined = 'quarantine/' + self.prefix
