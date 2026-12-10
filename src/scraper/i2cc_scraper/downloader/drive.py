@@ -21,7 +21,7 @@ from .models import FAILED, NEW, UNCHANGED, UPDATED, Context, DownloadResult, So
 from ..scraper import new_session, timeout_of
 from ..url_classifier import GOOGLE_DRIVE
 
-log = logging.getLogger('i2cc_scraper.downloader')  # one logger, as before
+log = logging.getLogger('i2cc_scraper.downloader')
 
 
 def fetch_google_drive(source: Source, ctx: Context) -> DownloadResult:

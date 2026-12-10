@@ -417,30 +417,17 @@ hashes it on the way and returns a `Staged` handle; `put()` accepts it in place 
 `fetch_versioned()` discards staged content that ends up not being stored (unchanged, or a
 failed write). Small files the code writes itself (page text, captions) are still local paths.
 
-**Write order.** `put` places the new files, then writes the Record, and only then removes files
-the Record no longer lists. A crash can leave an unlisted leftover (removed by the next write to
-that key), but never a Record that lists a file that is gone. (The first version deleted the old
-file *before* writing the Record: a kill in between left a Record pointing at nothing, which the
-next run then reported as `unchanged`, forever.) `delete` follows the same rule in reverse: the
-Record first, then the files. All new files are staged beside their destinations before any
-existing file is replaced, so a move that fails partway (a full disk) changes nothing and leaves
-no partial files.
+**Write order.** `put` places the files, publishes the Record, then removes superseded
+files. `delete` removes the Record first. An interrupted write can leave unlisted objects.
 
-**Conditional writes.** Several writers may share a store -- overlapping runs, threads. `get()`
-tags each Record with a version (`etag`); `put`/`put_record` take `expected=<the Record you
-read>` (or `None`: "there must be none yet") and raise `ConflictError`, changing nothing -- not
-even moving your files -- if someone wrote it since. The downloader's writes are all of the form
-read, merge, write-if-unchanged; on a conflict it re-reads and merges again on top of the other
-writer's version (`commit._retry_on_conflict`, up to 8 times, then a `TransientError`). So two
-runs adding different pages to one deck's `found_on` both end up in it, and of several runs
-creating the same item exactly one creates it and the others find it `unchanged`. `etag` is not
-part of a Record's content: it is never written to the metadata file and ignored when comparing.
+**Concurrent writes.** Pass the Record returned by `get()` as `expected`, or pass `None`
+to create a new Record. The downloader retries a conflicting metadata update against the
+latest version. The Record's `etag` serves as the version token and is omitted from its JSON.
 
-`LocalStore` implements it on a directory: files move into place via a uniquely named `.part`
-file and an atomic rename, and each write (the check, the moves and the Record) happens under a
-lock file in the directory, so threads and processes can share it. `tests/scraper/test_store.py` is the
-contract every implementation passes (`S3Store` against Moto's in-process S3): conflicts, the 8-writer
-read-merge-write race, one winner among several creators.
+`LocalStore` holds a directory lock through publication and cleanup. S3 writes new content to
+unique generation paths and conditionally publishes the Record. Each publication can retain
+files from its immediate predecessor. A later publication of older bytes gets a fresh path,
+so cleanup of the old generation leaves the current files available.
 
 ### The S3 store (`aws/s3store.py`)
 
@@ -450,7 +437,7 @@ citation title:
 
 ```
 <prefix><key>.metadata.json               the Record, in metadata_bucket (the content bucket if unset)
-<prefix><key>/<hash>/<Title><suffix>      content; <hash> = 12 hex of the main file's SHA-256
+<prefix><key>/<hash>-<uuid>/<Title><suffix> content with the first 12 hex digits of the main file's SHA-256
 <prefix>.staging/<uuid>                   stage(): a multipart upload, 8 MiB parts
 <prefix>.runs/<run id>/...                the state machine's working files (§9), metadata bucket
 ```
@@ -458,9 +445,8 @@ citation title:
 Deployed, `metadata_bucket` is the scraper's own bucket, so the ingest bucket holds only content
 and staged downloads.
 
-- **Names.** The title, folded to safe ASCII (`file_title`), so citations read well; the hash
-  folder means new content always gets new object names (racing writers never overwrite each
-  other's files; unchanged content keeps its names). A title change alone doesn't rename.
+- **Names.** The title is folded to safe ASCII (`file_title`) for citations. A publication
+  adds a UUID to the hash folder. Existing Records can still refer to hash-only folders.
 - **Object metadata:** `member-content`, `source-url`, `parent-folder-name`/`-url` (when the
   Record has them), `relative-start-time` (media), plus `scraper-key` and `scraper-file-id`.
   Ingestion copies all of it into every vector it makes from the file.
@@ -728,22 +714,17 @@ one of `crawl_into_store`, `expand`, `ingest`, returning `asdict(...)`.
 - This repo stops at "content + metadata in the store"; a separate pipeline does ingestion.
 
 **Open**
-- **Overlapping runs and the content itself.** Record updates are conditional (§5), so no
-  `found_on` entry is lost, and in the S3 store new content gets new object names, so racing
-  writers don't overwrite each other's files. Duplicate downloads of one item by two runs are
-  possible (a per-item lease would stop them; worth it for videos).
+- **Overlapping runs.** Record updates are conditional (§5). Overlapping runs can download the
+  same item twice before either publishes it.
 - **No pruning.** Content that disappears from the site stays in the store. An item no page
   links to any more is *flagged* (`unlinked_at`, empty `found_on`) but not removed. Two limits:
   page-to-page links aren't tracked, a Drive folder's files list the *folder* in `found_on` (so a
   page that drops the folder link doesn't flag the files), and extensionless files recognised
   only by their `Content-Type` during a crawl aren't in a page's `links`, so dropping such a
   link doesn't unlink the item.
-- **Content/Record window.** The content files and the Record are written in a safe order (§5)
-  but not atomically together. A crash after a same-named file was replaced and before the Record
-  is rewritten leaves the old Record over new bytes; the next run sees the source's version differs
-  from the Record's and fetches again.
-- **i2ccc ingestion.** Its routing Lambda reads only the first page of `ListObjectsV2` (1000 keys).
-  New video parts inherit the original object's metadata and carry both the original
+- **Content/Record window.** An interrupted S3 upload can leave unpublished objects. The
+  ingestion router requires the current Record before routing objects under a new generation path.
+- **i2ccc ingestion.** New video parts inherit the original object's metadata and carry both the original
   `scraper-parent-file-id` and their own `scraper-file-id`. Older parts were uploaded without
   metadata and need reconciliation before their vectors can be identified by scraper ID. Vectors
   indexed before a metadata-only change (e.g. a newly known parent folder) keep the old values.

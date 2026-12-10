@@ -15,7 +15,7 @@ from .models import Context, DownloadResult, Source
 from ..scraper import timeout_of
 from ..url_classifier import PANOPTO
 
-log = logging.getLogger('i2cc_scraper.downloader')  # one logger, as before
+log = logging.getLogger('i2cc_scraper.downloader')
 
 
 PANOPTO_ID = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.I)

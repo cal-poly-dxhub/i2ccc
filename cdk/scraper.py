@@ -287,6 +287,13 @@ class ScraperPipeline(Construct):
                 batch_size=1, retry_attempts=2, max_record_age=Duration.hours(1),
                 filters=[lambda_.FilterCriteria.filter({"eventName": ["INSERT"]})],
             ))
+            events.Rule(
+                self, "RecoverInterruptedDeletions", schedule=events.Schedule.rate(Duration.minutes(1)),
+                targets=[event_targets.LambdaFunction(
+                    worker, event=events.RuleTargetInput.from_object({"resume_abandoned": True}),
+                    max_event_age=Duration.minutes(5), retry_attempts=2,
+                )],
+            )
             worker.add_to_role_policy(iam.PolicyStatement(
                 actions=["dynamodb:GetItem", "dynamodb:UpdateItem"], resources=[deletions_table.table_arn],
             ))
@@ -310,6 +317,12 @@ class ScraperPipeline(Construct):
                 conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["source-delete#*"]},
                             "Null": {"dynamodb:LeadingKeys": "false"}},
             ))
+            worker.add_to_role_policy(iam.PolicyStatement(
+                actions=["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"],
+                resources=[lock_table.table_arn],
+                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["delete-target#*"]},
+                            "Null": {"dynamodb:LeadingKeys": "false"}},
+            ))
 
             removable = [*content, *("quarantine/" + pattern for pattern in content)]
             objects(worker, ["s3:DeleteObject"], removable)
@@ -317,6 +330,9 @@ class ScraperPipeline(Construct):
             records = [pattern + ".metadata.json" for pattern in content]
             objects(worker, ["s3:GetObject", "s3:DeleteObject"], records, metadata)
             list_prefixes(worker, records, metadata)
+            plans = [f"{key_prefix}.runs/.deletions/*/*.json"]
+            objects(worker, ["s3:GetObject", "s3:PutObject"], plans, metadata)
+            list_prefixes(worker, plans, metadata)
             worker.add_to_role_policy(iam.PolicyStatement(actions=["dynamodb:Scan"],
                                                            resources=[processed_files_table.table_arn]))
             worker.add_to_role_policy(iam.PolicyStatement(

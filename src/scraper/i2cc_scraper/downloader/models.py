@@ -22,7 +22,7 @@ from ..progress import NULL_PROGRESS, Progress
 if TYPE_CHECKING:
     from ..drive_api import DriveClient
 
-log = logging.getLogger('i2cc_scraper.downloader')  # one logger, as before
+log = logging.getLogger('i2cc_scraper.downloader')
 
 
 # DownloadResult.status

@@ -631,7 +631,8 @@ def test_a_retry_claims_the_root_as_crawling_for_its_run_before_starting_it():
     assert resp["statusCode"] == 202 and started == {"url": ROOT_URL, "retry": ["a"]}
     (claim,) = ddb.updates
     assert claim["Key"] == {"item_url": {"S": ROOT_URL}}
-    assert claim["ConditionExpression"] == "list_key = :root AND item_status <> :busy"
+    assert "attribute_not_exists(#g0)" in claim["ConditionExpression"]
+    assert claim["ExpressionAttributeNames"]["#g0"] == "run_id"
 
 
 def test_409_when_another_retry_claims_the_root_first():
@@ -646,13 +647,16 @@ def test_409_when_another_retry_claims_the_root_first():
 ])
 def test_a_claim_is_undone_if_the_execution_does_not_start(before, restore, removes):
     ddb = FakeDdb(before, children=[kid("a", "crawl_failed")])
-    with pytest.raises(ClientError):
-        post_retry({"url": ROOT_URL}, ddb, start_error=ClientError({"Error": {"Code": "ThrottlingException"}}, "StartExecution"))
+    response, _, _ = post_retry({"url": ROOT_URL}, ddb, start_error=ClientError({
+        "Error": {"Code": "ThrottlingException"}, "ResponseMetadata": {"HTTPStatusCode": 429},
+    }, "StartExecution"))
+    assert response["statusCode"] == 502
     claim, release = ddb.updates
     run = claim["ExpressionAttributeValues"][":run"]
     assert release["ConditionExpression"] == "run_id = :run AND item_status = :busy"
     assert release["ExpressionAttributeValues"] == {**restore, ":run": run, ":busy": {"S": "crawl_in_progress"}}
-    assert release["UpdateExpression"].endswith("REMOVE run_id") is removes
+    removed = release["UpdateExpression"].split(" REMOVE ")[1].split(", ")
+    assert removed == (["run_id", "updated_at"] if removes else ["updated_at"])
 
 
 def test_recrawl_re_crawls_the_root_even_with_failed_children():
@@ -742,9 +746,10 @@ def test_a_retry_that_fails_to_start_is_audited(caplog):
     caplog.set_level("INFO")
     ddb = FakeDdb(root_row(), children=[kid("a", "crawl_failed")])
     with patch.object(handler, "ddb", ddb), patch.object(handler, "sfn") as sfn:
-        sfn.start_execution.side_effect = ClientError({"Error": {"Code": "ThrottlingException"}}, "StartExecution")
-        with pytest.raises(ClientError):
-            call("POST", "/sources/retry", {"url": ROOT_URL})
+        sfn.start_execution.side_effect = ClientError({
+            "Error": {"Code": "ThrottlingException"}, "ResponseMetadata": {"HTTPStatusCode": 429},
+        }, "StartExecution")
+        assert call("POST", "/sources/retry", {"url": ROOT_URL})["statusCode"] == 502
     assert [line["outcome"] for line in audit_lines(caplog)] == ["start_failed"]
 
 

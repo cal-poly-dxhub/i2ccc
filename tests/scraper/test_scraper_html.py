@@ -3,7 +3,7 @@ pages for each rule, and on saved snapshots of real Internet2 pages as regressio
 from bs4 import BeautifulSoup
 
 from i2cc_scraper import scraper
-from conftest import fixture_html
+from scraper_test_helpers import fixture_html
 
 PAGE = 'https://example.org/events/2025/'
 

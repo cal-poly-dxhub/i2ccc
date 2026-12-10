@@ -118,6 +118,8 @@ The script reads CDK outputs, builds the Vite bundle, syncs to S3 with cache hea
 
 The pipeline accepts files dropped into `s3://<bucket>/files-to-process/` and is driven by a Step Functions state machine. Ingestion is idempotent: processed files are tracked in DynamoDB and re-runs skip them unless the cache is reset.
 
+The router writes each run's work list to an S3 manifest. A Distributed Map reads the manifest and sends progress to the parent execution's run record.
+
 ### Option A — direct S3 upload
 
 ```bash

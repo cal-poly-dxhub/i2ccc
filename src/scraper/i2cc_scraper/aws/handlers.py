@@ -1,35 +1,9 @@
-"""Lambda handlers of the scraper state machine. One container image; each function runs one:
+"""Scraper workflow entry points. The execution name identifies the run.
 
-    crawl   {"input": {"url", "depth"?}, "run_id"}  claim the root on the dashboard, then crawl
-                                                    from url, storing each page as it's read
-            {"input": {"url", "retry": [...]}, ...} or, for a retry, fetch just those children
-                                                    of the root url again (each as a depth-0
-                                                    crawl), keeping them under it
-    plan    crawl's output                          dedupe the assets, expand Drive folders, dedupe
-    ingest  {"run_id", "url", "item"}               download and store one item (a Distributed Map
-                                                    runs it for every item in plan's items file)
-    report  plan's output                           what happened: the state machine's output;
-                                                    closes the crawl on the dashboard
-    execution_status                                closes crawls whose execution ended early
-
-Start an execution with {"url", "depth"?}, or {"url", "retry": [child URLs]} to retry some of a
-root's items (at most MAX_RETRY); its name is the run ID. Progress goes to the admin
-dashboard's documents table (DOCUMENTS_TABLE, docs/admin-table-design.md), one row per URL:
-only one crawl of a root runs at a time, and a URL whose content is unchanged is not stored again.
-
-Steps hand each other S3 keys, not data: a run's files are under <prefix>.runs/<run_id>/ (Step
-Functions state is limited to 256 KB). ingest raises TransientError for a failure worth
-retrying, which the state machine retries with backoff; everything else is a result.
-
-Content goes to SCRAPER_BUCKET (i2ccc's ingest bucket). Each item's Record and every run file
-go to SCRAPER_METADATA_BUCKET (the content bucket if unset), so the ingest bucket holds only what
-is ingested.
-
-Environment: SCRAPER_BUCKET, SCRAPER_METADATA_BUCKET, SCRAPER_PREFIX; DOCUMENTS_TABLE;
-SCRAPER_STATE_MACHINE_ARN (the reconciler); PROCESSED_FILES_TABLE, OPENSEARCH_ENDPOINT and
-INDEX_NAME (i2ccc's, so replaced files get ingested again; optional); GOOGLE_CREDENTIALS_SECRET
-(a Secrets Manager secret holding a service-account key; optional: public links without it);
-and I2CC_* settings (config.Config.from_env), e.g. I2CC_ALLOWED_START_DOMAINS=internet2.edu.
+Crawl accepts a root URL with either a depth or child URLs to retry. Plan writes
+the work list for the distributed map. Ingest stores one item per invocation
+and raises TransientError for retryable failures. Report closes the crawl.
+Intermediate files live under .runs/<run_id>/ in the metadata bucket.
 """
 import functools
 import hashlib
@@ -371,7 +345,8 @@ def report(event: dict, lambda_context) -> dict:
     if documents:
         # Items without a result (retries ran out, a task died) are still in progress: they fail.
         documents.finish(found['url'], run_id, reason='unavailable',
-                         error='Not stored: it kept failing temporarily (or timed out) after retries.')
+                         error='Not stored: it kept failing temporarily (or timed out) after retries.',
+                         failed_documents=len({row['url'] for row in failed if row['url'] != found['url']}))
     return {'run_id': run_id, 'url': found['url'],
             'counts': dict(Counter(r['status'] for r in rows)), 'truncated': found['truncated'],
             'failed': failed[:50], 'report_key': key}

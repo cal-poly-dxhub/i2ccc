@@ -33,13 +33,6 @@ def local_file(tmp_path, name, data: bytes):
     return path
 
 
-def name(store, key, suffix) -> str:
-    """What the store names key's file with this suffix (for the records built by record())."""
-    if isinstance(store, LocalStore):
-        return key + suffix
-    return store.file_name(record(key), suffix)
-
-
 def read(store, stored_name) -> bytes:
     if isinstance(store, LocalStore):
         return store.path(stored_name).read_bytes()
@@ -93,27 +86,27 @@ def test_staging_that_fails_leaves_nothing(any_store):
 
 
 def test_put_replaces_content_and_removes_files_no_longer_used(any_store, tmp_path):
-    any_store.put(record('google_drive/deck'), [('.pdf', local_file(tmp_path, 'd.pdf', b'v1'))])
-    any_store.put(record('google_drive/deck'), [('.pptx', local_file(tmp_path, 'd.pptx', b'v2'))])
+    first = any_store.put(record('google_drive/deck'), [('.pdf', local_file(tmp_path, 'd.pdf', b'v1'))])
+    second = any_store.put(record('google_drive/deck'), [('.pptx', local_file(tmp_path, 'd.pptx', b'v2'))])
     got = any_store.get('google_drive/deck')
-    assert got.files == [name(any_store, 'google_drive/deck', '.pptx')]
-    assert not exists(any_store, name(any_store, 'google_drive/deck', '.pdf'))
+    assert got.files == second.files
+    assert read(any_store, got.files[0]) == b'v2'
+    assert not exists(any_store, first.files[0])
 
 
 def test_put_can_add_files_and_keep_the_others(any_store, tmp_path):
-    video, vtt = name(any_store, 'youtube/v', '.mp4'), name(any_store, 'youtube/v', '.en.vtt')
-    any_store.put(record('youtube/v'), [('.mp4', local_file(tmp_path, 'v.mp4', b'video'))])
-    stored = any_store.get('youtube/v')
-    any_store.put(stored, [('.en.vtt', local_file(tmp_path, 's.vtt', b'WEBVTT'))],
-                  keep_other_files=True)
-    assert any_store.get('youtube/v').files == [video, vtt]
+    stored = any_store.put(record('youtube/v'), [('.mp4', local_file(tmp_path, 'v.mp4', b'video'))])
+    video, = stored.files
+    with_captions = any_store.put(stored, [('.en.vtt', local_file(tmp_path, 's.vtt', b'WEBVTT'))],
+                                  keep_other_files=True)
+    assert any_store.get('youtube/v').files == with_captions.files
     assert read(any_store, video) == b'video'
     # adding a file under a suffix that exists replaces just that file
     again = any_store.get('youtube/v')
-    any_store.put(again, [('.en.vtt', local_file(tmp_path, 's2.vtt', b'WEBVTT 2'))],
-                  keep_other_files=True)
-    assert any_store.get('youtube/v').files == [video, vtt]
-    assert read(any_store, vtt) == b'WEBVTT 2'
+    any_store.put(again, [('.en.vtt', local_file(tmp_path, 's2.vtt', b'WEBVTT 2'))], keep_other_files=True)
+    kept, captions = any_store.get('youtube/v').files
+    assert kept == video
+    assert read(any_store, captions) == b'WEBVTT 2'
 
 
 def test_put_record_changes_only_metadata(any_store, tmp_path):
@@ -121,14 +114,14 @@ def test_put_record_changes_only_metadata(any_store, tmp_path):
     stored.found_on = ['https://example.org/one', 'https://example.org/two']
     any_store.put_record(stored)
     assert any_store.get('pages/abc123').found_on == stored.found_on
-    assert read(any_store, name(any_store, 'pages/abc123', '.txt')) == b'text'
+    assert read(any_store, stored.files[0]) == b'text'
 
 
 def test_delete(any_store, tmp_path):
-    any_store.put(record(), [('.txt', local_file(tmp_path, 'a.txt', b'text'))])
+    stored = any_store.put(record(), [('.txt', local_file(tmp_path, 'a.txt', b'text'))])
     any_store.delete('pages/abc123')
     assert any_store.get('pages/abc123') is None
-    assert not exists(any_store, name(any_store, 'pages/abc123', '.txt'))
+    assert not exists(any_store, stored.files[0])
     any_store.delete('pages/abc123')  # deleting again is fine
 
 
@@ -167,8 +160,8 @@ def test_get_tags_each_version_and_the_tag_is_not_stored_in_the_record(any_store
 
 
 def test_a_write_based_on_a_stale_read_is_refused_and_changes_nothing(any_store, tmp_path):
-    pdf = name(any_store, 'google_drive/deck', '.pdf')
-    any_store.put(record('google_drive/deck'), [('.pdf', local_file(tmp_path, 'd.pdf', b'v1'))])
+    stored = any_store.put(record('google_drive/deck'), [('.pdf', local_file(tmp_path, 'd.pdf', b'v1'))])
+    pdf, = stored.files
     stale = any_store.get('google_drive/deck')
     any_store.put_record(replace(stale, title='someone else was here'))     # a second writer
 
@@ -201,7 +194,7 @@ def test_expected_none_means_there_must_be_no_record_yet(any_store, tmp_path):
         any_store.put(record(), [('.txt', local_file(tmp_path, 'b.txt', b'y'))], expected=None)
     with pytest.raises(ConflictError):
         any_store.put_record(record(), expected=None)
-    assert read(any_store, name(any_store, 'pages/abc123', '.txt')) == b'x'
+    assert read(any_store, first.files[0]) == b'x'
 
 
 def test_expected_must_be_a_record_that_was_read_from_the_store(any_store):

@@ -1,37 +1,7 @@
-"""Download what the scraper finds -- web pages, Drive/Docs files, website files, YouTube and
-Panopto recordings -- into a Store (see store.py), with a metadata Record for each.
-
-    ingest(entry, ctx)             -> DownloadResult  One crawl entry (or URL) into ctx.store.
-                                                      Raises TransientError for failures that
-                                                      are worth retrying later.
-    save_page(entry, ctx)          -> DownloadResult  A crawled page's text.
-    download(url, out)             -> DownloadResult  ingest() with a one-off Context; never
-                                                      raises for a failed download.
-    download_all(entries, out)     -> list[...]       Everything in a crawl_for_ingest() result.
-
-A Context holds what a run shares: the store, options, config, HTTP session, and Drive client.
-
-Change detection -- re-running over the same crawl writes only what changed:
-  * Each item is stored under a key built from its URL or ID (pages/<url hash>,
-    google_drive/<file id>, ...), so its previous Record is one lookup away.
-  * Where the source says cheaply whether it changed, nothing is downloaded when it hasn't:
-    Drive API modifiedTime/md5Checksum; a website file's ETag/Last-Modified (sent back as
-    If-None-Match/If-Modified-Since). YouTube and Panopto recordings don't change once stored.
-  * Otherwise the content is downloaded and its SHA-256 compared with the Record's: if it's
-    the same, nothing is written. Crawled pages are always in this group: internet2.edu sends
-    no ETag and ignores conditional requests (and the crawl fetched them anyway).
-  * An unchanged item whose metadata changed (e.g. linked from one more page) gets only its
-    Record rewritten. Options.force downloads everything again.
-
-Failures: a permanent one (not shared, deleted, unsupported link, ...) is returned as a FAILED
-result with a Reason; a temporary one that outlasted the retries (timeouts, HTTP 429/5xx) makes
-ingest() raise TransientError, so an orchestrator can retry it later.
-
-Google Drive is reached through the Drive API if the Context has a DriveClient (which also
-reaches files shared only with the service account), else through public links.
+"""Public download API. ingest raises TransientError for retryable failures.
+The one-off download wrapper returns a failed DownloadResult instead.
 """
-# The package split one module into several; these re-exports keep every name that
-# downloader.X used to have, so callers and `python -m i2cc_scraper.downloader` work as before.
+# Preserve imports used by existing callers of the downloader module.
 from ..config import Config  # noqa: F401
 from ..scraper import CrawlResult  # noqa: F401
 from ..scraper import FAILED as FAILED_PAGE  # noqa: F401
@@ -85,4 +55,4 @@ from .cli import (  # noqa: F401
 
 import logging  # noqa: E402
 
-log = logging.getLogger('i2cc_scraper.downloader')  # the package's logger, as before
+log = logging.getLogger('i2cc_scraper.downloader')

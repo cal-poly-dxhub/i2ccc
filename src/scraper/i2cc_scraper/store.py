@@ -96,9 +96,11 @@ class Record:
     # What `expected=` is checked against. Ignored when comparing Records.
     etag: str = field(default='', compare=False, repr=False)
 
-    def to_json(self) -> str:
+    def to_json(self, *, manifest_revision: str = '') -> str:
         data = asdict(self)
         data.pop('etag')
+        if manifest_revision:
+            data['manifest_revision'] = manifest_revision
         return json.dumps(data, indent=2, ensure_ascii=False)
 
     @classmethod

@@ -20,7 +20,7 @@ from ..url_classifier import GOOGLE_DRIVE, classify_url
 if TYPE_CHECKING:
     from ..drive_api import DriveClient
 
-log = logging.getLogger('i2cc_scraper.downloader')  # one logger, as before
+log = logging.getLogger('i2cc_scraper.downloader')
 
 
 def download_all(entries: Iterable['dict | str | object'], out: 'Store | Path | str' = 'downloads',

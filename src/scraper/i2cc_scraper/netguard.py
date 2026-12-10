@@ -1,16 +1,7 @@
-"""Guards for URLs that come from outside: staff-submitted start URLs, and every link followed.
+"""Validate crawl start URLs and check redirect hosts before sending requests.
 
-    validate_start_url(url, config)  Raise UnsafeURLError unless url may be crawled: http(s),
-                                     in config.allowed_start_domains (if set), and not resolving
-                                     to a private/internal address.
-    GuardedAdapter                   A requests adapter that checks the host of every request it
-                                     sends -- including each redirect hop -- so a public page
-                                     can't redirect the crawler to an internal service.
-
-The point is SSRF: in AWS, a URL like http://169.254.169.254/ or http://10.0.3.7:8080/ reaches
-things that must never be fetched on a user's behalf. Known gap: DNS rebinding (the name resolves
-to a public address when checked and a private one when connected) -- closing that needs pinning
-the checked IP for the connection, or an egress proxy/VPC rules, which is the real fix in AWS.
+DNS checks do not pin the connection address. Network egress controls must enforce
+the public-address boundary for the actual connection.
 """
 import ipaddress
 import socket
@@ -40,7 +31,7 @@ def validate_start_url(url: str, config: Optional[Config] = None) -> str:
     host = (parsed.hostname or '').lower().rstrip('.')
     if not host:
         raise UnsafeURLError(f'No host in URL: {url}')
-    if is_youtube_host(url):  # a single video is downloaded; YouTube pages are never read
+    if is_youtube_host(url):
         raise UnsafeURLError(
             'YouTube pages are never crawled -- only a single video can be fetched. Give the '
             "video's own link (https://www.youtube.com/watch?v=<id>), not a playlist, channel, "

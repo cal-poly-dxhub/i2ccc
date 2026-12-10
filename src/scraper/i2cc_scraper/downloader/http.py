@@ -16,7 +16,7 @@ from ..scraper import timeout_of
 from ..store import Staged
 from ..url_classifier import extension_for_mime
 
-log = logging.getLogger('i2cc_scraper.downloader')  # one logger, as before
+log = logging.getLogger('i2cc_scraper.downloader')
 
 
 @dataclass

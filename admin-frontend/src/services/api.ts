@@ -65,6 +65,7 @@ function toChild(item: DdbItem): Child {
     addedAt: str(item, 'crawl_ts'),
     level: Number(item.level?.N ?? 1),
     parentUrl: item.parent_url?.S,
+    deleteRevision: item.delete_revision?.S,
     deletion: toDeletion(item),
   };
 }
@@ -79,6 +80,7 @@ function toSource(item: RootItem): Source {
     title: str(item, 'title') || url,
     type: str(item, 'item_type') as Source['type'],
     status: str(item, 'item_status') as Source['status'],
+    runId: item.run_id?.S,
     ingestionStatus: ingestionStatus === 'in_progress' || ingestionStatus === 'completed' ? ingestionStatus : undefined,
     ingestionError: item.ingestion_error?.S,
     addedAt: str(item, 'crawl_ts'),
@@ -86,6 +88,7 @@ function toSource(item: RootItem): Source {
     children: (item.children ?? []).map(toChild),
     childrenTruncated: item.children_truncated ?? false,
     childrenNextCursor: item.children_next_token,
+    deleteRevision: item.delete_revision?.S,
     deletion: toDeletion(item),
   };
 }
@@ -101,6 +104,23 @@ export async function listChildren(url: string, cursor: string): Promise<Childre
   const query = new URLSearchParams({ url, page_token: cursor });
   const data = await request<{ items: DdbItem[]; next_token?: string | null }>('GET', `sources/children?${query}`);
   return { children: data.items.map(toChild), nextCursor: data.next_token ?? undefined };
+}
+
+interface CrawlStatus {
+  url: string;
+  run_id: string | null;
+  status: Source['status'];
+  last_crawl?: { run_id: string; outcome: 'failed' | 'partial' | 'completed'; failed_documents: number };
+}
+
+export async function listCrawlStatuses(urls: string[], signal: AbortSignal) {
+  const statuses = new Map<string, CrawlStatus>();
+  for (let start = 0; start < urls.length; start += 50) {
+    const { items } = await request<{ items: CrawlStatus[] }>('POST', 'sources/crawl-status',
+      { urls: urls.slice(start, start + 50) }, signal);
+    for (const item of items) statuses.set(item.url, item);
+  }
+  return statuses;
 }
 
 interface DeleteResponse {
@@ -157,8 +177,9 @@ function deletionResponse(data: DeleteResponse): DeletionOperation {
   };
 }
 
-function deletionTarget({ url, rootUrl, addedAt }: DeleteTarget) {
-  return { url, ...(rootUrl ? { root_url: rootUrl } : {}), ...(addedAt ? { crawl_ts: addedAt } : {}) };
+function deletionTarget({ url, rootUrl, revision }: DeleteTarget) {
+  if (!revision) throw new ApiError(409, 'Refresh the sources list before deleting this item.');
+  return { url, ...(rootUrl ? { root_url: rootUrl } : {}), revision };
 }
 
 export const MAX_DELETE_ITEMS = 25;

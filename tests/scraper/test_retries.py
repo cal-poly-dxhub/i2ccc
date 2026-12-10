@@ -6,7 +6,7 @@ import requests
 
 from dataclasses import replace
 
-from conftest import OK_PAGE, flaky
+from scraper_test_helpers import OK_PAGE, flaky
 from i2cc_scraper import config, downloader, scraper
 
 @pytest.mark.parametrize('status', [429, 500, 502, 503, 504])

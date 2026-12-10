@@ -1,6 +1,7 @@
 """S3Store specifics, against Moto's in-process S3: the layout and object metadata i2ccc's ingestion
 reads, streaming big downloads, and telling ingestion about replaced files."""
 import hashlib
+import re
 from dataclasses import replace
 from datetime import timedelta
 
@@ -51,10 +52,11 @@ def keys(store):
 
 # --- layout and metadata ---------------------------------------------------------------------
 
-def test_files_are_named_by_title_under_a_content_hash(s3_store, tmp_path):
+def test_files_are_named_by_title_under_a_publication(s3_store, tmp_path):
     stored = s3_store.put(record(title='Cloud Forum: Day 1 / Keynote'),
                           [('.pdf', local(tmp_path, 'd.pdf', b'%PDF'))])
-    assert stored.files == ['google_drive/deck/aaaaaaaaaaaa/Cloud Forum Day 1 Keynote.pdf']
+    assert re.fullmatch(r'google_drive/deck/aaaaaaaaaaaa-[0-9a-f]{32}/Cloud Forum Day 1 Keynote\.pdf',
+                        stored.files[0])
     assert keys(s3_store) == ['google_drive/deck.metadata.json', stored.files[0]]
 
 
@@ -70,7 +72,7 @@ def test_file_titles_are_safe_ascii_names(title, expected):
                                            ('Notes.de', '.en.vtt'), ('Report 2026.final', '.mp4')])
 def test_the_suffix_is_found_again_from_the_name(s3_store, title, suffix):
     rec = record(title=title)
-    assert s3_store.suffix_of(rec.key, s3_store.file_name(rec, suffix)) == suffix
+    assert s3_store.suffix_of(rec.key, s3_store.file_name(rec, suffix, 'generation')) == suffix
 
 
 def test_objects_carry_the_metadata_ingestion_reads(s3_store, tmp_path):
@@ -132,19 +134,21 @@ def test_new_content_makes_ingestion_forget_the_old_files(s3_store, told, tmp_pa
 
 
 def test_the_same_content_stored_again_is_not_reingested(s3_store, told, tmp_path):
-    s3_store.put(record(), [('.txt', local(tmp_path, 'a.txt', b'text'))])
-    s3_store.put(record(), [('.txt', local(tmp_path, 'b.txt', b'text'))])   # e.g. links changed
+    first = s3_store.put(record(), [('.txt', local(tmp_path, 'a.txt', b'text'))])
+    second = s3_store.put(record(), [('.txt', local(tmp_path, 'b.txt', b'text'))])
+    assert second.files == first.files
     assert told.calls == []
 
 
 def test_captions_fetched_again_are_reingested(s3_store, told, tmp_path):
     video = s3_store.put(record('youtube/v'), [('.mp4', local(tmp_path, 'v.mp4', b'video'))])
-    s3_store.put(s3_store.get('youtube/v'), [('.en.vtt', local(tmp_path, 'a.vtt', b'1'))],
-                 keep_other_files=True)
+    first = s3_store.put(s3_store.get('youtube/v'), [('.en.vtt', local(tmp_path, 'a.vtt', b'1'))],
+                         keep_other_files=True)
     assert told.calls == []
     stored = s3_store.put(s3_store.get('youtube/v'), [('.en.vtt', local(tmp_path, 'b.vtt', b'2'))],
                           keep_other_files=True)
-    assert set(told.calls) == {s3_store.uri(stored.files[1])}
+    assert set(told.calls) == {s3_store.uri(first.files[1])}
+    assert stored.files[1] != first.files[1]
     assert video.files[0] == stored.files[0]
 
 
@@ -181,6 +185,23 @@ def test_a_write_that_loses_a_race_removes_what_it_placed(s3_store, tmp_path, mo
     theirs = s3_store.get(base.key)
     assert theirs.title == 'Theirs'
     assert keys(s3_store) == ['google_drive/deck.metadata.json', theirs.files[0]]
+
+
+def test_republishing_old_content_survives_a_concurrent_cleanup(s3_store, tmp_path, monkeypatch):
+    original = local(tmp_path, 'a.pdf', b'v1')
+    first = s3_store.put(record(sha='1' * 64), [('.pdf', original)])
+    delete = s3_store._delete
+
+    def republish_before_cleanup(names):
+        monkeypatch.setattr(s3_store, '_delete', delete)
+        s3_store.put(record(sha='1' * 64), [('.pdf', original)], expected=s3_store.get(first.key))
+        delete(names)
+
+    monkeypatch.setattr(s3_store, '_delete', republish_before_cleanup)
+    s3_store.put(record(sha='2' * 64), [('.pdf', local(tmp_path, 'b.pdf', b'v2'))], expected=first)
+
+    current = s3_store.get(first.key)
+    assert s3_store.read(current.files[0]) == b'v1'
 
 
 def test_leftovers_of_a_killed_write_are_removed_once_old(s3_store, tmp_path, monkeypatch):

@@ -34,6 +34,7 @@ export interface DeleteTarget {
   url: string;
   title: string;
   addedAt: string;
+  revision?: string;
   rootUrl?: string;
   includeDescendants?: boolean;
 }
@@ -70,6 +71,7 @@ export interface Child {
   level: number;
   /** The page that discovered this URL, if recorded. */
   parentUrl?: string;
+  deleteRevision?: string;
   deletion?: Deletion;
 }
 
@@ -81,6 +83,7 @@ export interface Source {
   url: string;
   type: SourceType;
   status: SourceStatus;
+  runId?: string;
   ingestionStatus?: IngestionStatus;
   ingestionError?: string;
   addedAt: string; // crawl_ts, ISO timestamp
@@ -91,6 +94,7 @@ export interface Source {
   /** True if the server returned only the first of more children. */
   childrenTruncated: boolean;
   childrenNextCursor?: string;
+  deleteRevision?: string;
   deletion?: Deletion;
 }
 
