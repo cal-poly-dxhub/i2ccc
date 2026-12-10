@@ -1,4 +1,6 @@
-import type { Child, ChildrenPage, Deletion, DeletionOperation, DeleteStatus, DeleteTarget, Source, SourcesPage } from '../types';
+import type {
+  Child, ChildrenPage, Deletion, DeletionOperation, DeletionProgress, DeleteStatus, DeleteTarget, Source, SourcesPage,
+} from '../types';
 
 // In development Vite proxies /api/ to the deployed API (see vite.config.ts), which avoids CORS
 const baseUrl = import.meta.env.DEV ? '/api/' : (import.meta.env.VITE_API_ENDPOINT as string);
@@ -102,8 +104,10 @@ interface DeleteResponse {
   operation_id: string;
   status: DeleteStatus;
   message?: string;
+  progress?: DeletionProgress;
   url?: string;
   root_url?: string;
+  include_descendants?: boolean;
   items?: {
     url: string;
     root_url?: string;
@@ -122,17 +126,29 @@ function deletionResponse(data: DeleteResponse): DeletionOperation {
         !item || typeof item.url !== 'string' || !item.url || !validDeleteStatus(item.status))))) {
     throw new Error('The server did not return a deletion status.');
   }
+  const { phase, total, removed } = data.progress ?? {};
+  let progress: DeletionProgress | undefined;
+  if (phase === 'preparing' || phase === 'waiting_for_search' || phase === 'verifying') {
+    progress = { phase };
+    if (total !== undefined && removed !== undefined &&
+        Number.isSafeInteger(total) && Number.isSafeInteger(removed) && total > 0 && removed >= 0 && removed <= total) {
+      progress = { phase, total, removed };
+    }
+  }
   return {
     id: data.operation_id,
     status: data.status,
     message: data.message,
+    progress,
     url: data.url,
     rootUrl: data.root_url,
+    includeDescendants: data.include_descendants === true,
     items: data.items?.map((item) => ({
       url: item.url,
       rootUrl: item.root_url,
       status: item.status,
       message: item.message,
+      progress,
       existingOperationId: item.existing_operation_id,
     })),
   };
@@ -153,6 +169,11 @@ function deletionRequest(method: 'GET' | 'POST', path: string, timeout: number, 
 
 export const deleteDocuments = (targets: DeleteTarget[], requestId: string) =>
   deletionRequest('POST', 'sources/delete', 30_000, { items: targets.map(deletionTarget), request_id: requestId });
+
+export const deleteBranch = (target: DeleteTarget, requestId: string) =>
+  deletionRequest('POST', 'sources/delete', 30_000, {
+    ...deletionTarget(target), include_descendants: true, request_id: requestId,
+  });
 
 export const getDeletionStatus = (id: string) =>
   deletionRequest('GET', `sources/delete/status?${new URLSearchParams({ operation_id: id })}`, 10_000);

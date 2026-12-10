@@ -14,7 +14,11 @@ export default function DeleteModal({ target, count, onClose, onSubmit }: Props)
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const kind = target?.rootUrl ? 'document' : 'source';
+  const withDocuments = target?.includeDescendants;
   const action = target ? `Delete ${kind}` : `Delete ${count} selected document${count === 1 ? '' : 's'}`;
+  const title = withDocuments
+    ? target.rootUrl ? 'Delete this document and everything under it' : 'Delete source and its documents'
+    : action;
 
   useEffect(() => {
     const node = dialog.current;
@@ -60,7 +64,7 @@ export default function DeleteModal({ target, count, onClose, onSubmit }: Props)
       <form className="flex flex-col gap-5 p-6" onSubmit={submit}>
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <h2 id="delete-title" className="text-lg font-semibold tracking-tight">{action}?</h2>
+            <h2 id="delete-title" className="text-lg font-semibold tracking-tight">{title}?</h2>
             {target && (
               <>
                 <div className="mt-2 break-words text-sm font-medium">{target.title}</div>
@@ -68,7 +72,9 @@ export default function DeleteModal({ target, count, onClose, onSubmit }: Props)
               </>
             )}
             <p id="delete-description" className="mt-3 text-sm text-[var(--color-text-secondary)]">
-              {target ? `This deletes the selected ${kind}’s stored content and search entries. A later crawl can add it again.` :
+              {withDocuments
+                ? 'This removes the selected item and all its documents from storage and search, including documents outside the current page. Shared content stays available through other dashboard entries. A later crawl can add these items again.'
+                : target ? `This deletes the selected ${kind}’s stored content and search entries. A later crawl can add it again.` :
                 'This deletes stored content and search entries for only the selected documents. A later crawl can add them again.'}
             </p>
           </div>
@@ -81,7 +87,7 @@ export default function DeleteModal({ target, count, onClose, onSubmit }: Props)
           <button ref={cancel} type="button" className="btn-secondary" disabled={submitting} onClick={close}>Cancel</button>
           <button type="submit" className="btn-primary btn-danger" disabled={submitting}>
             {submitting && <Loader2 size={14} aria-hidden="true" className="spin" />}
-            {submitting ? 'Requesting…' : action}
+            {submitting ? 'Requesting…' : withDocuments ? 'Delete all' : action}
           </button>
         </div>
       </form>

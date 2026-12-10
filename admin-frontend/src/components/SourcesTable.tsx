@@ -43,8 +43,10 @@ function groupChildren(source: Source) {
   const byUrl = new Map(source.children.map((child) => [child.url, child]));
   const byParent = new Map<string, Child[]>();
   const depthGroups = new Map<number, string>();
+  const linkedParents = new Set<string>();
   for (const child of source.children) {
     const parent = child.parentUrl ? byUrl.get(child.parentUrl) : undefined;
+    if (parent) linkedParents.add(parent.id);
     let parentId = source.id;
     if (parent && parent.level === child.level - 1) {
       parentId = parent.id;
@@ -57,7 +59,7 @@ function groupChildren(source: Source) {
     if (siblings) siblings.push(child);
     else byParent.set(parentId, [child]);
   }
-  return { byParent, depthGroups: [...depthGroups].sort(([a], [b]) => a - b) };
+  return { byParent, linkedParents, depthGroups: [...depthGroups].sort(([a], [b]) => a - b) };
 }
 
 function documentToggleText(count: number, open: boolean) {
@@ -74,7 +76,8 @@ function selectionKey({ url, rootUrl, addedAt }: DeleteTarget) {
 
 function visibleChildren(tree: ReturnType<typeof groupChildren>, parentId: string, expanded: Set<string>): Child[] {
   return (tree.byParent.get(parentId) ?? []).flatMap((child) =>
-    expanded.has(child.id) ? [child, ...visibleChildren(tree, child.id, expanded)] : [child]);
+    expanded.has(child.id) && !deletionPending(child.deletion)
+      ? [child, ...visibleChildren(tree, child.id, expanded)] : [child]);
 }
 
 function ignoreRowClick(event: MouseEvent) {
@@ -167,7 +170,7 @@ export default function SourcesTable({
     const targets = new Map<string, DeleteTarget>();
     const bySource = new Map<string, string[]>();
     for (const { source, hasChildren, locked, deletionBusy, tree } of views) {
-      if (locked) continue;
+      if (locked || deletionPending(source.deletion)) continue;
       if (!hasChildren && !deletionBusy) {
         const target = targetFor(source);
         targets.set(selectionKey(target), target);
@@ -220,7 +223,10 @@ export default function SourcesTable({
     lastClickedRef.current = id;
   };
 
-  const deleteOne = (target: DeleteTarget) => selectDelete({ target, submit: prepareDelete([target]) });
+  const deleteOne = (item: DeleteTarget, includeDescendants: boolean) => {
+    const target = { ...item, includeDescendants };
+    selectDelete({ target, submit: prepareDelete([target]) });
+  };
   const deleteSelection = () => {
     const submit = prepareDelete(selection);
     selectDelete({
@@ -317,28 +323,33 @@ export default function SourcesTable({
                 <th scope="col" className="px-5 py-3 font-semibold">Source</th>
                 <th scope="col" className="w-[7.5rem] px-5 py-3 font-semibold">Type</th>
                 <th scope="col" className="w-[7.5rem] px-5 py-3 font-semibold">Added</th>
-                <th scope="col" className="w-[15rem] px-5 py-3 font-semibold">Status</th>
+                <th scope="col" className="w-[17rem] px-5 py-3 font-semibold">Status</th>
               </tr>
             </thead>
             <tbody>
               {views.map(({ source, hasChildren, open, locked, deletionBusy, tree }) => {
                 const depth = source.crawlDepth === undefined ? '' : `Depth ${source.crawlDepth}`;
-                const summary = [depth, childSummary(source)].filter(Boolean).join(' · ');
+                const docsText = childSummary(source);
                 const failed = source.children.filter((c) => FAILED_CHILD.includes(c.status)).length;
                 const retryable = source.children.filter((c) => c.status === 'crawl_failed').length;
                 const rootTarget = targetFor(source);
                 const rootId = selectionKey(rootTarget);
                 const rootSelectable = selectMode && eligible.has(rootId);
                 const rootSelected = rootSelectable && selected.has(rootId);
-                const rootExpandable = selectMode && hasChildren;
+                const rootExpandable = hasChildren;
                 const sourceChildIds = eligibleBySource.get(source.id) ?? [];
                 const allSourceSelected = sourceChildIds.length > 0 && sourceChildIds.every((id) => selected.has(id));
+                const showSelectAll = selectMode && open && sourceChildIds.length > 0;
 
-                const renderChildren = (parentId: string, ancestorLines: boolean[] = []): ReactNode =>
+                const renderChildren = (parentId: string, ancestorLines: boolean[] = [],
+                                        parentDeleting = deletionPending(source.deletion)): ReactNode =>
                   tree?.byParent.get(parentId)?.map((child, i, siblings) => {
                     const last = i === siblings.length - 1;
                     const childCount = tree.byParent.get(child.id)?.length ?? 0;
                     const childOpen = childCount > 0 && expanded.has(child.id);
+                    const withDocuments = tree.linkedParents.has(child.id) ||
+                      (source.childrenTruncated && (child.type === 'page' || child.type === 'document'));
+                    const childDeleting = deletionPending(child.deletion);
                     const key = `${source.id} ${child.id}`;
                     const childTarget = targetFor(child, source.url);
                     const childSelectionId = selectionKey(childTarget);
@@ -363,12 +374,12 @@ export default function SourcesTable({
                               busy={sending?.key === key}
                               onClick={() => send(key, source, { items: [child.url] })}
                             />
-                            <DeleteButton title={child.title} deletion={child.deletion}
-                              disabled={locked || child.status === 'crawl_in_progress' || deletionPending(child.deletion)}
-                              onClick={() => deleteOne(childTarget)} />
+                            <DeleteButton title={child.title} deletion={child.deletion} withDocuments={withDocuments}
+                              disabled={locked || parentDeleting || child.status === 'crawl_in_progress' || childDeleting}
+                              onClick={() => deleteOne(childTarget, withDocuments)} />
                           </div>}
                         />
-                        {childOpen && renderChildren(child.id, [...ancestorLines, !last])}
+                        {childOpen && renderChildren(child.id, [...ancestorLines, !last], parentDeleting || childDeleting)}
                       </Fragment>
                     );
                   });
@@ -406,32 +417,47 @@ export default function SourcesTable({
                             />
                           )}
                           <div className="min-w-0 flex-1">
-                            <span className="break-words font-semibold">{source.title}</span>
-                            {summary && (
-                              <span className="ml-2 text-xs tabular-nums text-[var(--color-text-secondary)]">
-                                {summary}
-                              </span>
-                            )}
-                            {selectMode && open && sourceChildIds.length > 0 && (
-                              <button
-                                type="button"
-                                className="source-select-btn ml-2 tabular-nums"
-                                onClick={() => {
-                                  setSelected((previous) => {
-                                    const next = new Set(previous);
-                                    for (const id of sourceChildIds) {
-                                      if (allSourceSelected) next.delete(id);
-                                      else next.add(id);
-                                    }
-                                    return next;
-                                  });
-                                  lastClickedRef.current = null;
-                                }}
-                              >
-                                {allSourceSelected ? 'Deselect all' : `Select all (${sourceChildIds.length})`}
-                              </button>
-                            )}
+                            <div className="break-words font-semibold">{source.title}</div>
                             <div className="mt-0.5 break-all font-mono text-xs text-[var(--color-text-secondary)]">{source.url}</div>
+                            {(docsText || depth || showSelectAll) && (
+                              <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-[var(--color-text-muted)]">
+                                {docsText && (
+                                  hasChildren ? (
+                                    <button
+                                      type="button"
+                                      className="meta-toggle tabular-nums"
+                                      aria-expanded={open}
+                                      onClick={() => toggle(source.id)}
+                                    >
+                                      {docsText}
+                                    </button>
+                                  ) : (
+                                    <span className="tabular-nums">{docsText}</span>
+                                  )
+                                )}
+                                {docsText && depth && <span aria-hidden="true">·</span>}
+                                {depth && <span className="tabular-nums">{depth}</span>}
+                                {showSelectAll && (
+                                  <button
+                                    type="button"
+                                    className="source-select-btn ml-1 tabular-nums"
+                                    onClick={() => {
+                                      setSelected((previous) => {
+                                        const next = new Set(previous);
+                                        for (const id of sourceChildIds) {
+                                          if (allSourceSelected) next.delete(id);
+                                          else next.add(id);
+                                        }
+                                        return next;
+                                      });
+                                      lastClickedRef.current = null;
+                                    }}
+                                  >
+                                    {allSourceSelected ? 'Deselect all' : `Select all (${sourceChildIds.length})`}
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </div>
                         </div>
                       </td>
@@ -441,6 +467,8 @@ export default function SourcesTable({
                         <div className="flex items-center gap-2">
                           {deletionPending(source.deletion) ? <DeleteProgress deletion={source.deletion} /> : (
                             <StatusBadge status={source.status} failedCount={failed} childrenTruncated={source.childrenTruncated} />
+                          )}
+                            </div>
                           )}
                           {!selectMode && (
                             <div className="ml-auto flex shrink-0 items-center gap-1">
@@ -458,14 +486,12 @@ export default function SourcesTable({
                                 onHold={retryable > 0 ? () => send(source.id, source, { recrawl: true }) : undefined}
                                 holdLabel={`Re-crawl everything under ${source.title}`}
                               />
-                              {!hasChildren && (
-                                <DeleteButton title={source.title} deletion={source.deletion}
-                                  disabled={locked || deletionBusy} onClick={() => deleteOne(rootTarget)} />
-                              )}
+                              <DeleteButton title={source.title} deletion={source.deletion} withDocuments={hasChildren}
+                                disabled={locked || deletionBusy} onClick={() => deleteOne(rootTarget, hasChildren)} />
                             </div>
                           )}
                         </div>
-                        <DeleteProgressMessage deletion={source.deletion} />
+                        <DeleteProgressDetails deletion={source.deletion} title={source.title} />
                         <DeleteFailure deletion={source.deletion} />
                       </td>
                     </tr>
@@ -476,25 +502,31 @@ export default function SourcesTable({
                       return (
                         <Fragment key={id}>
                           <tr
-                            className={`child-row border-b border-[var(--color-border-soft)]${selectMode ? ' row-selectable' : ''}`}
-                            onClick={selectMode ? (event) => {
+                            className="child-row row-selectable border-b border-[var(--color-border-soft)]"
+                            onClick={(event) => {
                               if (!ignoreRowClick(event)) toggle(id);
-                            } : undefined}
+                            }}
                           >
                             <td className="px-5 py-2.5">
                               <div className="child-indent">
                                 <span className="tree" aria-hidden="true" />
-                                <div className="min-w-0">
+                                <div className="flex min-w-0 flex-1 items-start gap-1.5">
                                   <RowToggle
                                     label={`${action} at depth ${depth} with no parent shown for ${source.title}`}
                                     open={groupOpen}
                                     onToggle={() => toggle(id)}
-                                  >
-                                    <span className="min-w-0">
-                                      Depth {depth} · Parent unavailable
-                                      <span className="ml-2 inline-block text-xs text-[var(--color-text-secondary)]">{action}</span>
-                                    </span>
-                                  </RowToggle>
+                                  />
+                                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                                    <span>Depth {depth} · Parent unavailable</span>
+                                    <button
+                                      type="button"
+                                      className="meta-toggle tabular-nums"
+                                      aria-expanded={groupOpen}
+                                      onClick={() => toggle(id)}
+                                    >
+                                      {action}
+                                    </button>
+                                  </div>
                                 </div>
                               </div>
                             </td>
@@ -722,17 +754,16 @@ function RetryButton({
   return <Tooltip text={disabled || busy ? undefined : tooltip} centered>{renderButton}</Tooltip>;
 }
 
-function RowToggle({ label, open, onToggle, children }: {
+function RowToggle({ label, open, onToggle }: {
   label: string;
   open: boolean;
   onToggle?: () => void;
-  children?: ReactNode;
 }) {
   if (!onToggle) return <span className="row-toggle-spacer" aria-hidden="true" />;
   return (
     <button
       type="button"
-      className={children ? 'row-toggle row-toggle-labeled' : 'row-toggle'}
+      className="row-toggle"
       aria-expanded={open}
       aria-label={label}
       onClick={onToggle}
@@ -740,7 +771,6 @@ function RowToggle({ label, open, onToggle, children }: {
       <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center" aria-hidden="true">
         <ChevronRight size={14} className={open ? 'rotate-90' : ''} />
       </span>
-      {children}
     </button>
   );
 }
@@ -793,16 +823,19 @@ function ChildRow({ child, selectMode, selectable, selected, onToggleSelect, anc
 }) {
   const action = documentToggleText(childCount, open);
   const canPick = selectMode && selectable;
+  const canExpandRow = !selectMode && childCount > 0;
   return (
     <tr
       className={`child-row ${last ? 'border-b border-[var(--color-border)]' : 'border-b border-[var(--color-border-soft)]'}${
-        canPick ? ' row-selectable' : ''
+        canPick || canExpandRow ? ' row-selectable' : ''
       }${canPick && selected ? ' row-selected' : ''}`}
       onMouseDown={canPick ? (event) => {
         if (event.shiftKey) event.preventDefault();
       } : undefined}
-      onClick={canPick ? (event) => {
-        if (!ignoreRowClick(event)) onToggleSelect(!selected, event.shiftKey);
+      onClick={canPick || canExpandRow ? (event) => {
+        if (ignoreRowClick(event)) return;
+        if (canPick) onToggleSelect(!selected, event.shiftKey);
+        else onToggle();
       } : undefined}
     >
       <td className="py-2.5 pl-5 pr-5">
@@ -811,51 +844,35 @@ function ChildRow({ child, selectMode, selectable, selected, onToggleSelect, anc
             <span key={depth} className={continues ? 'tree tree-guide' : 'tree'} aria-hidden="true" />
           ))}
           <span className={`tree tree-branch${last ? ' tree-last' : ''}`} aria-hidden="true" />
-          {childCount > 0 ? (
-            selectMode ? (
-              <div className="flex min-w-0 flex-1 items-start gap-1.5">
+          <div className="flex min-w-0 flex-1 items-start gap-1.5">
+            {childCount > 0 ? (
+              <>
                 <RowToggle label={`${action} found under ${child.title}`} open={open} onToggle={onToggle} />
-                {selectable && (
+                {canPick && (
                   <span className="mt-[0.0625rem] inline-flex h-5 w-5 shrink-0 items-center justify-center">
                     <CustomCheckbox label={`Select ${child.title}`} checked={selected} onChange={onToggleSelect} />
                   </span>
                 )}
-                <div className="min-w-0 flex-1">
-                  <div className="break-words">
-                    <span>{child.title}</span>
-                    <button type="button" className="source-select-btn ml-2" aria-expanded={open} onClick={onToggle}>
-                      {action}
-                    </button>
-                  </div>
-                  <div className="mt-0.5 break-all font-mono text-xs text-[var(--color-text-secondary)]">{child.url}</div>
-                </div>
-              </div>
+              </>
+            ) : canPick ? (
+              <span className="mt-[0.0625rem] inline-flex h-5 w-5 shrink-0 items-center justify-center">
+                <CustomCheckbox label={`Select ${child.title}`} checked={selected} onChange={onToggleSelect} />
+              </span>
             ) : (
-              <div className="min-w-0 flex-1">
-                <RowToggle label={`${action} found under ${child.title}`} open={open} onToggle={onToggle}>
-                  <span className="min-w-0 break-words">
-                    <span>{child.title}</span>
-                    <span className="ml-2 text-xs text-[var(--color-text-secondary)]">{action}</span>
-                  </span>
-                </RowToggle>
-                <div className="mt-0.5 ml-[1.625rem] break-all font-mono text-xs text-[var(--color-text-secondary)]">{child.url}</div>
-              </div>
-            )
-          ) : (
-            <div className="flex min-w-0 flex-1 items-start gap-1.5">
-              {canPick ? (
-                <span className="mt-[0.0625rem] inline-flex h-5 w-5 shrink-0 items-center justify-center">
-                  <CustomCheckbox label={`Select ${child.title}`} checked={selected} onChange={onToggleSelect} />
-                </span>
-              ) : (
-                <span className="row-toggle-spacer" aria-hidden="true" />
+              <span className="row-toggle-spacer" aria-hidden="true" />
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="break-words">{child.title}</div>
+              <div className="mt-0.5 break-all font-mono text-xs text-[var(--color-text-secondary)]">{child.url}</div>
+              {childCount > 0 && (
+                <div className="mt-1.5">
+                  <button type="button" className="meta-toggle tabular-nums" aria-expanded={open} onClick={onToggle}>
+                    {action}
+                  </button>
+                </div>
               )}
-              <div className="min-w-0 flex-1">
-                <div className="break-words">{child.title}</div>
-                <div className="mt-0.5 break-all font-mono text-xs text-[var(--color-text-secondary)]">{child.url}</div>
-              </div>
             </div>
-          )}
+          </div>
         </div>
       </td>
       <td className="px-5 py-2.5 whitespace-nowrap"><TypeBadge type={child.type} /></td>
@@ -865,27 +882,35 @@ function ChildRow({ child, selectMode, selectable, selected, onToggleSelect, anc
           {deletionPending(child.deletion) ? <DeleteProgress deletion={child.deletion} /> : <StatusBadge status={child.status} />}
           {actions}
         </div>
-        <DeleteProgressMessage deletion={child.deletion} />
+        <DeleteProgressDetails deletion={child.deletion} title={child.title} />
         <DeleteFailure deletion={child.deletion} />
       </td>
     </tr>
   );
 }
 
-function DeleteButton({ title, deletion, disabled, onClick }: {
-  title: string; deletion?: Deletion; disabled: boolean; onClick: () => void;
+function DeleteButton({ title, deletion, disabled, withDocuments, onClick }: {
+  title: string; deletion?: Deletion; disabled: boolean; withDocuments: boolean; onClick: () => void;
 }) {
   const action = deletion?.status === 'delete_failed' ? 'Retry deletion' : 'Delete';
-  return <Tooltip text={disabled ? undefined : action} centered>{(descriptionId) => (
-    <button type="button" className="retry-btn delete-row-btn" aria-label={`${action} ${title}`}
+  const tooltip = withDocuments ? `${action} with documents` : action;
+  return <Tooltip text={disabled ? undefined : tooltip} centered>{(descriptionId) => (
+    <button type="button" className="retry-btn delete-row-btn" aria-label={`${action} ${title}${withDocuments ? ' and its documents' : ''}`}
       aria-describedby={descriptionId} aria-haspopup="dialog" disabled={disabled} onClick={onClick}>
       <Trash2 size={14} aria-hidden="true" />
     </button>
   )}</Tooltip>;
 }
 
+const DELETE_PHASE_LABEL = {
+  preparing: 'Finding content…',
+  waiting_for_search: 'Waiting for search update…',
+  verifying: 'Verifying removal…',
+};
+
 function DeleteProgress({ deletion }: { deletion?: Deletion }) {
-  const label = deletion?.checkFailed ? 'Checking deletion…' : deletion?.status === 'queued' ? 'Deletion queued' : 'Deleting…';
+  const label = deletion?.checkFailed ? 'Checking deletion…' : deletion?.status === 'queued' ? 'Deletion queued' :
+    deletion?.progress ? DELETE_PHASE_LABEL[deletion.progress.phase] : 'Deleting…';
   const help = deletion?.unconfirmed ? 'We’ll check whether the server received this deletion request.' :
     'You can close the dashboard. Deletion continues in the background.';
   return <Tooltip text={help} centered>
@@ -894,16 +919,31 @@ function DeleteProgress({ deletion }: { deletion?: Deletion }) {
         aria-describedby={descriptionId}>
         <span className="flex items-center gap-1.5 whitespace-nowrap">
           <Loader2 size={13} aria-hidden="true" className="spin" />
-          {label}
+          <span aria-live="polite">{label}</span>
         </span>
       </button>
     )}
   </Tooltip>;
 }
 
-function DeleteProgressMessage({ deletion }: { deletion?: Deletion }) {
-  if (!deletionPending(deletion) || !deletion?.message) return null;
-  return <p className="mt-1.5 max-w-52 break-words text-xs text-[var(--color-text-secondary)]">{deletion.message}</p>;
+function DeleteProgressDetails({ deletion, title }: { deletion?: Deletion; title: string }) {
+  if (!deletion || !deletionPending(deletion)) return null;
+  const { total, removed } = deletion.progress ?? {};
+  const count = total !== undefined && total > 1 && removed !== undefined
+    ? `${removed} of ${total} items removed` : undefined;
+  if (!count && !deletion.message) return null;
+  return (
+    <div className="mt-1.5 max-w-52 space-y-1 text-xs text-[var(--color-text-secondary)]">
+      {count && (
+        <>
+          <p className="tabular-nums">{count}</p>
+          <progress className="delete-progress-meter block h-1 w-full" max={total} value={removed}
+            aria-label={`Removal progress for ${title}`} aria-valuetext={count} />
+        </>
+      )}
+      {deletion.message && <p className="break-words">{deletion.message}</p>}
+    </div>
+  );
 }
 
 function DeleteFailure({ deletion }: { deletion?: Deletion }) {
