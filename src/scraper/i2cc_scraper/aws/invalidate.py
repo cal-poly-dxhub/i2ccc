@@ -6,6 +6,7 @@ file is: delete its table entry, and delete the vectors with its scraper-file-id
 Serverless has no delete-by-query: the vectors are found by search, then deleted in bulk.)
 """
 import logging
+import os
 import time
 from typing import Callable, Iterable, Optional
 
@@ -19,6 +20,7 @@ PAGE = 500
 DELETE_WINDOW = 5000
 VISIBILITY_DELAY = 75.0  # the classic Serverless vector collection refreshes about once a minute
 VERIFICATION_INTERVAL = 2.0
+INDEX_WRITE_FIELD = 'metadata.scraper-index-write-id'
 
 
 def identity_query(file_ids: Iterable[str] = (), *, store_key: str = '', paths: dict[str, str]) -> dict:
@@ -46,12 +48,14 @@ def wait_for_visibility(delay: float, *, check: Callable[[], None],
 
 class IngestInvalidator:
     def __init__(self, table: Optional[str] = None, opensearch=None, index: str = '',
-                 dynamodb=None, *, check: Callable[[], None] = lambda: None):
+                 dynamodb=None, *, index_writes_table: Optional[str] = None,
+                 check: Callable[[], None] = lambda: None):
         """table: the processed-files table. opensearch: an opensearchpy.OpenSearch client for
         the collection holding `index` (see opensearch_client()). Either may be left out."""
         import boto3
         self.table = table
-        self.dynamodb = dynamodb or (boto3.client('dynamodb') if table else None)
+        self.index_writes_table = index_writes_table or os.getenv('INDEX_WRITES_TABLE')
+        self.dynamodb = dynamodb or (boto3.client('dynamodb') if table or self.index_writes_table else None)
         self.opensearch, self.index = opensearch, index
         self.check = check
 
@@ -65,6 +69,14 @@ class IngestInvalidator:
                     raise TimeoutError('Timed out while clearing indexed chunks')
 
             check()
+            if self.index_writes_table:
+                prefix = (os.getenv('SCRAPER_PREFIX') or 'i2cc-scraper').rstrip('/') + '/'
+                _, _, name = s3_uri.removeprefix('s3://').partition('/')
+                name = name.removeprefix('quarantine/')
+                if name.startswith(prefix):
+                    store_key = '/'.join(name[len(prefix):].split('/', 2)[:2])
+                    if next(iter(self.reconcile_writes(store_key, file_id=file_id, check=check)), None) is not None:
+                        raise RuntimeError(f'Index write verification is pending for {s3_uri}')
             paths = self.exact_paths()
             query = identity_query((file_id,), paths=paths)
             removed = 0
@@ -75,6 +87,87 @@ class IngestInvalidator:
             if removed:
                 log.info('Removed %d indexed chunks of %s', removed, s3_uri)
         self.clear_processed((s3_uri,), check=self.check)
+
+    def has_index_writes(self, store_key: str, *, check: Callable[[], None]) -> bool:
+        if not self.index_writes_table:
+            return False
+        check()
+        response = self.dynamodb.query(
+            TableName=self.index_writes_table, ConsistentRead=True, Limit=1,
+            KeyConditionExpression='source_key = :source', ExpressionAttributeValues={':source': {'S': store_key}},
+        )
+        return bool(response.get('Items'))
+
+    def reconcile_writes(self, store_key: str, *, check: Callable[[], None],
+                         file_id: str | None = None) -> Iterable[float]:
+        if not self.index_writes_table:
+            return
+        pages = self.dynamodb.get_paginator('query').paginate(
+            TableName=self.index_writes_table, ConsistentRead=True,
+            KeyConditionExpression='source_key = :source', ExpressionAttributeValues={':source': {'S': store_key}},
+        )
+        for page in pages:
+            for entry in page.get('Items', []):
+                if file_id is None or file_id in (entry['file_id']['S'], entry.get('parent_file_id', {}).get('S')):
+                    yield from self._reconcile_write(
+                        {'source_key': entry['source_key'], 'write_id': entry['write_id']}, check=check,
+                    )
+
+    def _reconcile_write(self, key, *, check):
+        from opensearchpy.exceptions import NotFoundError
+
+        while True:
+            check()
+            entry = self.dynamodb.get_item(TableName=self.index_writes_table, Key=key, ConsistentRead=True).get('Item')
+            if not entry:
+                return
+            try:
+                ids = self._observe_write(entry)
+            except NotFoundError as exc:
+                if exc.error != 'index_not_found_exception':
+                    raise
+                ids = None
+            if ids is not None:
+                break
+            yield VERIFICATION_INTERVAL
+
+        if ids and not entry.get('observed', {}).get('BOOL'):
+            check()
+            try:
+                # Preserve the proof that every write was observed even if deletion loses its response.
+                self.dynamodb.update_item(
+                    TableName=self.index_writes_table, Key=key, ConditionExpression='attribute_exists(write_id)',
+                    UpdateExpression='SET accepted_ids = :ids, observed = :yes',
+                    ExpressionAttributeValues={':ids': {'L': [{'S': ident} for ident in ids]}, ':yes': {'BOOL': True}},
+                )
+            except self.dynamodb.exceptions.ConditionalCheckFailedException:
+                return
+        if ids:
+            check()
+            self._delete_ids(ids)
+            query = {'ids': {'values': ids}}
+            check()
+            while self.search_ids(query):
+                yield VERIFICATION_INTERVAL
+                check()
+        check()
+        self.dynamodb.delete_item(TableName=self.index_writes_table, Key=key)
+
+    def _observe_write(self, entry):
+        if 'accepted_ids' in entry:
+            ids = [value['S'] for value in entry['accepted_ids']['L']]
+            if not ids or entry.get('observed', {}).get('BOOL'):
+                return ids
+            if set(self.search_ids({'ids': {'values': ids}}, size=len(ids))) == set(ids):
+                return ids
+            return None
+        expected = int(entry['expected']['N'])
+        field = self.exact_paths((INDEX_WRITE_FIELD,)).get(INDEX_WRITE_FIELD)
+        if field:
+            ids = self.search_ids({'term': {field: entry['write_id']['S']}}, size=expected + 1)
+            if len(ids) == expected:
+                return ids
+        return None
 
     def exact_paths(self, extra: Iterable[str] = (), *, require_identity: bool = False) -> dict[str, str]:
         """Get the usable exact-match fields in this index, including direct keywords."""
@@ -164,17 +257,20 @@ class IngestInvalidator:
                 if not batch:
                     return removed, True
             check()
-            response = self.opensearch.bulk(body=[{'delete': {'_index': self.index, '_id': i}} for i in batch])
-            items = response.get('items', [])
-            if len(items) != len(batch):
-                raise RuntimeError('OpenSearch returned an incomplete bulk deletion result')
-            for vector_id, item in zip(batch, items):
-                result = item.get('delete', {})
-                if (result.get('status') not in (200, 404) or result.get('error')
-                        or result.get('_id', vector_id) != vector_id):
-                    raise RuntimeError(f'OpenSearch refused to delete a matching chunk: {result}')
+            self._delete_ids(batch)
             removed.extend(batch)
         return removed, False
+
+    def _delete_ids(self, ids):
+        response = self.opensearch.bulk(body=[{'delete': {'_index': self.index, '_id': ident}} for ident in ids])
+        items = response.get('items', [])
+        if len(items) != len(ids):
+            raise RuntimeError('OpenSearch returned an incomplete bulk deletion result')
+        for ident, item in zip(ids, items):
+            result = item.get('delete', {})
+            if (result.get('status') not in (200, 404) or result.get('error')
+                    or result.get('_id', ident) != ident):
+                raise RuntimeError(f'OpenSearch refused to delete a matching chunk: {result}')
 
     def processed_uris(self, prefixes: Iterable[str], *, check: Callable[[], None]) -> set[str]:
         """Find processed records even when the corresponding S3 objects are already gone."""
