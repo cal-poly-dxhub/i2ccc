@@ -109,7 +109,8 @@ def test_s3_grants_cannot_reach_other_ingestion_data(policies):
                                for p in as_list(prefixes))
                 if label == 'Plan':
                     assert set(as_list(prefixes)) == {'i2cc-scraper/.runs/*/crawl.json',
-                                                     'i2cc-scraper/google_drive/*.metadata.json'}
+                                                     'i2cc-scraper/google_drive/*.metadata.json',
+                                                     'i2cc-scraper/google_drive/'}
             elif any(a.startswith('s3:') for a in actions):
                 for arn in as_list(statement['Resource']):
                     resource = json.dumps(arn)

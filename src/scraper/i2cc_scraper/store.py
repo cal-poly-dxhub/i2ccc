@@ -92,6 +92,7 @@ class Record:
     ingest_identity_since_creation: bool = False  # first stored with the current ingest ID contract
     index_journal_since_creation: bool = field(default=False, kw_only=True)
     drive_visibility: str = field(default='', kw_only=True)
+    drive_folder_ids: list[str] = field(default_factory=list, kw_only=True)
     schema_version: int = SCHEMA_VERSION
     # Not part of the Record's content and never written to it: which stored version of the
     # Record this object is (set by Store.get/put/put_record; '' for one not read from a store).
@@ -104,7 +105,8 @@ class Record:
     def to_json(self, *, manifest_revision: str = '') -> str:
         data = asdict(self)
         data.pop('etag')
-        for field_name in ('retired_files', 'retirement_marker', 'deleted', 'index_journal_since_creation', 'drive_visibility'):
+        for field_name in ('retired_files', 'retirement_marker', 'deleted', 'index_journal_since_creation',
+                           'drive_visibility', 'drive_folder_ids'):
             if not data[field_name]:
                 del data[field_name]
         if manifest_revision:
@@ -199,6 +201,9 @@ def check_expected(key: str, current: Optional[Record], expected: object) -> Non
 class Store(Protocol):
     def get(self, key: str) -> Optional[Record]:
         """The Record stored for key, or None. Its `etag` says which version this is."""
+
+    def drive_records(self) -> Iterable[Record]:
+        ...
 
     def stage(self, chunks: Iterable[bytes]) -> Staged:
         """Write chunks (e.g. a streamed HTTP response) to the staging area, hashing them as
@@ -295,6 +300,12 @@ class LocalStore:
         record = Record.from_json(data.decode('utf-8'))
         record.etag = hashlib.sha1(data).hexdigest()
         return record
+
+    def drive_records(self) -> Iterable[Record]:
+        for path in (self.root / 'google_drive').glob(f'*{METADATA_SUFFIX}'):
+            key = path.relative_to(self.root).as_posix().removesuffix(METADATA_SUFFIX)
+            if KEY_PATTERN.fullmatch(key) and (record := self.get(key)) is not None and record.key == key and not record.deleted:
+                yield record
 
     def put(self, record: Record, files: list[tuple[str, Content]],
             keep_other_files: bool = False, expected: object = UNCHECKED) -> Record:

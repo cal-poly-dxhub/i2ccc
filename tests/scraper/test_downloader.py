@@ -2,7 +2,9 @@
 API logic (with a fake Drive client), and YouTube/Panopto (with a fake yt-dlp / local server).
 No network, no credentials."""
 import copy
+import json
 import threading
+from dataclasses import asdict
 
 import pytest
 
@@ -401,6 +403,43 @@ def test_private_drive_acl_blocks_publication_and_withdraws_an_older_public_reco
         republished = downloader.ingest(DECK, ctx)
         assert republished.files and republished.files != published.files
         assert s3_store.get(published.key).drive_visibility == 'public'
+
+
+@pytest.mark.parametrize('unavailable', ['root', 'missing_root', 'sub'])
+def test_unavailable_drive_folder_rechecks_published_descendants(split_s3_store, monkeypatch, unavailable):
+    drive = FakeDrive()
+    drive.public.update({'root', 'sub', 'deck', 'doc'})
+    settings = downloader.Config.from_env({'I2CC_REQUIRE_PUBLIC_DRIVE': 'true'})
+    store = split_s3_store
+    with Context(store, drive=drive, config=settings) as ctx:
+        assert downloader.ingest(downloader.Source(DECK, found_on=[ROOT_URL], folder_path='Slides 2026'), ctx).status == NEW
+        planned = json.loads(json.dumps([asdict(item) for item in downloader.expand(ROOT_URL, ctx).items
+                                         if item.url.split('/')[5] == 'doc']))
+        assert len(planned) == 1 and downloader.ingest(planned[0], ctx).status == NEW
+        inherited = store.get('google_drive/doc')
+        independent = store.get('google_drive/deck')
+        assert inherited.drive_visibility == independent.drive_visibility == 'public'
+
+        folder = 'sub' if unavailable == 'sub' else 'root'
+        drive.public.difference_update({folder, 'doc'})
+        if unavailable == 'missing_root':
+            drive.files.pop('root')
+        list_folder = drive.list_folder
+
+        def list_public_folder(file_id):
+            assert file_id != folder
+            return list_folder(file_id)
+
+        monkeypatch.setattr(drive, 'list_folder', list_public_folder)
+        expanded = downloader.expand(ROOT_URL, ctx)
+        assert {item.url.split('/')[5] for item in expanded.items} == {'doc', 'deck'}
+        for item in expanded.items:
+            downloader.ingest(item, ctx)
+
+        withdrawn = store.get(inherited.key)
+        assert withdrawn.drive_visibility == 'restricted' and withdrawn.files == []
+        retained = store.get(independent.key)
+        assert retained.drive_visibility == 'public' and retained.files == independent.files
 
 
 def test_drive_folder_is_stored_item_by_item(store):

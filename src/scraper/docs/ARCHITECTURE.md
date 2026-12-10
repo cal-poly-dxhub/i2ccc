@@ -296,8 +296,10 @@ verification sets `drive_visibility` to `public`. A later denial or missing file
 the public publication by saving a `restricted` Record with an empty file list. The retirement
 worker clears the previous files and index entries. The chatbot uses scraper-tagged Drive
 passages only when both the passage and the current Record mark them public and the file or
-video parent ID belongs to that Record. Access reflects the last check of each file during
-crawling, so a change in a folder takes effect when its individual files are checked again.
+video parent ID belongs to that Record. Access reflects the last successful check of each
+file. When a crawl encounters an unavailable folder, it schedules the previously published
+descendants for individual permission checks. This withdraws files that lost inherited access
+and preserves files that remain public on their own.
 
 What gets downloaded for a file:
 
@@ -315,8 +317,10 @@ What gets downloaded for a file:
 
 **Folders.** `fetch_google_drive` on a folder = `expand()` then `ingest()` each file, summarised
 by `folder_result()` (status, `partial`/`error` reason, `children`). `expand()` walks the tree,
-follows shortcuts, skips loops and duplicates, and tags each file with `found_on = [its folder]`
-and `folder_path`. Listing failures become `failures`; a *temporary* listing failure raises.
+follows shortcuts, skips loops and duplicates, and tags each file with its direct `found_on`
+folder, `folder_path`, and the IDs of its ancestor folders. Records written before ancestry
+tracking can be matched by their recorded direct folder. A successful crawl fills in their
+nested ancestry. Listing failures become `failures`, and temporary failures raise.
 
 **YouTube (`youtube.py`)** — a YouTube link is never crawled: a video link goes straight to the
 downloader, and any other YouTube page (playlist, channel, search, home) is refused —

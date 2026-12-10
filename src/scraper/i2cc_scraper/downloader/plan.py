@@ -200,7 +200,8 @@ def _merge_items(group: list[Source], options: Options) -> Source:
         type=next((s.type for s in group if s.type in FETCHERS), best.type),
         link_text=next((s.link_text for s in from_pages if s.link_text), ''),
         context=next((s.context for s in from_pages if s.context), ''),
-        folder_path=max((s.folder_path for s in group), key=len))
+        folder_path=max((s.folder_path for s in group), key=len),
+        drive_folder_ids=list(dict.fromkeys(folder for item in group for folder in item.drive_folder_ids)))
 
 
 def _link_rank(source: Source, options: Options) -> int:

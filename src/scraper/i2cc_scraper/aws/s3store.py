@@ -20,7 +20,7 @@ from botocore.exceptions import ClientError
 from requests.utils import requote_uri
 
 from ..downloader.errors import TransientError
-from ..store import (METADATA_SUFFIX, STAGING_DIR, UNCHECKED, ConflictError, Content, Record,
+from ..store import (KEY_PATTERN, METADATA_SUFFIX, STAGING_DIR, UNCHECKED, ConflictError, Content, Record,
                      Staged, check_expected, check_key, check_suffix)
 from . import writer_gate
 from .writer_gate import source_mutation
@@ -132,6 +132,17 @@ class S3Store:
     def get(self, key: str) -> Optional[Record]:
         record = self._manifest(key)
         return record if record is not None and not record.deleted else None
+
+    def drive_records(self) -> Iterable[Record]:
+        pages = self.client.get_paginator('list_objects_v2').paginate(
+            Bucket=self.metadata_bucket, Prefix=self.object_key('google_drive/'))
+        for page in pages:
+            for entry in page.get('Contents', ()):
+                name = entry['Key']
+                key = name.removeprefix(self.prefix).removesuffix(METADATA_SUFFIX)
+                if name.endswith(METADATA_SUFFIX) and KEY_PATTERN.fullmatch(key):
+                    if (record := self.get(key)) is not None and record.key == key:
+                        yield record
 
     def _manifest(self, key: str) -> Optional[Record]:
         try:
