@@ -44,6 +44,7 @@ class Config:
     # Refuse to connect to private, loopback, link-local (e.g. 169.254.169.254) and other
     # non-public addresses -- including after redirects. Turn off only for local testing.
     block_private_addresses: bool = True
+    require_public_drive: bool = False
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> 'Config':

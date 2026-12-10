@@ -153,6 +153,14 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
     assert text_lambda['PackageType'] == 'Image'
     assert text_lambda['Environment']['Variables']['SCRAPER_PREFIX'] == 'custom/scraper/'
     assert text_lambda['Environment']['Variables']['LOCK_TABLE'] == lock_table_name
+    assert text_lambda['Environment']['Variables']['INDEX_WRITES_TABLE'] == stack.resolve(ingest.index_writes_table.table_name)
+    template.has_resource_properties('AWS::Lambda::Function', {
+        'Handler': 'chatbot_backend.lambda_handler',
+        'Environment': {'Variables': {
+            'SCRAPER_PREFIX': 'custom/scraper/',
+            'SCRAPER_METADATA_BUCKET': stack.resolve(stack.scraper.metadata_bucket.bucket_name),
+        }},
+    })
     template.has_resource_properties('AWS::Lambda::Function', {
         'PackageType': 'Image',
         'ImageConfig': {'Command': ['quarantine_failed_file.lambda_handler']},
@@ -183,12 +191,16 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
             continue
         for statement in resource['Properties']['PolicyDocument']['Statement']:
             if 'ScraperMetadataBucket' in json.dumps(statement):
-                assert name.startswith('RagIngestRoutingLambda')
                 pattern = 'custom/scraper/*.metadata.json'
                 if statement['Action'] == 's3:ListBucket':
+                    assert name.startswith('RagIngestRoutingLambda')
                     assert statement['Resource'] == stack.resolve(stack.scraper.metadata_bucket.bucket_arn)
                     assert statement['Condition'] == {'StringLike': {'s3:prefix': pattern}}
                 else:
+                    if 'ChatbotConversationHandler' in name:
+                        pattern = 'custom/scraper/google_drive/*.metadata.json'
+                    else:
+                        assert name.startswith('RagIngest')
                     assert statement['Action'] == 's3:GetObject'
                     assert statement['Resource'] == stack.resolve(stack.scraper.metadata_bucket.arn_for_objects(pattern))
     assert len(app.synth().stacks) == 1

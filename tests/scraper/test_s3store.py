@@ -2,6 +2,7 @@
 reads, streaming big downloads, and telling ingestion about replaced files."""
 import hashlib
 import re
+import time
 from dataclasses import replace
 from datetime import timedelta
 
@@ -9,7 +10,7 @@ import pytest
 
 from i2cc_scraper import downloader
 from i2cc_scraper.aws import IngestInvalidator, S3Store, file_id, file_title, s3store
-from i2cc_scraper.downloader import NEW, UNCHANGED, UPDATED, Context, TransientError
+from i2cc_scraper.downloader import NEW, UNCHANGED, UPDATED, Context
 from i2cc_scraper.store import ConflictError, Record
 
 
@@ -95,8 +96,55 @@ def test_objects_carry_the_metadata_ingestion_reads(s3_store, tmp_path):
 def test_a_metadata_only_change_updates_the_objects_metadata(s3_store, tmp_path):
     stored = s3_store.put(record(), [('.pdf', local(tmp_path, 'd.pdf', b'%PDF'))])
     s3_store.put_record(replace(s3_store.get(stored.key), parent_folder_name='Slides 2026'))
-    assert head(s3_store, stored.files[0])['Metadata']['parent-folder-name'] == 'Slides 2026'
-    assert s3_store.read(stored.files[0]) == b'%PDF'
+    current = s3_store.get(stored.key)
+    assert head(s3_store, current.files[0])['Metadata']['parent-folder-name'] == 'Slides 2026'
+    assert s3_store.read(current.files[0]) == b'%PDF'
+
+
+def test_delayed_metadata_cleanup_cannot_overwrite_a_later_publication(s3_store, tmp_path, monkeypatch):
+    stored = s3_store.put(record(), [('.pdf', local(tmp_path, 'd.pdf', b'%PDF'))])
+    publish = s3_store._write_record
+
+    def publish_second_before_the_first_returns(record, expected):
+        publish(record, expected)
+        monkeypatch.setattr(s3_store, '_write_record', publish)
+        latest = s3_store.get(stored.key)
+        s3_store.put_record(replace(latest, parent_folder_name='New folder'), expected=latest)
+
+    monkeypatch.setattr(s3_store, '_write_record', publish_second_before_the_first_returns)
+    s3_store.put_record(replace(stored, parent_folder_name='Old folder'), expected=stored)
+
+    current = s3_store.get(stored.key)
+    assert current.parent_folder_name == 'New folder'
+    assert head(s3_store, current.files[0])['Metadata']['parent-folder-name'] == 'New folder'
+
+
+def test_metadata_publication_preserves_the_parts_of_a_split_video(s3_store, tmp_path):
+    stored = s3_store.put(record(), [('.mp4', local(tmp_path, 'd.mp4', b'video'))])
+    old_name = stored.files[0]
+    old_key = s3_store.object_key(old_name)
+    part_key = old_key.replace('.mp4', '_chunk_001.mp4')
+    s3_store.client.put_object(Bucket=s3_store.bucket, Key=part_key, Body=b'part', Metadata={
+        'scraper-key': stored.key, 'scraper-file-id': file_id(part_key),
+        'scraper-parent-file-id': file_id(old_key), 'scraper-parent-parts': '1',
+        'relative-start-time': '22.5',
+    })
+    s3_store.client.delete_object(Bucket=s3_store.bucket, Key=old_key)
+
+    s3_store.put_record(replace(stored, parent_folder_name='New folder'), expected=stored)
+
+    current = s3_store.get(stored.key)
+    new_name = current.files[0]
+    part_name = new_name.replace('.mp4', '_chunk_001.mp4')
+    assert new_name != old_name
+    assert head(s3_store, part_name)['Metadata'] == {
+        'member-content': 'false', 'source-url': stored.source_url, 'scraper-key': stored.key,
+        'scraper-file-id': file_id(s3_store.object_key(part_name)),
+        'scraper-parent-file-id': file_id(s3_store.object_key(new_name)), 'scraper-parent-parts': '1',
+        'parent-folder-name': 'New folder', 'relative-start-time': '22.5',
+    }
+    assert s3_store.read(part_name) == b'part'
+    assert keys(s3_store) == [stored.key + '.metadata.json', part_name]
 
 
 # --- streaming ---------------------------------------------------------------------------------
@@ -129,7 +177,7 @@ def test_new_content_makes_ingestion_forget_the_old_files(s3_store, told, tmp_pa
     assert told.calls == []                                          # nothing to forget yet
     second = s3_store.put(replace(record(sha='2' * 64), title='New'),
                           [('.pdf', local(tmp_path, 'b.pdf', b'v2'))], expected=first)
-    assert told.calls == [s3_store.uri(first.files[0])] * 2          # before, and after
+    assert told.calls == [s3_store.uri(first.files[0])]
     assert keys(s3_store) == ['google_drive/deck.metadata.json', second.files[0]]
 
 
@@ -158,25 +206,48 @@ def test_delete_makes_ingestion_forget_everything(s3_store, told, tmp_path):
     assert told.calls == [s3_store.uri(stored.files[0])] and keys(s3_store) == []
 
 
-def test_if_ingestion_cannot_be_told_nothing_changes(s3_store, told, tmp_path):
+def test_failed_upload_keeps_the_current_publication_searchable(s3_store, told, tmp_path, monkeypatch):
     first = s3_store.put(record(sha='1' * 64), [('.pdf', local(tmp_path, 'a.pdf', b'v1'))])
-    told.fail = ConnectionError('OpenSearch is down')
-    with pytest.raises(TransientError):
+
+    def fail_upload(*args):
+        raise ConnectionError('S3 upload interrupted')
+
+    monkeypatch.setattr(s3_store, '_place', fail_upload)
+    with pytest.raises(ConnectionError, match='upload interrupted'):
         s3_store.put(record(sha='2' * 64), [('.pdf', local(tmp_path, 'b.pdf', b'v2'))],
                      expected=first)
-    assert s3_store.get(first.key) == first
-    assert keys(s3_store) == ['google_drive/deck.metadata.json', first.files[0]]
+
+    assert s3_store.get(first.key).files == first.files
+    assert s3_store.read(first.files[0]) == b'v1'
+    assert told.calls == []
+
+
+def test_failed_retirement_is_resumed_from_the_published_manifest(s3_store, told, tmp_path):
+    first = s3_store.put(record(sha='1' * 64), [('.pdf', local(tmp_path, 'a.pdf', b'v1'))])
+    told.fail = ConnectionError('OpenSearch is down')
+    second = s3_store.put(record(sha='2' * 64), [('.pdf', local(tmp_path, 'b.pdf', b'v2'))],
+                          expected=first)
+    assert s3_store.get(first.key).files == second.files
+    assert s3_store.read(second.files[0]) == b'v2'
+    assert s3_store.get(first.key).retired_files == first.files
+
+    told.fail = None
+    s3_store.reconcile_retirements()
+
+    assert s3_store.get(first.key).retired_files == []
+    assert keys(s3_store) == ['google_drive/deck.metadata.json', second.files[0]]
+    assert told.calls == [s3_store.uri(first.files[0])]
 
 
 # --- conflicts and leftovers -------------------------------------------------------------------
 
-def test_a_write_that_loses_a_race_removes_what_it_placed(s3_store, tmp_path, monkeypatch):
+def test_a_write_that_loses_a_race_removes_what_it_placed(s3_store, told, tmp_path, monkeypatch):
     base = s3_store.put(record(sha='1' * 64), [('.pdf', local(tmp_path, 'a.pdf', b'v1'))])
     real_write = S3Store._write_record
 
     def someone_else_first(self, rec, expected):
         monkeypatch.setattr(S3Store, '_write_record', real_write)
-        self.put(record(sha='3' * 64, title='Theirs'), [('.pdf', local(tmp_path, 'c.pdf', b'v3'))])
+        self.put_record(replace(base, title='Theirs'), expected=base)
         real_write(self, rec, expected)
     monkeypatch.setattr(S3Store, '_write_record', someone_else_first)
     with pytest.raises(ConflictError):
@@ -184,7 +255,41 @@ def test_a_write_that_loses_a_race_removes_what_it_placed(s3_store, tmp_path, mo
                      expected=base)
     theirs = s3_store.get(base.key)
     assert theirs.title == 'Theirs'
-    assert keys(s3_store) == ['google_drive/deck.metadata.json', theirs.files[0]]
+    assert theirs.files == base.files
+    assert keys(s3_store) == ['google_drive/deck.metadata.json', base.files[0]]
+    assert told.calls == []
+
+
+def test_retirement_waits_for_an_ingest_reader_after_the_workflow_ends(
+    s3_store, told, aws_backend, monkeypatch, tmp_path,
+):
+    locks = 'ingest-readers'
+    ddb = aws_backend.dynamodb
+    ddb.create_table(TableName=locks, KeySchema=[{'AttributeName': 'PK', 'KeyType': 'HASH'}],
+                     AttributeDefinitions=[{'AttributeName': 'PK', 'AttributeType': 'S'}],
+                     BillingMode='PAY_PER_REQUEST')
+    monkeypatch.setenv('LOCK_TABLE', locks)
+    monkeypatch.setenv('INDEX_WRITES_TABLE', 'index-writes')
+    document = record(sha='1' * 64)
+    first = s3_store.put(document, [('.pdf', local(tmp_path, 'a.pdf', b'v1'))], expected=None)
+    writer = {'PK': {'S': 'writer#ingest#media'}}
+    ddb.put_item(TableName=locks, Item={
+        **writer, 'source_keys': {'SS': [document.key]}, 'scope_safe': {'BOOL': True},
+        'expires_at': {'N': str(int(time.time()) + 120)},
+    })
+
+    second = s3_store.put(record(sha='2' * 64), [('.pdf', local(tmp_path, 'b.pdf', b'v2'))], expected=first)
+
+    assert s3_store.get(document.key).retired_files == first.files
+    assert s3_store.get(document.key).index_journal_since_creation is True
+    assert s3_store.read(first.files[0]) == b'v1'
+    assert told.calls == []
+
+    ddb.delete_item(TableName=locks, Key=writer)
+    s3_store.reconcile_retirements()
+
+    assert keys(s3_store) == ['google_drive/deck.metadata.json', second.files[0]]
+    assert told.calls == [s3_store.uri(first.files[0])]
 
 
 def test_republishing_old_content_survives_a_concurrent_cleanup(s3_store, tmp_path, monkeypatch):

@@ -104,14 +104,20 @@ def test_s3_grants_cannot_reach_other_ingestion_data(policies):
             actions = as_list(statement['Action'])
             if 's3:ListBucket' in actions:
                 prefixes = statement['Condition']['StringLike']['s3:prefix']
-                assert all(p.startswith('i2cc-scraper/') for p in as_list(prefixes))
+                assert all(p.startswith(('i2cc-scraper/', 'quarantine/i2cc-scraper/')) for p in as_list(prefixes))
                 assert not any(fnmatch.fnmatchcase('files-to-process/private.pdf', p)
                                for p in as_list(prefixes))
+                if label == 'Plan':
+                    assert set(as_list(prefixes)) == {'i2cc-scraper/.runs/*/crawl.json',
+                                                     'i2cc-scraper/google_drive/*.metadata.json'}
             elif any(a.startswith('s3:') for a in actions):
                 for arn in as_list(statement['Resource']):
-                    assert '/i2cc-scraper/' in json.dumps(arn)
-                    if label in ('Plan', 'Report'):
-                        assert '.runs/' in json.dumps(arn)
+                    resource = json.dumps(arn)
+                    assert '/i2cc-scraper/' in resource
+                    if label == 'Plan' and '/i2cc-scraper/google_drive/*.metadata.json' in resource:
+                        assert actions == ['s3:GetObject'] and 'ScraperMetadataBucket' in resource
+                    elif label in ('Plan', 'Report'):
+                        assert '.runs/' in resource
                         assert 's3:DeleteObject' not in actions
 
 

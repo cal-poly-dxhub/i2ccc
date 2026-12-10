@@ -2,6 +2,7 @@
 
 
 from aws_cdk import CfnParameter, Stack
+from aws_cdk import aws_iam as iam
 from aws_cdk import aws_stepfunctions as sfn
 from constructs import Construct
 
@@ -172,6 +173,7 @@ class RagChatbotStack(Stack):
             source_scoped_deletion=source_scoped_deletion,
             function_name=admin_function_name,
         )
+        admin_api.function.add_environment("TRACK_INDEX_WRITES", "true")
 
         # One-command content collection: collector Fargate task -> data
         # ingestion state machine -> email notification
@@ -204,10 +206,18 @@ class RagChatbotStack(Stack):
             deletions_table=admin_api.deletions_table,
             source_scoped_deletion=source_scoped_deletion,
             lock_table=ingest_stack.lock_table,
+            index_writes_table=ingest_stack.index_writes_table,
             state_machine_name=scraper_state_machine_name,
             key_prefix=scraper_prefix,
         )
         ingest_stack.configure_source_status(admin_api.documents_table, self.scraper.metadata_bucket, scraper_prefix)
+        rag_api_stack.chat_lambda.add_environment("SCRAPER_METADATA_BUCKET", self.scraper.metadata_bucket.bucket_name)
+        rag_api_stack.chat_lambda.add_environment("SCRAPER_PREFIX", scraper_prefix)
+        rag_api_stack.chat_lambda.add_to_role_policy(iam.PolicyStatement(
+            actions=["s3:GetObject"],
+            resources=[self.scraper.metadata_bucket.arn_for_objects(
+                f"{scraper_prefix.rstrip('/')}/google_drive/*.metadata.json")],
+        ))
 
         # Weekly Excel export of conversations, emailed as a download link so
         # non-engineers can review questions and feedback without AWS access

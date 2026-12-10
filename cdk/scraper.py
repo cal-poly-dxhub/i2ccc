@@ -72,6 +72,7 @@ class ScraperPipeline(Construct):
         opensearch_collection_name: str,
         lock_table: dynamodb.ITable | None = None,
         deletions_table: dynamodb.ITable | None = None,
+        index_writes_table: dynamodb.ITable | None = None,
         source_scoped_deletion: str = "disabled",
         code_directory: str = "src/scraper",   # the Lambda image's build context
         google_credentials_secret: secretsmanager.ISecret | None = None,
@@ -115,7 +116,11 @@ class ScraperPipeline(Construct):
             "SCRAPER_PREFIX": key_prefix,
             "DOCUMENTS_TABLE": documents_table.table_name,
             "I2CC_ALLOWED_START_DOMAINS": ",".join(allowed_start_domains),
+            "I2CC_BLOCK_PRIVATE_ADDRESSES": "true",
+            "I2CC_REQUIRE_PUBLIC_DRIVE": "true",
         }
+        if index_writes_table is not None:
+            storage_environment["INDEX_WRITES_TABLE"] = index_writes_table.table_name
         def function(name: str, step: str, memory: int, *, storage=True,
                      **options) -> lambda_.DockerImageFunction:
             environment = (dict(storage_environment) if storage else {
@@ -124,7 +129,7 @@ class ScraperPipeline(Construct):
             })
             if lock_table is not None:
                 environment["LOCK_TABLE"] = lock_table.table_name
-            if step in ("crawl", "ingest", "delete"):
+            if step in ("crawl", "ingest", "delete", "retire"):
                 environment.update(PROCESSED_FILES_TABLE=processed_files_table.table_name,
                                    OPENSEARCH_ENDPOINT=opensearch_endpoint,
                                    INDEX_NAME=opensearch_index_name)
@@ -157,8 +162,6 @@ class ScraperPipeline(Construct):
 
         crawl_fn = function("CrawlFunction", "crawl", 1024)
         plan_fn = function("PlanFunction", "plan", 1024)
-        # Streaming keeps memory flat (8 MB upload parts); /tmp is for a YouTube format that
-        # yt-dlp must download itself.
         ingest_fn = function("IngestFunction", "ingest", 2048,
                              ephemeral_storage_size=Size.gibibytes(10))
         report_fn = function("ReportFunction", "report", 512)
@@ -227,23 +230,27 @@ class ScraperPipeline(Construct):
 
         content = [f"{key_prefix}{kind}/*" for kind in (
             "pages", "files", "google_drive", "youtube", "panopto")]
+        quarantined = ["quarantine/" + pattern for pattern in content]
+        retirement_markers = [f"{key_prefix}.retirements/*"]
         runs = f"{key_prefix}.runs/*/"
         for fn, staging in ((crawl_fn, []), (ingest_fn, [f"{key_prefix}.staging/*"])):
             # Content (and staging) in the ingest bucket; each item's Record, under the same
             # keys, in the metadata bucket.
             objects(fn, ["s3:GetObject", "s3:PutObject", "s3:DeleteObject",
-                         "s3:AbortMultipartUpload"], content + staging)
-            list_prefixes(fn, content)
+                         "s3:AbortMultipartUpload"], content + quarantined + staging)
+            list_prefixes(fn, content + quarantined)
             objects(fn, ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], content, metadata)
+            objects(fn, ["s3:PutObject", "s3:DeleteObject"], retirement_markers, metadata)
             list_prefixes(fn, content, metadata)
             if bucket.encryption_key is not None:
                 bucket.encryption_key.grant(fn, "kms:Decrypt", "kms:GenerateDataKey")
         # Run files are in the metadata bucket only.
         objects(crawl_fn, ["s3:PutObject"], [runs + "crawl.json"], metadata)
         objects(ingest_fn, ["s3:PutObject"], [runs + "results/*.json"], metadata)
-        objects(plan_fn, ["s3:GetObject"], [runs + "crawl.json"], metadata)
+        plan_inputs = [runs + "crawl.json", f"{key_prefix}google_drive/*.metadata.json"]
+        objects(plan_fn, ["s3:GetObject"], plan_inputs, metadata)
         objects(plan_fn, ["s3:PutObject"], [runs + "items.json", runs + "plan.json"], metadata)
-        list_prefixes(plan_fn, [runs + "crawl.json"], metadata)
+        list_prefixes(plan_fn, plan_inputs, metadata)
         report_inputs = [runs + name for name in (
             "crawl.json", "items.json", "plan.json", "results/*.json")]
         objects(report_fn, ["s3:GetObject"], report_inputs, metadata)
@@ -252,12 +259,43 @@ class ScraperPipeline(Construct):
 
         # Pages (crawl) and downloads (ingest) can replace stored files: they clear the
         # replaced file's processed-files entry and its vectors.
-        for fn in (crawl_fn, ingest_fn):
+        retire_fn = None
+        if lock_table is not None:
+            retire_fn = function("PublicationRetirementFunction", "retire", 512, reserved_concurrent_executions=1)
+            writer_permissions(retire_fn)
+            records = [pattern + ".metadata.json" for pattern in content]
+            objects(retire_fn, ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], records, metadata)
+            objects(retire_fn, ["s3:DeleteObject"], retirement_markers, metadata)
+            list_prefixes(retire_fn, records + retirement_markers, metadata)
+            objects(retire_fn, ["s3:DeleteObject"], content + quarantined)
+            list_prefixes(retire_fn, content + quarantined)
+            events.Rule(
+                self, "ResumePublicationRetirements", schedule=events.Schedule.rate(Duration.minutes(5)),
+                targets=[event_targets.LambdaFunction(retire_fn, max_event_age=Duration.minutes(10), retry_attempts=2)],
+            )
+
+        def journal_cleanup_permissions(fn):
+            if index_writes_table is not None:
+                fn.add_to_role_policy(iam.PolicyStatement(
+                    actions=["dynamodb:Query", "dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"],
+                    resources=[index_writes_table.table_arn],
+                ))
+
+        publication_functions = (crawl_fn, ingest_fn) if retire_fn is None else (crawl_fn, ingest_fn, retire_fn)
+        for fn in publication_functions:
+            journal_cleanup_permissions(fn)
+            if lock_table is not None:
+                fn.add_to_role_policy(iam.PolicyStatement(actions=["dynamodb:Scan"], resources=[lock_table.table_arn]))
+                fn.add_to_role_policy(iam.PolicyStatement(
+                    actions=["dynamodb:GetItem"], resources=[lock_table.table_arn],
+                    conditions={"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["ingest-lock"]},
+                                "Null": {"dynamodb:LeadingKeys": "false"}},
+                ))
             fn.add_to_role_policy(iam.PolicyStatement(
                 actions=["dynamodb:DeleteItem"], resources=[processed_files_table.table_arn],
                 conditions={
                     "ForAllValues:StringLike": {"dynamodb:LeadingKeys": [
-                        f"s3://{bucket.bucket_name}/{p}" for p in content]},
+                        f"s3://{bucket.bucket_name}/{p}" for p in content + quarantined]},
                     "Null": {"dynamodb:LeadingKeys": "false"},
                 },
             ))
@@ -274,7 +312,7 @@ class ScraperPipeline(Construct):
                 if google_credentials_secret.encryption_key is not None:
                     google_credentials_secret.encryption_key.grant_decrypt(fn)
 
-        search_principals = [crawl_fn.role.role_arn, ingest_fn.role.role_arn]
+        search_principals = [fn.role.role_arn for fn in publication_functions]
         if deletions_table is not None:
             if lock_table is None:
                 raise ValueError("Document deletion requires the shared writer lock table")
@@ -282,6 +320,7 @@ class ScraperPipeline(Construct):
             worker.add_environment("DELETIONS_TABLE", deletions_table.table_name)
             worker.add_environment("DELETION_QUEUE_INDEX", DELETION_QUEUE_INDEX)
             worker.add_environment("SOURCE_SCOPED_DELETION", source_scoped_deletion)
+            journal_cleanup_permissions(worker)
             worker.add_event_source(lambda_events.DynamoEventSource(
                 deletions_table, starting_position=lambda_.StartingPosition.TRIM_HORIZON,
                 batch_size=1, retry_attempts=2, max_record_age=Duration.hours(1),

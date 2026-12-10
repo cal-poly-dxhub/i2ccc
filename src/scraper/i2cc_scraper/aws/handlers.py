@@ -360,6 +360,17 @@ def delete(event: dict, lambda_context) -> None:
     handler(event, lambda_context)
 
 
+def retire(event: dict, lambda_context) -> None:
+    with scraper_writer(lambda_context):
+        store = _setup()[0]
+
+        def check():
+            if lambda_context.get_remaining_time_in_millis() <= MARGIN * 1000:
+                raise DeadlineExceeded('Too little time to continue retiring publications')
+
+        store.reconcile_retirements(check=check)
+
+
 def execution_status(event: dict, lambda_context) -> None:
     """Close crawls whose execution ended without reporting it, including tasks killed mid-way.
 

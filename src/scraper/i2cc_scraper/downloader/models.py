@@ -57,6 +57,7 @@ class DownloadResult:
                                                     # (ETag/Last-Modified, Drive modifiedTime),
                                                     # '' when the source has none
     ingest_identity_since_creation: bool = False
+    index_journal_since_creation: bool = False
 
     @property
     def skipped(self) -> bool:
@@ -84,6 +85,7 @@ class Source:
     link_text: str = ''               # a page link's text, or the name in a Drive folder
     context: str = ''                 # heading above a page's link to it (e.g. a session name)
     folder_path: str = ''             # Drive folder it's in (e.g. "Slides 2026 / Day 2")
+    drive_visibility: str = ''
 
     @property
     def kind(self) -> str:

@@ -229,6 +229,8 @@ def reserve_new_source(url: str, depth: int, run_id: str) -> dict | None:
         "crawl_ts": {"S": now}, "updated_at": {"S": now}, "crawl_depth": {"N": str(depth)},
         "run_id": {"S": run_id}, "tracked_with_ingest_ids": {"BOOL": True},
     }
+    if os.environ.get("TRACK_INDEX_WRITES") == "true":
+        fields["tracked_with_index_journal"] = {"BOOL": True}
     key = {"item_url": {"S": url}}
     try:
         ddb.update_item(

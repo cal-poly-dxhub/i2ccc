@@ -98,11 +98,13 @@ Cognito emails a temporary password to that address; sign in on the Cognito UI a
 
 ### 3. Deploy infrastructure
 
+For an existing deployment, drain older workers before updating the stack. [Scraper rollout](src/scraper/README.md#rollout)
+
 ```bash
 cdk deploy
 ```
 
-For an existing deployment, leave `SourceScopedDeletion` disabled during the first deployment of the updated scraper and ingestion writers. After earlier crawl and ingestion executions and their media tasks have finished, deploy with `--parameters SourceScopedDeletion=enabled`. Eligible single-document deletes can then run during unrelated ingestion. Parent and bulk deletions continue to use the exclusive lease.
+Once the updated writers have been verified, deploy with `--parameters SourceScopedDeletion=enabled` to allow eligible single-document deletes during unrelated ingestion. Parent and bulk deletions use the exclusive lease.
 
 ### 4. Deploy the frontend
 
@@ -167,22 +169,31 @@ of a source while it is active return the same run, including its original depth
 download progress, parent-child relationships, and failures. Detailed runs expire after 30 days;
 source records persist. `stored` means the download reached S3; downstream ingestion is separate.
 
-The scraper remains part of the existing `RagChatbotStack` and uses the same bucket,
-processed-files table, and Google secret. Deploy through the existing `app.py` / `cdk deploy`
-workflow in `us-east-1`. An admin frontend with an IAM role can be granted table reads and
-starter invocation with `stack.scraper.grant_frontend_access(admin_role)`. The public chat
-frontend/backend receives no scraper grant. No new frontend endpoints are created.
+The scraper is part of `RagChatbotStack` and uses the shared ingest bucket, processed-files
+table, and Google secret. Deploy through `app.py` / `cdk deploy` in `us-east-1`. An admin
+frontend with an IAM role can be granted table reads and starter invocation with
+`stack.scraper.grant_frontend_access(admin_role)`. The chatbot backend checks the current
+Drive Record before using indexed passages from the scraper. Follow the rollout procedure
+when updating existing scraper and ingest workers. [Scraper rollout](src/scraper/README.md#rollout)
 
-The run's output lists counts and failures; `i2cc-scraper/.runs/<execution name>/report.json` in the bucket has every item's result. Only `internet2.edu` URLs are accepted (`allowed_start_domains` in [cdk/scraper.py](cdk/scraper.py)). Re-running skips what hasn't changed; a file that changed is replaced and its old vectors and processed-files entry are removed, so the next ingestion run re-ingests it.
+The run's output lists counts and failures. `i2cc-scraper/.runs/<execution name>/report.json`
+in the metadata bucket has every item's result. Crawl start URLs are limited to
+`internet2.edu` and its subdomains. A rerun publishes new generations for changed files and
+schedules cleanup of superseded objects, vectors, and processed-file rows. The next ingestion
+run reads the current publication. [Scraper configuration](cdk/scraper.py)
 
-**Google Drive credentials.** Without them the scraper only reads Drive files that are public. It uses the same service account as the collector, so there is one secret to set and rotate: `content-sync/google-service-credentials`. Load it once from your machine; the key never goes in the repository, an image or an environment variable (the Lambdas receive only the secret's ARN, and only the plan and ingest functions may read it):
+**Google Drive credentials.** Hosted scraping requires public Drive access, including when a
+service account is configured. It uses the collector's `content-sync/google-service-credentials`
+secret. The plan and ingest Lambdas receive the secret's ARN. To load the key from your machine,
+run the following command.
 
 ```bash
 aws secretsmanager put-secret-value --secret-id content-sync/google-service-credentials \
     --secret-string file://credentials.json
 ```
 
-`credentials.json` and `*.key.json` are git-ignored. Share the Drive folders with the service account's email (Viewer). Lambdas pick up a replaced key when they next start cold.
+`credentials.json` and `*.key.json` are git-ignored. Lambdas pick up a replaced key when they
+next start cold.
 
 ### Start processing
 

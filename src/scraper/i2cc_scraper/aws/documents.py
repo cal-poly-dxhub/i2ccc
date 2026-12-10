@@ -48,6 +48,7 @@ CHANGED = ('new', 'updated')
 STORED = (*CHANGED, 'unchanged')
 MESSAGE_LIMIT = 500
 INGESTION_REVISION = 'ingestion_revision'
+STORAGE_IDENTITY_FIELDS = ('store_key', 'ingest_identity_since_creation', 'index_journal_since_creation', 'source_scope_safe')
 INGESTION_CONTENT_REVISION = 'ingestion_content_revision'
 
 
@@ -234,7 +235,10 @@ class DocumentsStore:
                 return False
             raise
         if track_new and not before:
-            self._update(url, {'tracked_with_ingest_ids': True}, condition='run_id = :owner',
+            tracking = {'tracked_with_ingest_ids': True}
+            if os.environ.get('INDEX_WRITES_TABLE'):
+                tracking['tracked_with_index_journal'] = True
+            self._update(url, tracking, condition='run_id = :owner',
                          values={':owner': sets['run_id']})
         return True
 
@@ -437,6 +441,7 @@ class DocumentsProgress:
                 and store_key in (keys := store_keys_for_url(url))):
             sets['store_key'] = store_key
             sets['ingest_identity_since_creation'] = result.get('ingest_identity_since_creation') is True
+            sets['index_journal_since_creation'] = result.get('index_journal_since_creation') is True
             sets['source_scope_safe'] = keys == (store_key,)
         if result.get('content_sha256'):           # what is stored now, and its marker (if any)
             sets['content_sha256'] = result['content_sha256']
@@ -465,7 +470,7 @@ class DocumentsProgress:
         if failed or result.get('status') in CHANGED:
             self._foreign(url, sets, remove=tuple(remove), content_changed=result.get('status') in CHANGED)
         elif 'store_key' in sets:
-            self.store._update(url, {k: sets[k] for k in ('store_key', 'ingest_identity_since_creation', 'source_scope_safe')},
+            self.store._update(url, {k: sets[k] for k in STORAGE_IDENTITY_FIELDS},
                                condition='attribute_exists(item_url) AND attribute_not_exists(store_key) '
                                          'AND item_status <> :busy', values={':busy': IN_PROGRESS})
 
@@ -480,7 +485,7 @@ class DocumentsProgress:
         """Status, hash and change marker only, and never while its own crawl is running. A root's
         status has its own vocabulary, so a root found by another crawl gets its hash updated only."""
         keep = {k: v for k, v in sets.items() if k in (
-            'item_status', 'store_key', 'ingest_identity_since_creation', 'source_scope_safe', 'content_sha256', 'source_version',
+            'item_status', *STORAGE_IDENTITY_FIELDS, 'content_sha256', 'source_version',
             'error_reason', 'error_message',
             'updated_at')}
         if self.store._update(url, keep, remove=remove,
@@ -488,7 +493,7 @@ class DocumentsProgress:
                                         'AND item_status <> :busy',
                               values={':busy': IN_PROGRESS}, content_changed=content_changed):
             return
-        hashes = {k: v for k, v in keep.items() if k in ('store_key', 'ingest_identity_since_creation', 'source_scope_safe',
+        hashes = {k: v for k, v in keep.items() if k in (*STORAGE_IDENTITY_FIELDS,
                                                        'content_sha256', 'source_version', 'updated_at')}
         self.store._update(url, hashes, condition='list_key = :root_list AND item_status <> :busy',
                            values={':root_list': ROOT, ':busy': IN_PROGRESS}, content_changed=content_changed)

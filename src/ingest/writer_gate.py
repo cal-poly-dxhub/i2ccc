@@ -1,6 +1,9 @@
 """Register actual ingestion writers so they remain fenced after a workflow stops."""
+import hashlib
+import json
 import math
 import os
+import re
 import signal
 import time
 import uuid
@@ -23,6 +26,30 @@ def source_key_for_uri(uri, prefix):
     if sep and kind in ('pages', 'files', 'google_drive', 'youtube', 'panopto') and identity and filename:
         return f'{kind}/{identity}'
     return None
+
+
+def require_current_publication(s3, metadata_bucket, prefix, source, key, metadata):
+    with s3.get_object(Bucket=metadata_bucket, Key=f'{prefix}{source}.metadata.json')['Body'] as body:
+        record = json.load(body)
+    if source.startswith('google_drive/') and (
+        record.get('drive_visibility') != 'public' or metadata.get('scraper-visibility') != 'public'
+    ):
+        raise RuntimeError('Public access to this Drive publication could not be verified')
+    canonical = key.removeprefix('quarantine/')
+    if (record.get('key') == source and not record.get('deleted')
+            and metadata.get('scraper-file-id') == hashlib.sha1(canonical.encode()).hexdigest()[:20]):
+        for name in record['files']:
+            if not name.startswith(source + '/'):
+                continue
+            original = prefix + name
+            if canonical == original:
+                return
+            stem, _, suffix = original.rpartition('.')
+            if (suffix.lower() in ('mp4', 'webm')
+                    and metadata.get('scraper-parent-file-id') == hashlib.sha1(original.encode()).hexdigest()[:20]
+                    and re.fullmatch(re.escape(stem) + r'(?:_chunk_[0-9]{3,})+\.' + re.escape(suffix), canonical)):
+                return
+    raise RuntimeError('This file is no longer part of the current scraper publication')
 
 
 @contextmanager
@@ -65,8 +92,11 @@ def writer(max_seconds, uri='', etag='', *, global_write=False):
         if source:
             # A queued task can outlive its object. Validate its input while publication is fenced.
             snapshot = s3.head_object(Bucket=bucket, Key=key, **({'IfMatch': expected_etag} if expected_etag else {}))
-            if snapshot.get('Metadata', {}).get('scraper-key', path_source) != source:
+            metadata = snapshot.get('Metadata', {})
+            if metadata.get('scraper-key', path_source) != source:
                 raise RuntimeError('The scraper source identity changed before ingestion')
+            if path_source and bucket == os.getenv('SCRAPER_CONTENT_BUCKET'):
+                require_current_publication(s3, os.environ['SCRAPER_METADATA_BUCKET'], prefix, source, key, metadata)
         if global_write:
             pages = client.get_paginator('scan').paginate(
                 TableName=table, ConsistentRead=True, ProjectionExpression='PK',

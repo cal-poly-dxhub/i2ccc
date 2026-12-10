@@ -131,6 +131,7 @@ class RagBackend(Construct):
                 "MAX_TOKENS": str(max_tokens),
             },
         )
+        self.chat_lambda = chat_lambda
 
         # Add SSM permissions
         chat_lambda.add_to_role_policy(
