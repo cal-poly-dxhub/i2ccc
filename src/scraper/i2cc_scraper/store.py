@@ -93,6 +93,7 @@ class Record:
     index_journal_since_creation: bool = field(default=False, kw_only=True)
     drive_visibility: str = field(default='', kw_only=True)
     drive_folder_ids: list[str] = field(default_factory=list, kw_only=True)
+    drive_folder_edges: list[tuple[str, str]] = field(default_factory=list, kw_only=True)
     schema_version: int = SCHEMA_VERSION
     # Not part of the Record's content and never written to it: which stored version of the
     # Record this object is (set by Store.get/put/put_record; '' for one not read from a store).
@@ -106,7 +107,7 @@ class Record:
         data = asdict(self)
         data.pop('etag')
         for field_name in ('retired_files', 'retirement_marker', 'deleted', 'index_journal_since_creation',
-                           'drive_visibility', 'drive_folder_ids'):
+                           'drive_visibility', 'drive_folder_ids', 'drive_folder_edges'):
             if not data[field_name]:
                 del data[field_name]
         if manifest_revision:
@@ -116,6 +117,8 @@ class Record:
     @classmethod
     def from_json(cls, text: str) -> 'Record':
         data = json.loads(text)
+        if 'drive_folder_edges' in data:
+            data['drive_folder_edges'] = [(parent, child) for parent, child in data['drive_folder_edges']]
         known = {f.name for f in fields(cls)} - {'etag'}
         return cls(**{k: v for k, v in data.items() if k in known})
 

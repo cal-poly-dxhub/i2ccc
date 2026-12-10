@@ -202,7 +202,8 @@ def _merge_items(group: list[Source], options: Options) -> Source:
         link_text=next((s.link_text for s in from_pages if s.link_text), ''),
         context=next((s.context for s in from_pages if s.context), ''),
         folder_path=max((s.folder_path for s in group), key=len),
-        drive_folder_ids=list(dict.fromkeys(folder for item in group for folder in item.drive_folder_ids)))
+        drive_folder_ids=list(dict.fromkeys(folder for item in group for folder in item.drive_folder_ids)),
+        drive_folder_edges=list(dict.fromkeys(edge for item in group for edge in item.drive_folder_edges)))
 
 
 def _link_rank(source: Source, options: Options) -> int:

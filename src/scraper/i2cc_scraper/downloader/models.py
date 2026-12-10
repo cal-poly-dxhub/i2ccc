@@ -87,6 +87,7 @@ class Source:
     folder_path: str = ''             # Drive folder it's in (e.g. "Slides 2026 / Day 2")
     drive_visibility: str = ''
     drive_folder_ids: list[str] = field(default_factory=list)
+    drive_folder_edges: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def kind(self) -> str:
@@ -114,7 +115,8 @@ class Source:
                    found_on=list(found_on), link_text=link_text or '',
                    context=_field(entry, 'context', '') or '',
                    folder_path=_field(entry, 'folder_path', '') or '',
-                   drive_folder_ids=list(_field(entry, 'drive_folder_ids') or ()))
+                   drive_folder_ids=list(_field(entry, 'drive_folder_ids') or ()),
+                   drive_folder_edges=[(parent, child) for parent, child in _field(entry, 'drive_folder_edges') or ()])
 
 
 def _field(entry, name: str, default=None):

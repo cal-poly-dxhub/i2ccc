@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ import requests
 from i2cc_scraper import downloader
 from i2cc_scraper.aws import handlers
 from i2cc_scraper.aws.s3store import object_metadata, read_json
+from i2cc_scraper.drive_api import DriveAPIError, FOLDER
 from i2cc_scraper.store import Record
 from test_downloader import FakeDrive, ROOT_URL
 
@@ -55,13 +57,21 @@ def test_search_excludes_unverified_and_withdrawn_drive_generations(split_s3_sto
 
 
 @pytest.mark.parametrize('provider', ['api', 'embedded'])
+@pytest.mark.parametrize('omission', ['files', 'subfolder', 'legacy_subfolder', 'legacy_unreadable_sibling'])
 def test_missing_drive_folder_entries_are_rechecked_before_chat_retrieval(split_s3_store, drive_query, monkeypatch,
-                                                                          provider):
+                                                                          provider, omission):
     store = split_s3_store
     drive = FakeDrive()
     drive.public.update({'root', 'sub', 'doc', 'pdf', 'deck'})
-    children = {'root': ['sub'], 'sub': ['doc', 'pdf', 'deck']}
-    monkeypatch.setattr(drive, 'list_folder', lambda folder: [drive.files[file_id] for file_id in children[folder]])
+    children = ({'root': ['sub'], 'sub': ['doc', 'pdf', 'deck']} if omission == 'files'
+                else {'root': ['sub', 'deck'], 'sub': ['doc', 'pdf']})
+
+    def list_folder(folder):
+        if folder == 'pending':
+            raise DriveAPIError(400, 'Folder listing unavailable')
+        return [drive.files[file_id] for file_id in children[folder]]
+
+    monkeypatch.setattr(drive, 'list_folder', list_folder)
     settings = downloader.Config.from_env({'I2CC_REQUIRE_PUBLIC_DRIVE': 'true'})
     monkeypatch.setattr(handlers, '_setup', lambda: (store, settings))
     if provider == 'api':
@@ -75,6 +85,8 @@ def test_missing_drive_folder_entries_are_rechecked_before_chat_retrieval(split_
             response = requests.Response()
             response.url = url
             response.status_code = 200 if file_id in drive.public else 403
+            if file_id == 'pending':
+                response.status_code = 400
             response._content_consumed = True
             if parsed.path == '/embeddedfolderview':
                 links = []
@@ -108,13 +120,35 @@ def test_missing_drive_folder_entries_are_rechecked_before_chat_retrieval(split_
         record.files[0]))['Metadata']) for score, (key, record) in enumerate(published.items(), 1)]
     assert set(drive_query(hits)) == set(published)
 
-    children['sub'] = ['deck'] if provider == 'api' else ['form']
+    if omission.startswith('legacy_'):
+        for key in ('doc', 'pdf'):
+            record = published[key]
+            metadata = json.loads(record.to_json())
+            metadata.pop('drive_folder_edges', None)
+            metadata['drive_folder_ids'].reverse()
+            store.client.put_object(Bucket=store.metadata_bucket, Key=store._record_key(record.key),
+                                    Body=json.dumps(metadata))
+    if omission == 'files':
+        children['sub'] = ['deck'] if provider == 'api' else ['form']
+    else:
+        children['root'] = ['deck']
+    if omission == 'legacy_unreadable_sibling':
+        children['root'].append('pending')
+        children['pending'] = []
+        drive.files['pending'] = {'id': 'pending', 'name': 'Pending folder', 'mimeType': FOLDER}
+        drive.public.add('pending')
     drive.public.remove('doc')
     planned = run('second')
 
+    if omission == 'legacy_unreadable_sibling':
+        assert planned['items'] == 1 and planned['failures'] == 1
+        assert set(drive_query(hits)) == set(published)
+        return
     assert set(drive_query(hits)) == {'pdf', 'deck'}
     assert planned['items'] == 3 and planned['failures'] == 0
     withdrawn = store.get(published['doc'].key)
     assert withdrawn.drive_visibility == 'restricted' and withdrawn.files == []
     retained = store.get(published['pdf'].key)
     assert retained.drive_visibility == 'public' and retained.files == published['pdf'].files
+    if omission == 'subfolder':
+        assert retained.drive_folder_edges == [('root', 'sub')]

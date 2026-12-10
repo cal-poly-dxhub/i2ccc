@@ -147,6 +147,8 @@ class Expanded:
 class _FolderInventory:
     unavailable: set[str] = field(default_factory=set)
     observed_children: dict[str, set[str]] = field(default_factory=dict)
+    readable_folders: set[str] = field(default_factory=set)
+    listed_subfolders: set[str] = field(default_factory=set)
 
 
 def drive_publications(ctx: Context) -> Callable[[], list[Record]]:
@@ -248,6 +250,7 @@ def _expand_public(ctx: Context, folder_id: str, path: tuple[tuple[str, str], ..
         expanded.title = name
     here = (*path, (folder_id, name))
     observed = set()
+    parsed_listing = True
     for entry_name, entry_url in entries:
         ctx.progress.discovered(entry_url, GOOGLE_DRIVE, parent=folder_url, title=entry_name)
         try:
@@ -255,11 +258,16 @@ def _expand_public(ctx: Context, folder_id: str, path: tuple[tuple[str, str], ..
                 log.info('Ignoring "%s": a Google Form/Site has no file form', entry_name)
                 ctx.progress.content(entry_url, 'skipped', reason='not_downloadable')
                 continue
-            kind, entry_id = parse_google_url(entry_url)
+            try:
+                kind, entry_id = parse_google_url(entry_url)
+            except DownloadError:
+                parsed_listing = False
+                raise
             observed.add(entry_id)
             ctx.progress.discovered(entry_url, 'folder' if kind == 'folder' else GOOGLE_DRIVE,
                                     parent=folder_url, title=entry_name)
             if kind == 'folder':
+                inventory.listed_subfolders.add(entry_id)
                 if entry_id not in seen:
                     _expand_public(ctx, entry_id, here, seen, inventory, expanded)
                 continue
@@ -269,6 +277,8 @@ def _expand_public(ctx: Context, folder_id: str, path: tuple[tuple[str, str], ..
             _add_listing_failure(expanded, entry_url, entry_name, exc)
     if ctx.config.require_public_drive and entries:
         inventory.observed_children[folder_id] = observed
+        if parsed_listing:
+            inventory.readable_folders.add(folder_id)
     ctx.progress.discovery(folder_url, 'complete')
 
 
@@ -279,9 +289,10 @@ def _add_file(expanded: Expanded, seen: set[str], file_id: str, url: str, name: 
     if f'file:{file_id}' in seen:
         return
     seen.add(f'file:{file_id}')
+    folders = [folder for folder, _ in here]
     expanded.items.append(Source(url=url, type=GOOGLE_DRIVE, found_on=[folder_url],
                                  link_text=name, folder_path=' / '.join(name for _, name in here),
-                                 drive_folder_ids=[folder for folder, _ in here]))
+                                 drive_folder_ids=folders, drive_folder_edges=list(zip(folders, folders[1:]))))
 
 
 def _queue_recheck(record: Optional[Record], seen: set[str], expanded: Expanded) -> None:
@@ -303,6 +314,8 @@ def _queue_recheck(record: Optional[Record], seen: set[str], expanded: Expanded)
 
 def _queue_folder_rechecks(publications: Callable[[], list[Record]], inventory: _FolderInventory,
                            seen: set[str], expanded: Expanded) -> None:
+    legacy_ancestors = (inventory.readable_folders if inventory.listed_subfolders <= inventory.readable_folders
+                        else set())
     for record in publications():
         file_id = record.key.split('/', 1)[1]
         if f'file:{file_id}' in seen:
@@ -310,8 +323,15 @@ def _queue_folder_rechecks(publications: Callable[[], list[Record]], inventory: 
         parents = {folder_id for url in (*record.found_on, record.parent_folder_url)
                    if (folder_id := _folder_id(url))}
         listed_parents = parents.intersection(inventory.observed_children)
-        missing = listed_parents and all(file_id not in inventory.observed_children[parent] for parent in listed_parents)
-        if missing or inventory.unavailable.intersection(parents.union(record.drive_folder_ids)):
+        missing_file = listed_parents and all(
+            file_id not in inventory.observed_children[parent] for parent in listed_parents)
+        missing_folder = any(parent in inventory.readable_folders and child not in inventory.observed_children[parent]
+                             for parent, child in record.drive_folder_edges)
+        legacy_associations = legacy_ancestors.intersection(record.drive_folder_ids).difference(parents)
+        legacy_associations.difference_update(folder for edge in record.drive_folder_edges for folder in edge)
+        legacy_folder_missing = parents and legacy_associations and parents.isdisjoint(inventory.readable_folders)
+        if (missing_file or missing_folder or legacy_folder_missing
+                or inventory.unavailable.intersection(parents.union(record.drive_folder_ids))):
             _queue_recheck(record, seen, expanded)
 
 
@@ -360,6 +380,10 @@ def _expand_api(ctx: Context, meta: dict, path: tuple[tuple[str, str], ...], see
             child['shortcutDetails']['targetId'] if child['mimeType'] == SHORTCUT else child['id']
             for child in children
         }
+        inventory.readable_folders.add(folder_id)
+        inventory.listed_subfolders.update(child['id'] for child in children if child['mimeType'] == FOLDER)
+        inventory.listed_subfolders.update(child['shortcutDetails']['targetId'] for child in children
+                                           if child['mimeType'] == SHORTCUT)
     for child in children:
         child_url = _drive_web_url(child)
         public = not require_public
@@ -377,6 +401,8 @@ def _expand_api(ctx: Context, meta: dict, path: tuple[tuple[str, str], ...], see
                         inventory.unavailable.add(target_id)
                         _queue_recheck(ctx.store.get(make_key('google_drive', target_id)), seen, expanded)
                     raise
+                if require_public and child['mimeType'] not in (FOLDER, SHORTCUT):
+                    inventory.listed_subfolders.discard(target_id)
                 child_url = _drive_web_url(child)
             mime = child['mimeType']
             if require_public and not ctx.drive.has_public_access(child['id']):

@@ -299,8 +299,9 @@ passages only when both the passage and the current Record mark them public and 
 video parent ID belongs to that Record. Access reflects the last successful check of each
 file. When a crawl encounters an unavailable folder, it schedules the previously published
 descendants for individual permission checks. A crawl also rechecks previously published files
-omitted from a readable parent folder. The file checks withdraw revoked publications and preserve
-files that remain independently public after a move.
+omitted from a readable parent folder and descendants of a recorded child folder missing from
+its parent's listing. The file checks withdraw revoked publications and preserve files that remain
+independently public after a move.
 
 What gets downloaded for a file:
 
@@ -319,9 +320,11 @@ What gets downloaded for a file:
 **Folders.** `fetch_google_drive` on a folder = `expand()` then `ingest()` each file, summarised
 by `folder_result()` (status, `partial`/`error` reason, `children`). `expand()` walks the tree,
 follows shortcuts, skips loops and duplicates, and tags each file with its direct `found_on`
-folder, `folder_path`, and the IDs of its ancestor folders. Records written before ancestry
-tracking can be matched by their recorded direct folder. A successful crawl fills in their
-nested ancestry. Listing failures become `failures`, and temporary failures raise.
+folder, `folder_path`, ancestor IDs, and observed parent-child folder pairs. For older records
+with only ancestor IDs and a direct folder, a crawl that reads every listed subfolder schedules
+an individual recheck if a known ancestor was read and the direct folder was absent. Records
+written before ancestry tracking can be matched by their recorded direct folder. Listing
+failures become `failures`, and temporary failures raise.
 
 **YouTube (`youtube.py`)** — a YouTube link is never crawled: a video link goes straight to the
 downloader, and any other YouTube page (playlist, channel, search, home) is refused —
