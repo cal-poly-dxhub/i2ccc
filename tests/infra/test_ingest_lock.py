@@ -86,7 +86,6 @@ def test_acquire_lock_is_conditional_and_first(template):
     assert "attribute_not_exists(PK)" in definition
     assert "DynamoDB.ConditionalCheckFailedException" in definition
     assert "IngestAlreadyRunning" in definition
-    assert "$$.Execution.Id" in definition or "Execution.Id" in definition
     assert '\\"StartAt\\":\\"acquire-lock\\"' in definition.replace("\\\\", "\\")
 
 

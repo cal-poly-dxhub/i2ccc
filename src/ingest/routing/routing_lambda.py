@@ -1,11 +1,12 @@
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+from itertools import chain
 import json
 import logging
 import os
-import re
 from tempfile import TemporaryFile
+from time import time
 
 import boto3
 from boto3.dynamodb.conditions import Attr
@@ -24,7 +25,6 @@ PROCESSORS = {
     **dict.fromkeys(("txt", "vtt"), "process-text"),
     "pdf": "process-pdf",
 }
-PUBLICATION = re.compile(r'[0-9a-f]{0,12}-[0-9a-f]{32}')
 
 
 def get_processed_files():
@@ -42,6 +42,13 @@ def document_rows(status, condition):
         TableName=status.documents.name, ConsistentRead=True, FilterExpression=condition,
     ):
         yield from page["Items"]
+
+
+def blocked_for_ingestion(row, now):
+    return row.get("item_status") == "crawl_in_progress" or (
+        row.get("delete_status") in ("queued", "deleting")
+        and max(row.get("delete_deadline", 0), row.get("delete_recovery_until", 0)) > now
+    )
 
 
 def extension(key):
@@ -80,14 +87,16 @@ def resolve_files(s3, bucket, scraper_prefix, metadata_bucket, store_key):
         raise FileNotFoundError(store_key)
     if not isinstance(record, dict) or record.get("key") != store_key:
         raise ValueError(f"Unexpected scraper record for {store_key}")
+    if store_key.startswith("google_drive/") and record.get("drive_visibility") != "public":
+        return record.get("content_sha256"), {}, "Public access to this Drive document could not be verified."
     files = record.get("files")
     if not isinstance(files, list) or any(not isinstance(name, str) or not name.startswith(store_key + "/") for name in files):
         raise ValueError(f"Invalid file names for {store_key}")
     known = {scraper_prefix + name for name in files if extension(name) in PROCESSORS}
     prefix = f"{scraper_prefix}{store_key}/"
-    present, quarantined, parts, checked = {}, set(), defaultdict(dict), set()
+    present, quarantined, parts = {}, set(), defaultdict(dict)
     missing = False
-    for obj in (*list_objects(s3, bucket, prefix), *list_objects(s3, bucket, "quarantine/" + prefix)):
+    for obj in chain(list_objects(s3, bucket, prefix), list_objects(s3, bucket, "quarantine/" + prefix)):
         key = obj["Key"]
         if extension(key) not in PROCESSORS:
             continue
@@ -98,12 +107,12 @@ def resolve_files(s3, bucket, scraper_prefix, metadata_bucket, store_key):
         except ClientError as exc:
             if exc.response["Error"]["Code"] not in ("404", "412", "NoSuchKey", "PreconditionFailed"):
                 raise
-            checked.add(original)
             missing = missing or original in known
             continue
         if metadata.get("scraper-key") != store_key or metadata.get("scraper-file-id") != file_id(original):
             continue
-        checked.add(original)
+        if store_key.startswith("google_drive/") and metadata.get("scraper-visibility") != "public":
+            continue
         if original in known:
             if is_quarantined:
                 quarantined.add(original)
@@ -124,21 +133,19 @@ def resolve_files(s3, bucket, scraper_prefix, metadata_bucket, store_key):
             else:
                 missing = True
     error = "One or more stored documents are missing or quarantined." if missing else None
-    return record.get("content_sha256"), present, error, checked
+    return record.get("content_sha256"), present, error
 
 
-def source_work(s3, bucket, prefix, execution, cached):
+def source_work(s3, bucket, prefix, execution, cached, scraper_prefix):
     status = IngestionStatus()
+    now = int(time())
     roots = {row["item_url"]: row for row in document_rows(status, Attr("list_key").eq("ROOT"))
-             if row.get("item_status") != "crawl_in_progress" and row.get("delete_status") not in ("queued", "deleting")}
-    scraper_prefix = os.environ["SCRAPER_PREFIX"]
+             if not blocked_for_ingestion(row, now)}
     metadata_bucket = os.environ["SCRAPER_METADATA_BUCKET"]
     groups = defaultdict(list)
     eligible = set()
-    managed = set()
     for row in document_rows(status, Attr("store_key").exists()):
         store_key = row["store_key"]
-        managed.add(store_key)
         root_url = row.get("root_url", row["item_url"])
         if root_url in roots:
             groups[store_key].append((root_url, row))
@@ -147,7 +154,6 @@ def source_work(s3, bucket, prefix, execution, cached):
                 eligible.add(root_url)
     relevant = {key: included for key, rows in groups.items()
                 if (included := [(url, row) for url, row in rows if url in eligible])}
-    pending, checked = {}, set()
     root_work = defaultdict(dict)
     blocked = {}
 
@@ -168,16 +174,15 @@ def source_work(s3, bucket, prefix, execution, cached):
                 error = "Ingestion does not have permission to read all stored content."
             else:
                 raise
-        return None, {}, error, set()
+        return None, {}, error
 
     with ThreadPoolExecutor(max_workers=12) as pool:
-        for associations, (content_hash, objects, error, associated) in zip(relevant.values(), pool.map(read_record, relevant)):
-            checked.update(associated)
+        for associations, (content_hash, objects, error) in zip(relevant.values(), pool.map(read_record, relevant)):
             for root_url, row in associations:
                 work = root_work[root_url]
                 if error:
                     blocked.setdefault(root_url, error)
-                if row.get("item_status") == "crawl_in_progress" or row.get("delete_status") in ("queued", "deleting"):
+                if blocked_for_ingestion(row, now):
                     blocked.setdefault(root_url, "Documents are still being crawled or deleted.")
                     continue
                 if row.get("content_sha256") != content_hash:
@@ -191,6 +196,7 @@ def source_work(s3, bucket, prefix, execution, cached):
                         blocked.setdefault(root_url, "Some documents are outside this ingestion prefix.")
                         continue
                     work[key] = (obj, row)
+    emitted = set()
     for url, work in root_work.items():
         root = roots[url]
         error = blocked.get(url)
@@ -201,8 +207,10 @@ def source_work(s3, bucket, prefix, execution, cached):
         if status.start(execution, root, members, error):
             if not work:
                 status.finish(root_key(execution, url))
-            pending.update({key: obj for key, (obj, _) in work.items()})
-    return pending, checked, managed
+            for key, (obj, _) in work.items():
+                if key not in emitted:
+                    emitted.add(key)
+                    yield obj
 
 
 def reset_processed_files():
@@ -234,37 +242,16 @@ def reset_processed_files():
 @lambda_writer
 def lambda_handler(event, context):
     """Route unprocessed objects under Bucket/Prefix or clear the cache on a reset request."""
-
     s3 = boto3.client("s3")
-    execution = event.get("execution")
-    if "input" in event:
-        event = event["input"]
+    execution = (event or {}).get("execution")
+    request = (event or {}).get("input", event) or {}
+    default_bucket = os.environ.get("DEFAULT_BUCKET")
+    bucket = request.get("Bucket") or default_bucket
+    if not bucket:
+        raise ValueError("No bucket specified in event and DEFAULT_BUCKET environment variable not set")
+    prefix = request.get("Prefix") or ""
 
-    if not event or (
-        not event.get("Bucket")
-        and not event.get("Prefix")
-        and not event.get("cache")
-    ):
-        bucket = os.environ.get("DEFAULT_BUCKET")
-        if not bucket:
-            raise ValueError(
-                "No bucket specified in event and DEFAULT_BUCKET environment variable not set"
-            )
-        prefix = ""
-        print(f"Using default bucket: {bucket} with root directory")
-    elif event.get("Bucket"):
-        bucket = event["Bucket"]
-        prefix = event.get("Prefix", "")
-    else:
-        # For cache operations, still need to determine bucket
-        bucket = os.environ.get("DEFAULT_BUCKET")
-        if not bucket:
-            raise ValueError(
-                "No bucket specified in event and DEFAULT_BUCKET environment variable not set"
-            )
-        prefix = ""
-
-    if event.get("cache") == "reset":
+    if request.get("cache") == "reset":
         result = reset_processed_files()
         if not execution:
             return result
@@ -273,36 +260,36 @@ def lambda_handler(event, context):
         return write_work_manifest(s3, execution, ())
 
     cached = get_processed_files()
-    pending, checked, managed = {}, set(), set()
-    tracked_sources = execution and bucket == os.environ.get("DEFAULT_BUCKET") and os.environ.get("DOCUMENTS_TABLE")
-    if tracked_sources:
-        pending, checked, managed = source_work(s3, bucket, prefix, execution, cached)
-    items = routed_items(s3, bucket, prefix, context.aws_request_id, pending, checked, cached, managed, tracked_sources)
+    scraper_prefix = (os.environ.get("SCRAPER_PREFIX") or "i2cc-scraper").rstrip("/") + "/"
+    managed = ()
+    if (execution and bucket == default_bucket and os.environ.get("DOCUMENTS_TABLE")
+            and (scraper_prefix.startswith(prefix) or prefix.startswith(scraper_prefix))):
+        managed = source_work(s3, bucket, prefix, execution, cached, scraper_prefix)
+    items = routed_items(s3, bucket, prefix, context.aws_request_id, managed, cached, scraper_prefix)
     if not execution:
         return list(items)
     return write_work_manifest(s3, execution, items)
 
 
-def routed_items(s3, bucket, prefix, request_id, pending, checked, cached, managed, tracked_sources):
-    scraper_prefix = (os.environ.get('SCRAPER_PREFIX') or 'i2cc-scraper').rstrip('/') + '/'
+def routed_item(bucket, key, request_id, etag=""):
+    data_type = extension(key)
+    return {
+        "bucket": bucket, "key": key, "lambda_name": PROCESSORS[data_type],
+        "s3_uri": f"s3://{bucket}/{key}", "data_type": data_type, "timestamp": request_id, "etag": etag,
+    }
+
+
+def routed_items(s3, bucket, prefix, request_id, managed, cached, scraper_prefix):
+    for obj in managed:
+        yield routed_item(bucket, obj["Key"], request_id, obj["ETag"])
+
+    reserved = (scraper_prefix, "quarantine/")
+    if prefix.startswith(reserved):
+        return
     for obj in list_objects(s3, bucket, prefix):
         key = obj["Key"]
-        processor = PROCESSORS.get(extension(key))
-        if not processor or key.startswith("quarantine/"):
-            continue
-        uri = f"s3://{bucket}/{key}"
-        tracked = pending.get(key)
-        if not tracked and (key in checked or uri in cached):
-            continue
-        if not tracked and tracked_sources and key.startswith(scraper_prefix):
-            parts = key[len(scraper_prefix):].split('/', 3)
-            if len(parts) == 4 and ("/".join(parts[:2]) in managed or PUBLICATION.fullmatch(parts[2])):
-                continue
-        yield {
-            "bucket": bucket, "key": key, "lambda_name": processor, "s3_uri": uri,
-            "data_type": extension(key), "timestamp": request_id,
-            "etag": (tracked or obj).get("ETag", "") if tracked or key.startswith(scraper_prefix) else "",
-        }
+        if not key.startswith(reserved) and extension(key) in PROCESSORS and f"s3://{bucket}/{key}" not in cached:
+            yield routed_item(bucket, key, request_id)
 
 
 def write_work_manifest(s3, execution, items):

@@ -136,7 +136,8 @@ def _commit(ctx: Context, source: Source, kind: str, key: str, files: list[tuple
             source_version=source_version, fetched_at=_store.now(),
             links=links if links is not None else (prev.links if prev else None),
             unlinked_at='' if found_on or prev is None else prev.unlinked_at,
-            is_subscriber_content=False,  # For now, all content is non-subscriber
+            is_subscriber_content=source.drive_visibility == 'restricted',
+            drive_visibility=source.drive_visibility,
             parent_folder_name=parent_folder_name,
             parent_folder_url=parent_folder_url,
             relative_start_time=None)
@@ -145,16 +146,17 @@ def _commit(ctx: Context, source: Source, kind: str, key: str, files: list[tuple
                               key=key, files=record.files, title=title,
                               content_sha256=record.content_sha256,
                               source_version=record.source_version,
-                              ingest_identity_since_creation=record.ingest_identity_since_creation)
+                              ingest_identity_since_creation=record.ingest_identity_since_creation,
+                              index_journal_since_creation=record.index_journal_since_creation)
 
-    return _retry_on_conflict(ctx, key, previous, attempt)
+    return _retry_on_conflict(ctx, key, previous, attempt, drive_visibility=source.drive_visibility)
 
 
 CONFLICT_RETRIES = 8
 
 
 def _retry_on_conflict(ctx: Context, key: str, previous: Optional[Record],
-                       attempt: Callable[[Optional[Record]], object]):
+                       attempt: Callable[[Optional[Record]], object], *, drive_visibility: str = ''):
     """Run attempt(previous) -- which merges what it knows into the Record `previous` and writes
     the result with expected=previous. If another writer (an overlapping run, another thread)
     changed the Record in the meantime, the write is refused: read the Record again and redo the
@@ -166,7 +168,11 @@ def _retry_on_conflict(ctx: Context, key: str, previous: Optional[Record],
         except ConflictError:
             log.info('%s was updated by another run; merging with its version', key)
             time.sleep(random.uniform(0, 0.02 * (n + 1)))  # don't collide in lockstep
-            previous = ctx.store.get(key)
+            current = ctx.store.get(key)
+            old_visibility = previous.drive_visibility if previous else ''
+            if drive_visibility and (current.drive_visibility if current else '') not in (old_visibility, drive_visibility):
+                raise TransientError(f'{key}: its public access changed while downloading')
+            previous = current
     raise TransientError(f'{key}: its record kept changing under us ({CONFLICT_RETRIES} '
                          'conflicting writers in a row); try again later')
 
@@ -236,6 +242,9 @@ def _merged_record(previous: Record, source: Source, title: str = '', source_ver
                    source_version=source_version or previous.source_version,
                    links=previous.links if links is None else links,
                    unlinked_at='' if found_on else previous.unlinked_at,
+                   drive_visibility=source.drive_visibility or previous.drive_visibility,
+                   is_subscriber_content=(source.drive_visibility == 'restricted' if source.drive_visibility
+                                          else previous.is_subscriber_content),
                    parent_folder_name=parent_folder_name,
                    parent_folder_url=parent_folder_url,
                    **changes)
@@ -257,13 +266,15 @@ def _unchanged(ctx: Context, source: Source, previous: Record, title: str = '',
                                 content_type, links if same else None, **changes)
         if record != prev:
             ctx.store.put_record(record, expected=prev)
-        return DownloadResult(url=source.url, type=record.type, status=UNCHANGED, key=prev.key,
-                              files=list(prev.files), title=record.title,
+        status = UPDATED if record.files != prev.files else UNCHANGED
+        return DownloadResult(url=source.url, type=record.type, status=status, key=prev.key,
+                              files=list(record.files), title=record.title,
                               content_sha256=record.content_sha256,
                               source_version=record.source_version,
-                              ingest_identity_since_creation=record.ingest_identity_since_creation)
+                              ingest_identity_since_creation=record.ingest_identity_since_creation,
+                              index_journal_since_creation=record.index_journal_since_creation)
 
-    return _retry_on_conflict(ctx, previous.key, previous, attempt)
+    return _retry_on_conflict(ctx, previous.key, previous, attempt, drive_visibility=source.drive_visibility)
 
 
 def _merged_context(previous: Optional[Record], source: Source) -> str:
@@ -362,13 +373,14 @@ def add_captions(ctx: Context, source: Source, previous: Record,
                               files=record.files, title=record.title,
                               content_sha256=record.content_sha256,
                               source_version=record.source_version,
-                              ingest_identity_since_creation=record.ingest_identity_since_creation)
+                              ingest_identity_since_creation=record.ingest_identity_since_creation,
+                              index_journal_since_creation=record.index_journal_since_creation)
 
     return _retry_on_conflict(ctx, previous.key, previous, attempt)
 
 
 def _is_current(ctx: Context, previous: Optional[Record], version: str) -> bool:
     """True if the stored Record already has this source version (so skip the download)."""
-    return (not ctx.options.force and previous is not None and bool(version)
+    return (not ctx.options.force and previous is not None and bool(previous.files) and bool(version)
             and previous.source_version == version)
 

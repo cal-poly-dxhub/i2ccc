@@ -286,9 +286,18 @@ the extension from the name if valid, else from the MIME type, else `.bin`.
 
 | | Service account (Drive API) | Public links |
 |---|---|---|
-| Reaches | public files **and** files shared with the account | only "anyone with the link" |
+| Reaches | files visible to the account, subject to the publication policy | files that can be downloaded anonymously |
 | Change check | `modifiedTime` (native files) or `md5Checksum` (uploads) → `source_version`; **no download when unchanged** | none; downloads, compares SHA-256 |
 | Folder listing | `files.list` | Drive's embeddable folder view (HTML) |
+
+On AWS, `require_public_drive` requires an active `anyone` permission for files and folders
+accessed through the API. An anonymous download also establishes public access. Successful
+verification sets `drive_visibility` to `public`. A later denial or missing file withdraws
+the public publication by saving a `restricted` Record with an empty file list. The retirement
+worker clears the previous files and index entries. The chatbot uses scraper-tagged Drive
+passages only when both the passage and the current Record mark them public and the file or
+video parent ID belongs to that Record. Access reflects the last check of each file during
+crawling, so a change in a folder takes effect when its individual files are checked again.
 
 What gets downloaded for a file:
 
@@ -318,21 +327,23 @@ single video"). The video is fetched through yt-dlp, which is given the plain
 `noplaylist` set: a link such as `watch?v=X&list=PL…&t=40s` otherwise makes yt-dlp download the
 whole playlist. The Record's `source_url` keeps the link as given. Videos are fetched via `yt-dlp`,
 at most `Options.max_height` pixels (default **360**).
-The format selector prefers a ready-made mp4 (video + audio in one file, needs no ffmpeg), then
-separate streams merged by ffmpeg *if installed*, then the lowest quality available. English
-captions (`.en.vtt`) are saved too. **YouTube's automatic captions** come in a "rolling" layout that
-says every line three times (word-timed in one cue, alone in a 10 ms filler cue, and again at the
-top of the next); `captions.clean_vtt()` keeps each line once, with the cue it was spoken in, and
-drops the word-timing markup. Checked against YouTube's own structured (`json3`) transcript of a
-real Internet2 video: the same 387 words in the same order, from 1,127 in the raw file. Uploaded
+Guarded mode uses yt-dlp to select a direct HTTP(S) file and streams it through the guarded
+session. Videos that require segmented downloads or a merge can return `not_downloadable`.
+Local runs can set `I2CC_BLOCK_PRIVATE_ADDRESSES=0` to use yt-dlp's downloaders and ffmpeg,
+if installed. English captions (`.en.vtt`) are saved too. **YouTube's automatic captions** come
+in a "rolling" layout that says every line three times (word-timed in one cue, alone in a 10 ms
+filler cue, and again at the top of the next). `captions.clean_vtt()` keeps each line once, with
+the cue it was spoken in, and drops the word-timing markup. Checked against YouTube's own
+structured (`json3`) transcript of a real Internet2 video: the same 387 words in the same order,
+from 1,127 in the raw file. Uploaded
 (manual) captions have no such tags and are stored exactly as received. `source_version` is `video<=360p` (or `audio`): a stored
 video is re-downloaded only if the quality setting changes or `force` is set. **Captions that
 appear later** (YouTube's automatic ones take hours) are picked up: a video stored without them
 is checked again — captions only, `skip_download`, never the video — at most every
 `caption_recheck_hours` (24) and until `caption_recheck_days` (14) after it was downloaded, then
 left alone. A failed re-check is logged, not an error (the stored video is fine) and counts as a
-check, so a rate-limited or private video is tried once per interval, not on every run. Needs a JavaScript
-runtime (`deno`/`node`/`bun`) on `PATH` for YouTube's format list. yt-dlp errors are mapped to
+check, so a rate-limited or private video is tried once per interval, not on every run. Guarded
+extraction uses `deno` when available and disables remote yt-dlp components. yt-dlp errors are mapped to
 reasons (`blocked`, `access_denied`, `not_found`) or `TransientError` for 429/5xx/timeouts.
 
 **Panopto (`panopto.py`)** — Public sessions only, through the podcast download link
@@ -406,19 +417,19 @@ get(key)                                  -> Record | None     (record.etag = wh
 stage(chunks)                             -> Staged            stream a download in, hashing it
 discard(staged)                           -> None              staged content that wasn't put()
 put(record, files, keep_other_files=False, expected=UNCHECKED)  -> Record
-put_record(record, expected=UNCHECKED)    -> None              replace only the metadata
+put_record(record, expected=UNCHECKED)    -> None              publish a metadata update
 delete(key)                               -> None
 suffix_of(key, name)                      -> str               which suffix a stored name has
 ```
 
-**Streaming.** Fetchers never write a download to local disk: the HTTP response (or Drive
-download, or a YouTube format served as one file) goes straight into `store.stage()`, which
-hashes it on the way and returns a `Staged` handle; `put()` accepts it in place of a local path.
-`fetch_versioned()` discards staged content that ends up not being stored (unchanged, or a
-failed write). Small files the code writes itself (page text, captions) are still local paths.
+**Streaming.** HTTP, Drive, and direct YouTube downloads go into `store.stage()`, which hashes
+the stream and returns a `Staged` handle. `put()` accepts staged handles and local paths.
+`fetch_versioned()` discards content left in staging after a failed write or an unchanged result.
+Page text, captions, and the local yt-dlp download path use local files.
 
 **Write order.** `put` places the files, publishes the Record, then removes superseded
-files. `delete` removes the Record first. An interrupted write can leave unlisted objects.
+files. S3 deletion publishes a tombstone and removes it after retirement. An interrupted
+write can leave unlisted objects.
 
 **Concurrent writes.** Pass the Record returned by `get()` as `expected`, or pass `None`
 to create a new Record. The downloader retries a conflicting metadata update against the
@@ -431,14 +442,15 @@ so cleanup of the old generation leaves the current files available.
 
 ### The S3 store (`aws/s3store.py`)
 
-Laid out for i2ccc's ingestion, which ingests every `.txt`/`.vtt`/`.pdf`/`.mp4` in its bucket,
-reads the S3 object metadata i2ccc's own uploader writes, and shows the file name as the
-citation title:
+The ingestion router uses the current Record to select managed files. Processors check
+membership again after acquiring a writer lease. They read S3 object metadata and use the
+file name as the citation title.
 
 ```
 <prefix><key>.metadata.json               the Record, in metadata_bucket (the content bucket if unset)
 <prefix><key>/<hash>-<uuid>/<Title><suffix> content with the first 12 hex digits of the main file's SHA-256
 <prefix>.staging/<uuid>                   stage(): a multipart upload, 8 MiB parts
+<prefix>.retirements/<key>/<uuid>          pointer to a Record with pending retirements, metadata bucket
 <prefix>.runs/<run id>/...                the state machine's working files (§9), metadata bucket
 ```
 
@@ -447,21 +459,40 @@ and staged downloads.
 
 - **Names.** The title is folded to safe ASCII (`file_title`) for citations. A publication
   adds a UUID to the hash folder. Existing Records can still refer to hash-only folders.
-- **Object metadata:** `member-content`, `source-url`, `parent-folder-name`/`-url` (when the
-  Record has them), `relative-start-time` (media), plus `scraper-key` and `scraper-file-id`.
-  Ingestion copies all of it into every vector it makes from the file.
-- **Placing** a `Staged` is a server-side copy from `.staging/` with the metadata; the Record
-  is then written with `If-Match` (or `If-None-Match: *` for a new one). A put that loses that
-  race deletes what it placed and raises `ConflictError` -- unlike `LocalStore`, which checks
-  under a lock before placing anything.
-- **Telling ingestion.** Before a write replaces or removes files, the `IngestInvalidator`
-  deletes each one's processed-files entry and its vectors (search on `scraper-file-id`, bulk
-  delete: OpenSearch Serverless has no delete-by-query). If that fails, nothing has changed
-  (`TransientError`: retry). It runs once more after the write, in case ingestion ran meanwhile.
-- **Leftovers** of a killed write -- unlisted objects under the key -- are removed by the next
-  write to the key once they are older than 30 minutes (younger ones may be another writer's,
-  placed but not yet listed). Abandoned `.staging/` uploads expire through a bucket lifecycle
-  rule.
+- **Object metadata.** Ingestion copies indexing metadata into every passage. This includes
+  `member-content`, `source-url`, parent folder fields, media offsets, `scraper-key`,
+  `scraper-file-id`, and `scraper-visibility` for Drive. If this metadata changes, the scraper
+  copies the affected files and existing video parts to new generation paths before publication.
+  The parts preserve their offsets and carry the new `scraper-parent-file-id`.
+- **Publication.** `S3Store` places content and any required retirement marker before writing
+  the Record with `If-Match`, or `If-None-Match: *` on creation. The new Record includes exact
+  identities to retire. A writer that loses the race discards its unpublished files and raises
+  `ConflictError`. When the outcome of a write is unknown, cleanup preserves the files that
+  the write may have published.
+- **Retirement.** The scraper reconciles index writes, removes retired passages and processed-file
+  rows, and reclaims retired objects after publication. The cleanup waits for ingest executions
+  and any remaining source writers that could own those files. The five-minute worker uses the
+  markers to retry incomplete cleanup and removes a marker after the Record is settled.
+- **Leftovers.** A subsequent publication can retire unlisted objects under the key after
+  30 minutes. The retirement worker also removes unreferenced markers after 30 minutes.
+  A bucket lifecycle rule expires abandoned `.staging/` uploads.
+
+### Search verification
+
+Before sending each bulk write for passages with scraper identities, ingestion records the
+write intent in `INDEX_WRITES_TABLE` and tags the passages with `scraper-index-write-id`. It
+records the accepted document IDs when the bulk response establishes them. Cleanup waits until
+the accepted passages appear, persists that observation, deletes the exact IDs, and verifies
+their absence before clearing the journal entry. After an uncertain bulk response, the journal
+can recover the IDs if the expected batch appears under its write tag. When that evidence
+remains incomplete or unobservable, verification stays unresolved. Retirement markers keep
+those entries available for a later scheduled run.
+
+Verified dashboard deletion requires journal coverage from the source's creation. Ordinary
+updates retain the existing history status. Sources that predate the journal require
+reconciliation from trusted inputs. A rebuild can remove passages whose identity predates
+current ingestion metadata. Legacy video parts require attributable source identities.
+[Scraper rollout](../README.md#rollout)
 
 ### The decision procedure
 
@@ -469,18 +500,18 @@ and staged downloads.
 fetcher computes `version` (or '' if the source has no cheap marker)
         │
         ▼
- Record exists, version matches, not --force ───────────────► UNCHANGED  (no download)
+ Stored files exist and version matches without --force ───► merge publication metadata
         │ otherwise: download into a temp dir
         ▼
- sha256(main file) == Record.content_sha256  and same file suffixes ───► UNCHANGED  (nothing written)
+ sha256(main file) == Record.content_sha256 and suffixes match ───────► merge publication metadata
         │ otherwise
         ▼
  store.put(files, new Record)  ───────────────────────────────► NEW (no previous) / UPDATED
 ```
 
-In both UNCHANGED paths, `_unchanged()` still merges new metadata (a new `found_on` page, a
-better `context`, a changed `type`) and rewrites **only the metadata file**, and only if it
-actually differs. Rerunning an unchanged crawl therefore writes nothing.
+`_unchanged()` merges metadata such as a new `found_on` page or discovery context. It writes
+the Record when those fields change and returns `UPDATED` when indexing metadata requires
+new object paths. An identical crawl uses the existing publication.
 
 | Source | Cheap marker (`source_version`) | Otherwise |
 |---|---|---|
@@ -583,16 +614,14 @@ URLs come from staff, so the scraper must not become a way to reach internal ser
   the start of every crawl or scrape that will fetch a page. Direct asset links (a YouTube video
   or Drive URL) aren't crawled, so they skip the allowlist. **YouTube pages are never crawled**,
   even if `youtube.com` is allowed: they are built by JavaScript, so there is nothing to read.
-- **`GuardedAdapter`** — mounted on every session from `new_session`. Before *each* request,
-  including every redirect hop, it resolves the host and refuses loopback, private, link-local
-  (`169.254.169.254`), and IPv4-mapped IPv6 addresses.
+- **`GuardedAdapter`** — used for crawler and downloader HTTP, yt-dlp extraction, and Drive
+  API and token requests in guarded mode. It resolves each new connection, rejects non-public
+  answers and DNS failures, and connects directly to a validated address. HTTPS keeps the
+  original hostname for certificate validation. Redirects use the same transport and proxies
+  are disabled in guarded mode.
 - **Untrusted names.** Filenames from `Content-Disposition` are cut to their last path
   component and used only as titles; extensions are limited to 1–10 letters/digits; stored
   paths are built from keys alone.
-
-Not covered: DNS rebinding (the name changes between the check and the connection) — the real
-fix is egress rules in the VPC; `yt-dlp` makes its own requests (to YouTube hosts only); and
-`DriveClient` uses a plain adapter (it talks to Google's API).
 
 ---
 
@@ -614,6 +643,7 @@ are comma-separated). `config.default()` is read once and cached; `set_default()
 | `caption_recheck_hours`, `caption_recheck_days` | 24, 14 | how often, and for how long after download, a recording stored without captions is checked for them (0 days = never) |
 | `allowed_start_domains` | `()` | empty = any; **set this in production** |
 | `block_private_addresses` | true | turn off only for local testing |
+| `require_public_drive` | false | require public Drive access for publication, enabled in AWS |
 
 Google credentials are separate: `DriveClient(key)` takes a dict, a JSON string or a file path;
 `DriveClient.from_env()` reads `I2CC_GOOGLE_CREDENTIALS_JSON` or `GOOGLE_APPLICATION_CREDENTIALS`.
@@ -722,32 +752,15 @@ one of `crawl_into_store`, `expand`, `ingest`, returning `asdict(...)`.
   page that drops the folder link doesn't flag the files), and extensionless files recognised
   only by their `Content-Type` during a crawl aren't in a page's `links`, so dropping such a
   link doesn't unlink the item.
-- **Content/Record window.** An interrupted S3 upload can leave unpublished objects. The
-  ingestion router requires the current Record before routing objects under a new generation path.
-- **i2ccc ingestion.** New video parts inherit the original object's metadata and carry both the original
-  `scraper-parent-file-id` and their own `scraper-file-id`. Older parts were uploaded without
-  metadata and need reconciliation before their vectors can be identified by scraper ID. Vectors
-  indexed before a metadata-only change (e.g. a newly known parent folder) keep the old values.
-  OpenSearch Serverless search lags indexing, which can delay visibility during invalidation.
-- **Legacy search reconciliation.** Some older ingestion paths could index passages without
-  scraper identifiers. Verified deletion reports an unresolved result when these passages could
-  belong to the target. Reconcile them using trusted source records or rebuild the affected index
-  from attributable inputs with the current processors. A video title alone is insufficient
-  because different inputs can produce identical part names.
-- **Deletion rollout.** Let running crawls and ingestion executions finish and confirm their
-  media tasks have stopped before rolling out the deletion worker. The updated workflows use
-  shared writer reservations. A stopped workflow can still have an in-flight Lambda or media
-  task, so deletion also checks actual writer reservations before it touches storage.
 - **Captions after the window.** A recording still without captions 14 days after download
   is no longer checked (`--force` re-fetches it).
 - **Pages are always re-fetched** (internet2.edu offers no cheap change check); only the
   *write* is avoided.
 - **Panopto quality** can't be lowered (the podcast link serves one quality).
-- **YouTube from cloud IPs** is untested; YouTube may block AWS address ranges.
-- **Time budget limits.** yt-dlp's extraction, and a download yt-dlp makes itself (a format
-  that needs ffmpeg to merge), are only checked when yt-dlp reports progress; streamed
-  downloads are checked between chunks. The crawl's own page requests use a session without the
-  budget's caps, so the crawl can overrun its share by one request's timeout and retries.
+- **YouTube from AWS** still needs deployed validation.
+- **Time budget limits.** Streamed downloads check the budget between chunks. yt-dlp can run
+  until its request timeouts or progress checks. The crawl's own page requests use a session
+  without the budget's caps, so the crawl can overrun its share by one request's timeout and retries.
 - **`scraper.py` (about 730 lines)** still mixes crawling, link filtering, text extraction and
   HTTP; **`downloader/drive.py` (about 410 lines)** is the largest downloader module. Both are
   candidates for a further split.

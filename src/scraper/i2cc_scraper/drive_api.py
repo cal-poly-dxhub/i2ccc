@@ -17,13 +17,17 @@ import json
 import os
 from pathlib import Path
 from typing import Iterator, Mapping, Optional
+from urllib.parse import quote
 
-from google.auth.transport.requests import AuthorizedSession
+from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2 import service_account
+from requests import Session
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from . import config as config_module
 from .fileio import CHUNK_SIZE
+from .netguard import GuardedAdapter
 
 API = 'https://www.googleapis.com/drive/v3'
 SCOPES = ['https://www.googleapis.com/auth/drive.readonly']
@@ -61,6 +65,10 @@ class DriveAPIError(Exception):
         super().__init__(message)
         self.status = status
 
+    @property
+    def rate_limited(self) -> bool:
+        return self.status == 429 or (self.status == 403 and 'ratelimit' in str(self).lower().replace(' ', ''))
+
 
 class DriveClient:
     """A small Drive API client: file metadata, folder listing, downloads, and exports."""
@@ -78,13 +86,21 @@ class DriveClient:
                 str(key), scopes=SCOPES)
         self.timeout = timeout
         self.email: str = credentials.service_account_email
-        self.session = AuthorizedSession(credentials)
-        # Retry temporary failures, including Drive's rate limiting (429) and 5xx errors.
+        guarded = config_module.default().block_private_addresses
+        self._auth_session = Session() if guarded else None
+        self.session = AuthorizedSession(credentials, auth_request=Request(self._auth_session) if guarded else None)
         retry = Retry(total=3, backoff_factor=1, backoff_max=60,
                       status_forcelist=(429, 500, 502, 503, 504),
                       allowed_methods=frozenset({'GET'}), respect_retry_after_header=True,
                       raise_on_status=False)
-        self.session.mount('https://', HTTPAdapter(max_retries=retry))
+        if guarded:
+            for session in (self.session, self._auth_session):
+                session.trust_env = False
+                adapter = GuardedAdapter(max_retries=retry)
+                session.mount('http://', adapter)
+                session.mount('https://', adapter)
+        else:
+            self.session.mount('https://', HTTPAdapter(max_retries=retry))
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> Optional['DriveClient']:
@@ -99,6 +115,8 @@ class DriveClient:
 
     def close(self) -> None:
         self.session.close()
+        if self._auth_session is not None:
+            self._auth_session.close()
 
     # -- metadata ----------------------------------------------------------------------------
 
@@ -127,6 +145,23 @@ class DriveClient:
             if not page.get('nextPageToken'):
                 return items
             params['pageToken'] = page['nextPageToken']
+
+    def has_public_access(self, file_id: str) -> bool:
+        params = {'fields': 'nextPageToken,permissions(type,role,deleted,view)', 'supportsAllDrives': 'true'}
+        while True:
+            try:
+                page = self._json(f'{API}/files/{quote(file_id, safe="")}/permissions', params)
+            except DriveAPIError as exc:
+                if exc.status in (401, 403, 404, 410) and not exc.rate_limited:
+                    return False
+                raise
+            if any(permission.get('type') == 'anyone' and permission.get('role') in ('reader', 'commenter', 'writer')
+                   and not permission.get('deleted') and not permission.get('view')
+                   for permission in page.get('permissions', [])):
+                return True
+            if not (token := page.get('nextPageToken')):
+                return False
+            params['pageToken'] = token
 
     # -- content -----------------------------------------------------------------------------
 

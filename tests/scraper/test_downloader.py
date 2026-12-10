@@ -333,6 +333,10 @@ class FakeDrive:
         self.calls = []
         self.fail = {}  # file id -> exception to raise when its content is fetched
         self.listing_error = None
+        self.public = set()
+
+    def has_public_access(self, file_id):
+        return file_id in self.public
 
     def get(self, file_id, resolve_shortcut=True):
         if file_id not in self.files:
@@ -365,6 +369,38 @@ class FakeDrive:
             raise self.fail[meta['id']]
         return iter([f'export of {meta["id"]} at {meta.get("modifiedTime")} as {mime_type}'
                      .encode()])
+
+
+def test_private_drive_acl_blocks_publication_and_withdraws_an_older_public_record(s3_store):
+    drive = FakeDrive()
+    settings = downloader.Config.from_env({'I2CC_REQUIRE_PUBLIC_DRIVE': 'true'})
+    with Context(s3_store, drive=drive, config=settings) as ctx:
+        assert downloader.ingest(DECK, ctx).reason == 'access_denied'
+        assert s3_store.get('google_drive/deck') is None and drive.calls == []
+
+        drive.public.add('deck')
+        published = downloader.ingest(DECK, ctx)
+        public_record = s3_store.get(published.key)
+        assert public_record.drive_visibility == 'public'
+        assert public_record.is_subscriber_content is False
+
+        drive.public.clear()
+        drive.public.add('root')
+        expanded = downloader.expand(ROOT_URL, ctx)
+        assert [item.url for item in expanded.items] == [DECK]
+        assert s3_store.get(published.key).drive_visibility == 'public'
+        assert downloader.ingest(expanded.items[0], ctx).reason == 'access_denied'
+        assert len(drive.calls) == 1
+        restricted = s3_store.get(published.key)
+        assert restricted.drive_visibility == 'restricted' and restricted.is_subscriber_content is True
+        assert restricted.files == []
+        assert s3_store.client.list_objects_v2(Bucket=s3_store.bucket,
+                                               Prefix=s3_store.object_key(published.key) + '/')['KeyCount'] == 0
+
+        drive.public.add('deck')
+        republished = downloader.ingest(DECK, ctx)
+        assert republished.files and republished.files != published.files
+        assert s3_store.get(published.key).drive_visibility == 'public'
 
 
 def test_drive_folder_is_stored_item_by_item(store):

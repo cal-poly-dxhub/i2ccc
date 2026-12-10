@@ -1,12 +1,15 @@
 import importlib.util
 import json
+from dataclasses import replace
 from pathlib import Path
+from time import time
 from types import SimpleNamespace
 
 import boto3
 import pytest
 from botocore.exceptions import ClientError
 
+from i2cc_scraper.aws.s3store import object_metadata
 from i2cc_scraper.store import Record
 
 INGEST = Path(__file__).resolve().parents[2] / 'src' / 'ingest'
@@ -40,9 +43,14 @@ def routing(aws_backend, split_s3_store, documents, monkeypatch):
     return module
 
 
-def route(routing):
+def route(routing, **request):
     context = SimpleNamespace(aws_request_id='request', get_remaining_time_in_millis=lambda: 300_000)
-    return routing.lambda_handler({'input': {}, 'execution': EXECUTION}, context)
+    return routing.lambda_handler({'input': request, 'execution': EXECUTION}, context)
+
+
+def routed_keys(store, result):
+    with store.client.get_object(Bucket=ARTIFACTS_BUCKET, Key=result['manifest_key'])['Body'] as body:
+        return [item['key'] for item in json.load(body)]
 
 
 def test_large_ingestion_routes_every_page_through_an_s3_manifest(routing, split_s3_store):
@@ -55,9 +63,101 @@ def test_large_ingestion_routes_every_page_through_an_s3_manifest(routing, split
 
     assert len(json.dumps(result).encode()) < 262_144
     assert result['count'] == len(expected)
-    with store.client.get_object(Bucket=ARTIFACTS_BUCKET, Key=result['manifest_key'])['Body'] as body:
-        items = json.load(body)
-    assert [item['key'] for item in items] == expected
+    assert routed_keys(store, result) == expected
+
+
+def test_prefix_only_ingestion_uses_the_requested_prefix(routing, split_s3_store):
+    store = split_s3_store
+    selected = 'files-to-process/selected/document.pdf'
+    outside = 'files-to-process/another/document.pdf'
+    for key in (selected, outside):
+        store.client.put_object(Bucket=store.bucket, Key=key, Body=b'%PDF')
+
+    result = route(routing, Prefix='files-to-process/selected/')
+
+    assert routed_keys(store, result) == [selected]
+
+
+@pytest.mark.parametrize('is_root', [True, False], ids=['root', 'child'])
+@pytest.mark.parametrize(('state', 'lease', 'recovery', 'active'), [
+    ('queued', -60, None, False),
+    ('deleting', -120, -60, False),
+    ('queued', 60, None, True),
+    ('deleting', -60, 60, True),
+], ids=['expired-queue', 'expired-recovery', 'live-queue', 'live-recovery'])
+def test_ingestion_respects_deletion_lease_and_recovery_deadlines(
+    routing, split_s3_store, documents, is_root, state, lease, recovery, active,
+):
+    store = split_s3_store
+    now = int(time())
+    url = ROOT if is_root else ROOT + '/child'
+    record = Record('files/doc', url, 'file', [], 'a' * 64)
+    store.put(record, [('.pdf', store.stage([b'%PDF']))])
+    root = {'item_url': ROOT, 'list_key': 'ROOT', 'item_status': 'crawl_complete'}
+    item = root if is_root else {'item_url': url, 'root_url': ROOT, 'item_status': 'crawl_complete'}
+    item.update(store_key=record.key, content_sha256=record.content_sha256,
+                delete_status=state, delete_deadline=now + lease)
+    if recovery is not None:
+        item['delete_recovery_until'] = now + recovery
+    documents.table.put_item(Item=root)
+    if not is_root:
+        documents.table.put_item(Item=item)
+
+    result = route(routing)
+
+    assert routed_keys(store, result) == ([] if active else [store.object_key(record.files[0])])
+    assert documents.get(ROOT).get('ingestion_status') == (
+        (None if is_root else 'failed') if active else 'in_progress'
+    )
+
+
+def test_routes_published_legacy_and_manual_files_without_unpublished_objects(routing, split_s3_store, documents):
+    store = split_s3_store
+    record = Record('files/doc', ROOT, 'file', ['files/doc/aaaaaaaaaaaa/current.pdf'], 'a' * 64)
+    store.client.put_object(Bucket=store.metadata_bucket, Key=store.prefix + record.key + '.metadata.json',
+                            Body=record.to_json())
+    documents.table.put_item(Item={
+        'item_url': ROOT, 'list_key': 'ROOT', 'item_status': 'crawl_complete',
+        'store_key': record.key, 'content_sha256': record.content_sha256,
+    })
+    current = store.object_key(record.files[0])
+    retired = store.object_key('files/doc/bbbbbbbbbbbb/retired.pdf')
+    unpublished = store.object_key(f'files/unregistered/aaaaaaaaaaaa-{"1" * 32}/unpublished.pdf')
+    for key in (current, retired, unpublished):
+        store.client.put_object(Bucket=store.bucket, Key=key, Body=b'%PDF', Metadata=object_metadata(record, key))
+    manual = 'legacy-collector/archive.pdf'
+    for key in (manual, store.prefix + '.staging/staged.pdf'):
+        store.client.put_object(Bucket=store.bucket, Key=key, Body=b'%PDF')
+
+    result = route(routing)
+
+    assert sorted(routed_keys(store, result)) == sorted([current, manual])
+
+
+def test_drive_revocation_blocks_routing_and_a_previously_queued_writer(routing, split_s3_store, documents, monkeypatch):
+    from src.ingest.writer_gate import writer
+
+    store = split_s3_store
+    monkeypatch.setenv('SCRAPER_CONTENT_BUCKET', store.bucket)
+    record = Record('google_drive/doc', ROOT, 'google_drive', [], 'a' * 64, drive_visibility='public')
+    store.put(record, [('.pdf', store.stage([b'%PDF']))])
+    documents.table.put_item(Item={
+        'item_url': ROOT, 'list_key': 'ROOT', 'item_status': 'crawl_complete',
+        'store_key': record.key, 'content_sha256': record.content_sha256,
+    })
+    name = record.files[0]
+    key = store.object_key(name)
+    etag = store.client.head_object(Bucket=store.bucket, Key=key)['ETag']
+    assert routed_keys(store, route(routing)) == [key]
+    with writer(60, store.uri(name), etag):
+        pass
+
+    store.put_record(replace(record, drive_visibility='restricted', is_subscriber_content=True), expected=record)
+
+    with pytest.raises(RuntimeError, match='Public access'):
+        with writer(60, store.uri(name), etag):
+            pytest.fail('An older Drive publication is still admitted')
+    assert routed_keys(store, route(routing)) == []
 
 
 @pytest.mark.parametrize(('missing', 'expected'), [(False, 'completed'), (True, 'failed')])

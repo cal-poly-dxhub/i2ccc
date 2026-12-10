@@ -258,6 +258,13 @@ class RagIngest(Construct):
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
             removal_policy=RemovalPolicy.DESTROY,
         )
+        index_writes_table = dynamodb.Table(
+            self, "IndexWrites",
+            partition_key=dynamodb.Attribute(name="source_key", type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name="write_id", type=dynamodb.AttributeType.STRING),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            removal_policy=RemovalPolicy.RETAIN,
+        )
 
         # Add bucket policy for Transcribe access
         input_assets_bucket.add_to_resource_policy(
@@ -702,6 +709,11 @@ class RagIngest(Construct):
             container.add_environment("SCRAPER_PREFIX", scraper_prefix)
             container.add_environment("MEDIA_RUNTIME_SECONDS", str(step_function_timeout_hours * 3600))
         writer_permissions(task_role)
+        for processor in (text_lambda, pdf_lambda, audio_container, video_container):
+            processor.add_environment("INDEX_WRITES_TABLE", index_writes_table.table_name)
+        for principal in (text_lambda.role, pdf_lambda.role, task_role):
+            principal.add_to_policy(iam.PolicyStatement(actions=["dynamodb:PutItem", "dynamodb:UpdateItem"],
+                                                        resources=[index_writes_table.table_arn]))
         status_fn.add_environment("LOCK_TABLE", lock_table.table_name)
         status_fn.add_to_role_policy(iam.PolicyStatement(
             actions=["dynamodb:ConditionCheckItem"], resources=[lock_table.table_arn],
@@ -1472,12 +1484,15 @@ class RagIngest(Construct):
         self.vpc = vpc
         self.input_assets_bucket = input_assets_bucket
         self.processed_files_table = processed_files_table
+        self.index_writes_table = index_writes_table
         self.state_machine = state_machine
         self.lock_table = lock_table
         self.run_table = run_table
         self.status_table = status_table
         self.status_handler = status_fn
         self.routing_handler = routing_lambda
+        self.ingest_writers = (text_lambda, pdf_lambda, chunk_video_lambda, quarantine_lambda, audio_container, video_container)
+        self.ingest_writer_roles = (text_lambda.role, pdf_lambda.role, chunk_video_lambda.role, quarantine_lambda.role, task_role)
 
         CfnOutput(
             self,
@@ -1502,6 +1517,12 @@ class RagIngest(Construct):
     def configure_source_status(self, documents_table, metadata_bucket, scraper_prefix):
         self.routing_handler.add_environment("SCRAPER_METADATA_BUCKET", metadata_bucket.bucket_name)
         manifest_pattern = scraper_prefix.rstrip("/") + "/*.metadata.json"
+        for writer in self.ingest_writers:
+            writer.add_environment("SCRAPER_METADATA_BUCKET", metadata_bucket.bucket_name)
+            writer.add_environment("SCRAPER_CONTENT_BUCKET", self.input_assets_bucket.bucket_name)
+        for principal in self.ingest_writer_roles:
+            principal.add_to_policy(iam.PolicyStatement(actions=["s3:GetObject"],
+                                                        resources=[metadata_bucket.arn_for_objects(manifest_pattern)]))
         self.routing_handler.add_to_role_policy(iam.PolicyStatement(
             actions=["s3:GetObject"], resources=[metadata_bucket.arn_for_objects(manifest_pattern)],
         ))

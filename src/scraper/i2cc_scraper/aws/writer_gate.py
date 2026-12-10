@@ -24,6 +24,27 @@ def source_lock_key(store_key):
     return {'PK': {'S': SOURCE_DELETE_PREFIX + store_key}}
 
 
+def has_ingest_readers(store_key):
+    table = os.environ.get('LOCK_TABLE')
+    if not table:
+        return False
+    admission = _writer.get()
+    client = admission[0] if admission else boto3.client('dynamodb')
+    lock = client.get_item(TableName=table, Key={'PK': {'S': 'ingest-lock'}}, ConsistentRead=True,
+                           ProjectionExpression='execution_arn').get('Item', {})
+    if 'execution_arn' in lock:
+        return True
+    # Media tasks can continue after their parent releases the workflow lock.
+    active = client.get_paginator('scan').paginate(
+        TableName=table, ConsistentRead=True, ProjectionExpression='PK',
+        FilterExpression='begins_with(PK, :writer) AND expires_at > :now AND '
+                         '(attribute_not_exists(scope_safe) OR scope_safe = :unsafe OR contains(source_keys, :key))',
+        ExpressionAttributeValues={':writer': {'S': 'writer#ingest#'}, ':now': {'N': str(int(time.time()))},
+                                   ':unsafe': {'BOOL': False}, ':key': {'S': store_key}},
+    )
+    return any(page.get('Items') for page in active)
+
+
 @contextmanager
 def source_writer(store_keys):
     admission = _writer.get()

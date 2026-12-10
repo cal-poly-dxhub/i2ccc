@@ -85,7 +85,7 @@ def classify_error(exc: BaseException) -> 'DownloadError | TransientError | None
     if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
         return DiskFullError(f'No space left to download into: {exc}')
     if isinstance(exc, DriveAPIError):
-        if exc.status == 403 and 'ratelimit' in str(exc).lower().replace(' ', ''):
+        if exc.rate_limited:
             return TransientError(str(exc))  # Drive reports rate limiting as 403
         return _for_status(exc.status, str(exc))
     if isinstance(exc, google_errors.TransportError):

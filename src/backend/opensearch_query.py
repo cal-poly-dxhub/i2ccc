@@ -1,10 +1,59 @@
+import hashlib
+import json
+import logging
 import os
+import re
 import uuid
+from functools import cache
 
 import boto3
+from botocore.exceptions import BotoCoreError, ClientError
 from opensearchpy import OpenSearch, RequestsHttpConnection
 from requests_aws4auth import AWS4Auth
 from search_utils import hybrid_search
+
+logger = logging.getLogger(__name__)
+DRIVE_KEY = re.compile(r"google_drive/[A-Za-z0-9_-]{1,128}")
+
+
+def filter_drive_publications(*results):
+    bucket = os.getenv("SCRAPER_METADATA_BUCKET")
+    prefix = (os.getenv("SCRAPER_PREFIX") or "i2cc-scraper").rstrip("/") + "/"
+    s3 = None
+
+    @cache
+    def current_file_ids(key):
+        nonlocal s3
+        if not bucket or not DRIVE_KEY.fullmatch(key):
+            return set()
+        try:
+            if s3 is None:
+                s3 = boto3.client("s3")
+            with s3.get_object(Bucket=bucket, Key=f"{prefix}{key}.metadata.json")["Body"] as body:
+                record = json.load(body)
+        except (BotoCoreError, ClientError, ValueError):
+            logger.warning("Could not verify the current Drive publication for %s", key)
+            return set()
+        if (isinstance(record, dict) and record.get("key") == key and not record.get("deleted")
+                and record.get("drive_visibility") == "public" and isinstance(record.get("files"), list)):
+            return {hashlib.sha1((prefix + name).encode()).hexdigest()[:20] for name in record["files"]
+                    if isinstance(name, str) and name.startswith(key + "/")}
+        return set()
+
+    def visible(hit):
+        metadata = hit["_source"].get("metadata", {})
+        legacy = metadata.get("url")
+        if not metadata.get("scraper-key") and isinstance(legacy, dict):
+            metadata = legacy
+        key = metadata.get("scraper-key", "")
+        if not key.startswith("google_drive/"):
+            return True
+        return metadata.get("scraper-visibility") == "public" and bool(current_file_ids(key).intersection((
+            metadata.get("scraper-file-id"), metadata.get("scraper-parent-file-id"),
+        )))
+
+    for result in results:
+        result["hits"]["hits"] = [hit for hit in result["hits"]["hits"] if visible(hit)]
 
 
 def initialize_opensearch():
@@ -100,6 +149,7 @@ def get_documents(prompt, embedding, size=None):
         index=os.getenv("OPENSEARCH_INDEX"), body=semantic_query
     )
 
+    filter_drive_publications(lexical_results, semantic_results)
     hybrid_results = hybrid_search(
         20,
         lexical_results,

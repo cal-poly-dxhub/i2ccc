@@ -1,32 +1,17 @@
-"""A Store in an S3 bucket, laid out for the i2ccc ingestion pipeline:
+"""S3 publication manifests and retirement for the ingestion pipeline.
 
-    <prefix><key>.metadata.json               the Record (in metadata_bucket, if given)
-    <prefix><key>/<hash>-<generation>/<Title><suffix>  its content files
-    <prefix>.staging/<uuid>                   downloads in progress (stage())
-
-With a metadata_bucket, Records live there and only content (and staging) is in `bucket`, so the
-ingestion bucket holds nothing but what is ingested.
-
-i2ccc ingests every .txt/.vtt/.pdf/.mp4 in the bucket, reads the S3 object metadata that its own
-uploader writes (source-url, member-content, parent-folder-name/url, relative-start-time), and
-shows the file name as the citation title. Each publication gives replaced files unique object
-names, even when restoring content with an earlier hash.
-
-Each content object also carries scraper-key and scraper-file-id metadata, which ingestion copies
-into every vector it makes from the file. When a file is replaced or removed, the Invalidator
-(if given) deletes those vectors and the file's processed-files entry, so the next ingestion run
-picks up the new version.
-
-Conditional manifest writes ensure that a generation can only retain objects from the manifest
-it replaces. An earlier writer can therefore clean up retired objects after publication.
+Each conditional manifest write publishes the current object paths and the identities to
+retire. Fresh paths allow readers to finish while the retired generation waits for cleanup.
 """
 import hashlib
 import json
 import logging
 import mimetypes
+import os
 import re
 import unicodedata
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import PurePosixPath
 from typing import Callable, Iterable, Optional, Protocol
@@ -37,6 +22,7 @@ from requests.utils import requote_uri
 from ..downloader.errors import TransientError
 from ..store import (METADATA_SUFFIX, STAGING_DIR, UNCHECKED, ConflictError, Content, Record,
                      Staged, check_expected, check_key, check_suffix)
+from . import writer_gate
 from .writer_gate import source_mutation
 
 log = logging.getLogger('i2cc_scraper.aws')
@@ -46,7 +32,8 @@ LEFTOVER_AGE = timedelta(minutes=30)  # an unlisted object younger than this may
                                       # writer's, placed but not yet listed in its Record
 MEDIA_SUFFIXES = ('.mp4', '.webm', '.m4a', '.mp3', '.wav', '.flac')
 VIDEO_SUFFIXES = ('.mp4', '.webm')  # videos routed through the downstream video chunker
-_CONFLICT_CODES = {'PreconditionFailed', 'ConditionalRequestConflict', 'NoSuchKey', '412', '409'}
+_CONFLICT_CODES = {'PreconditionFailed', 'ConditionalRequestConflict', 'NoSuchKey', 'NotFound', '412', '409', '404'}
+_RETIREMENTS = '.retirements/'
 
 
 class Invalidator(Protocol):
@@ -96,6 +83,8 @@ def object_metadata(record: Record, object_key: str) -> dict[str, str]:
         metadata['parent-folder-name'] = _ascii(record.parent_folder_name)
     if record.parent_folder_url:
         metadata['parent-folder-url'] = _ascii(requote_uri(record.parent_folder_url))
+    if record.drive_visibility:
+        metadata['scraper-visibility'] = record.drive_visibility
     if object_key.lower().endswith(MEDIA_SUFFIXES):  # i2ccc offsets video timestamps by it
         metadata['relative-start-time'] = str(record.relative_start_time or 0)
     return metadata
@@ -115,8 +104,12 @@ class S3Store:
     # -- names -----------------------------------------------------------------------------
 
     def file_name(self, record: Record, suffix: str, generation: str) -> str:
-        return (f'{record.key}/{record.content_sha256[:12]}-{generation}/'
-                f'{file_title(record.title, record.key)}{check_suffix(suffix)}')
+        title = file_title(record.title, record.key)
+        return f'{self._generation_directory(record, generation)}/{title}{check_suffix(suffix)}'
+
+    @staticmethod
+    def _generation_directory(record: Record, generation: str) -> str:
+        return f'{record.key}/{record.content_sha256[:12]}-{generation}'
 
     def suffix_of(self, key: str, name: str) -> str:
         """From the end of the file name. Only captions have two-part suffixes ('.en.vtt'), so
@@ -137,6 +130,10 @@ class S3Store:
     # -- Store -----------------------------------------------------------------------------
 
     def get(self, key: str) -> Optional[Record]:
+        record = self._manifest(key)
+        return record if record is not None and not record.deleted else None
+
+    def _manifest(self, key: str) -> Optional[Record]:
         try:
             response = get_object(self.client, self.metadata_bucket, self._record_key(key))
         except ClientError as exc:
@@ -198,87 +195,116 @@ class S3Store:
     @source_mutation
     def put(self, record: Record, files: list[tuple[str, Content]],
             keep_other_files: bool = False, expected: object = UNCHECKED) -> Record:
-        check_key(record.key)
-        current = self.get(record.key)
+        manifest = self._manifest(record.key)
+        current = manifest if manifest is not None and not manifest.deleted else None
         check_expected(record.key, current, expected)
-        record.ingest_identity_since_creation = (current.ingest_identity_since_creation
-                                                 if current else expected is None)
+        if manifest is None:
+            record.ingest_identity_since_creation = expected is None
+            record.index_journal_since_creation = expected is None and bool(os.environ.get('INDEX_WRITES_TABLE'))
+        else:
+            record.ingest_identity_since_creation = manifest.ingest_identity_since_creation
+            record.index_journal_since_creation = manifest.index_journal_since_creation
+        record.deleted = False
         generation = uuid.uuid4().hex
         names = [self.file_name(record, suffix, generation) for suffix, _ in files]
         old = current.files if current else []
-        reuse_main = False
+        uploads = [(name, content, record.content_type if i == 0 and not keep_other_files else '')
+                   for i, (name, (_, content)) in enumerate(zip(names, files))]
+        kept = []
         if keep_other_files:
             replaced = {suffix for suffix, _ in files}
             kept = [name for name in old if self.suffix_of(record.key, name) not in replaced]
-            record.files = kept + names
-        else:
-            if names and old and record.content_sha256 and record.content_sha256 == current.content_sha256:
-                main_key = self.object_key(old[0])
-                reuse_main = (PurePosixPath(names[0]).name == PurePosixPath(old[0]).name
-                              and record.content_type == current.content_type
-                              and object_metadata(record, main_key) == object_metadata(current, main_key))
-                if reuse_main:
-                    names[0] = old[0]
-            record.files = names
-        dropped, leftovers = self._cleanup_candidates(record, set(old) - set(record.files))
-        self._invalidate(dropped, strict=True)
+        elif (names and old and record.content_sha256 and record.content_sha256 == current.content_sha256
+              and PurePosixPath(names[0]).name == PurePosixPath(old[0]).name
+              and not self._metadata_changed(current, record, old[0])):
+            kept = old[:1]
+            uploads = uploads[1:]
 
-        placed = []
-        try:
-            for i, (name, (_, content)) in enumerate(zip(names, files)):
-                if i == 0 and reuse_main:
-                    continue
-                main = i == 0 and not keep_other_files
-                self._place(name, content, record, record.content_type if main else '')
-                placed.append(name)
-            self._write_record(record, current)
-        except ConflictError:
-            winner = self.get(record.key)
-            keep = set(winner.files if winner else [])
-            self._delete([n for n in placed if n not in keep])
-            raise
-        self._delete(dropped + leftovers)
+        self._publish(record, manifest, kept, uploads, generation)
         for _, content in files:
             if isinstance(content, Staged):
                 self.discard(content)
-        self._invalidate(dropped + leftovers, strict=False)
         return record
 
     @source_mutation
     def put_record(self, record: Record, expected: object = UNCHECKED) -> None:
-        check_key(record.key)
-        current = self.get(record.key)
+        manifest = self._manifest(record.key)
+        current = manifest if manifest is not None and not manifest.deleted else None
         check_expected(record.key, current, expected)
         if record.files != (current.files if current else []):
             raise ConflictError(f'{record.key}: metadata updates must retain the current files')
-        record.ingest_identity_since_creation = bool(current and current.ingest_identity_since_creation)
-        _, leftovers = self._cleanup_candidates(record, set())
-        self._write_record(record, current)
-        if current is not None:
-            self._refresh_metadata(current, record)
-        self._delete(leftovers)
-        self._invalidate(leftovers, strict=False)
+        record.ingest_identity_since_creation = bool(manifest and manifest.ingest_identity_since_creation)
+        record.index_journal_since_creation = bool(manifest and manifest.index_journal_since_creation)
+        record.deleted = False
+        self._publish(record, manifest, record.files, [], uuid.uuid4().hex)
 
     @source_mutation
     def delete(self, key: str) -> None:
-        current = self.get(key)
+        current = self._manifest(key)
         if current is None:
             return
-        names = set(current.files)
-        if any(name.lower().endswith(VIDEO_SUFFIXES) for name in names):
-            objects = (obj['Key'][len(self.prefix):] for obj in self._objects_under(key))
-            names.update(split_video_parts(objects, names))
-        self._invalidate(sorted(names), strict=True)
-        try:
-            self.client.delete_object(Bucket=self.metadata_bucket, Key=self._record_key(key),
-                                      IfMatch=current.etag)
-        except ClientError as exc:
-            if exc.response['Error']['Code'] in _CONFLICT_CODES:
-                raise ConflictError(f'{key} changed before it could be deleted') from exc
-            raise
-        self._delete(sorted(names))
+        if current.deleted:
+            self._retire(current)
+            return
+        tombstone = replace(current, files=[], content_sha256='', deleted=True)
+        self._publish(tombstone, current, [], [], '')
 
     # -- internals -------------------------------------------------------------------------
+
+    def _publish(self, record: Record, current: Optional[Record], kept: list[str],
+                 uploads: list[tuple[str, Content, str]], generation: str) -> None:
+        objects = self._publication_objects(record.key)
+        if current is None and objects:
+            record.index_journal_since_creation = False
+        placed = []
+        marker = ''
+        try:
+            record.files = []
+            if current is not None:
+                record.files = [self._copy_generation(current, record, name, generation, objects, placed)
+                                if self._metadata_changed(current, record, name) else name for name in kept]
+            for name, content, content_type in uploads:
+                placed.append(self.object_key(name))
+                self._place(name, content, record, content_type)
+                record.files.append(name)
+            record.retired_files = self._retirement_names(record, current, objects)
+            record.retirement_marker = current.retirement_marker if current else ''
+            if (record.retired_files or record.deleted) and not record.retirement_marker:
+                record.retirement_marker = uuid.uuid4().hex
+                marker = self._marker_key(record.key, record.retirement_marker)
+                self.client.put_object(Bucket=self.metadata_bucket, Key=marker, Body=b'')
+        except BaseException as exc:
+            self._discard_unpublished(placed, marker)
+            if isinstance(exc, ClientError) and exc.response['Error']['Code'] in _CONFLICT_CODES:
+                latest = self._manifest(record.key)
+                if current is not None and (latest is None or latest.etag != current.etag):
+                    raise ConflictError(f'{record.key} changed while staging its replacement') from exc
+            raise
+
+        try:
+            self._write_record(record, current)
+        except ConflictError:
+            winner = self._manifest(record.key)
+            names = [self._relative_name(key) for key in placed]
+            protected = set(winner.files + winner.retired_files) if winner else set()
+            protected.update(split_video_parts(names, protected))
+            rejected = [key for key in placed if self._relative_name(key) not in protected]
+            if winner and winner.retirement_marker == record.retirement_marker:
+                marker = ''
+            self._discard_unpublished(rejected, marker)
+            raise
+        self._retire(record)
+
+    def _marker_key(self, key: str, marker: str) -> str:
+        return f'{self.prefix}{_RETIREMENTS}{key}/{marker}'
+
+    def _discard_unpublished(self, placed: list[str], marker: str) -> None:
+        try:
+            self._delete(placed)
+            if marker:
+                self.client.delete_object(Bucket=self.metadata_bucket, Key=marker)
+        except Exception:
+            log.warning('Could not remove unpublished S3 objects', exc_info=True)
 
     def _write_record(self, record: Record, current: Optional[Record]) -> None:
         condition = {'IfMatch': current.etag} if current else {'IfNoneMatch': '*'}
@@ -306,34 +332,64 @@ class S3Store:
         else:
             self.client.upload_file(str(content), self.bucket, key, ExtraArgs=extra)
 
-    def _refresh_metadata(self, before: Record, after: Record) -> None:
-        """Rewrite the content objects' metadata if a metadata-only change altered it (e.g.
-        the item turned up in a Drive folder). What was already indexed keeps the old values."""
-        for name in after.files:
-            key = self.object_key(name)
-            new = object_metadata(after, key)
-            if new == object_metadata(before, key):
-                continue
-            if not key.lower().endswith(VIDEO_SUFFIXES):
-                self._copy_metadata(key, new)
-                continue
-            present = {obj['Key'] for obj in self._objects_under(after.key)}
-            if key in present:  # the original is removed by ingestion after a successful split
-                self._copy_metadata(key, new)
-            for part in split_video_parts(present, (key,)):
-                head = self.client.head_object(Bucket=self.bucket, Key=part)
-                prior = head.get('Metadata', {})
-                if (prior.get('scraper-parent-file-id') == file_id(key) and prior.get('scraper-file-id')
-                        and 'relative-start-time' in prior):
-                    metadata = {**prior, **new, 'scraper-file-id': prior['scraper-file-id'],
-                                'relative-start-time': prior['relative-start-time']}
-                    self._copy_metadata(part, metadata, head=head)
+    def _metadata_changed(self, before: Record, after: Record, name: str) -> bool:
+        key = self.object_key(name)
+        return (object_metadata(before, key) != object_metadata(after, key)
+                or (name == before.files[0] and before.content_type != after.content_type))
 
-    def _copy_metadata(self, key: str, metadata: dict, *, head: Optional[dict] = None) -> None:
-        head = head or self.client.head_object(Bucket=self.bucket, Key=key)
-        self.client.copy({'Bucket': self.bucket, 'Key': key}, self.bucket, key,
-                         ExtraArgs={'Metadata': metadata, 'MetadataDirective': 'REPLACE',
-                                    'ContentType': head.get('ContentType', 'application/octet-stream')})
+    def _copy_generation(self, before: Record, after: Record, name: str, generation: str,
+                         objects: dict[str, list[dict]], placed: list[str]) -> str:
+        basename = PurePosixPath(name).name
+        replacement = f'{self._generation_directory(after, generation)}/{basename}'
+        primary = objects.get(name)
+        if primary:
+            content_type = after.content_type if name == before.files[0] else ''
+            self._copy_object(primary[0], replacement, after, placed, content_type=content_type)
+        elif not name.lower().endswith(VIDEO_SUFFIXES):
+            raise TransientError(f'Cannot publish metadata without {name}')
+
+        old_key = self.object_key(name)
+        parts = sorted(split_video_parts(objects, (name,)))
+        suffix_length = len(PurePosixPath(name).suffix)
+        part_counts = set()
+        for part in parts:
+            obj = objects[part][0]
+            head = self.client.head_object(Bucket=self.bucket, Key=obj['Key'], IfMatch=obj['ETag'])
+            prior = head.get('Metadata', {})
+            if (prior.get('scraper-parent-file-id') != file_id(old_key)
+                    or prior.get('scraper-file-id') != file_id(self.object_key(part))
+                    or 'relative-start-time' not in prior):
+                if primary:
+                    continue
+                raise TransientError(f'Cannot identify the split video part {part}')
+            replacement_part = replacement[:-suffix_length] + part[len(name) - suffix_length:]
+            extra = {'scraper-parent-file-id': file_id(self.object_key(replacement)),
+                     'relative-start-time': prior['relative-start-time']}
+            if 'scraper-parent-parts' in prior:
+                extra['scraper-parent-parts'] = prior['scraper-parent-parts']
+                part_counts.add(prior['scraper-parent-parts'])
+            self._copy_object(head | {'Key': obj['Key']}, replacement_part, after, placed,
+                              extra_metadata=extra)
+        if not primary and not parts:
+            raise TransientError(f'Cannot publish metadata without the video or its parts: {name}')
+        if not primary and part_counts and part_counts != {str(len(parts))}:
+            raise TransientError(f'Cannot publish metadata for an incomplete split video: {name}')
+        return replacement
+
+    def _copy_object(self, source: dict, name: str, record: Record, placed: list[str], *,
+                     content_type: str = '', extra_metadata: Optional[dict] = None) -> None:
+        source_key = source['Key']
+        key = self.object_key(name)
+        target_key = 'quarantine/' + key if source_key.startswith('quarantine/' + self.prefix) else key
+        content_type = content_type or source.get('ContentType')
+        if not content_type:
+            head = self.client.head_object(Bucket=self.bucket, Key=source_key, IfMatch=source['ETag'])
+            content_type = head.get('ContentType', 'application/octet-stream')
+        placed.append(target_key)
+        self.client.copy({'Bucket': self.bucket, 'Key': source_key}, self.bucket, target_key,
+                         ExtraArgs={'Metadata': object_metadata(record, key) | (extra_metadata or {}),
+                                    'MetadataDirective': 'REPLACE', 'ContentType': content_type,
+                                    'CopySourceIfMatch': source['ETag']})
 
     def document_prefix(self, key: str, *, quarantine: bool = False) -> str:
         folder = f'{self.prefix}{check_key(key)}/'
@@ -349,32 +405,109 @@ class S3Store:
             objects += page.get('Contents', [])
         return objects
 
-    def _cleanup_candidates(self, record: Record, dropped: set[str]) -> tuple[list[str], list[str]]:
-        # Inventory before the conditional write so an overlapping publication invalidates this snapshot.
+    def _relative_name(self, key: str) -> str:
+        quarantined = 'quarantine/' + self.prefix
+        return key.removeprefix(quarantined) if key.startswith(quarantined) else key[len(self.prefix):]
+
+    def _publication_objects(self, key: str, check: Callable[[], None] = lambda: None) -> dict[str, list[dict]]:
+        objects = {}
+        for quarantine in (False, True):
+            for obj in self._objects_under(key, quarantine=quarantine, check=check):
+                objects.setdefault(self._relative_name(obj['Key']), []).append(obj)
+        return objects
+
+    def _retirement_names(self, record: Record, before: Optional[Record],
+                          objects: dict[str, list[dict]]) -> list[str]:
         cutoff = datetime.now(timezone.utc) - LEFTOVER_AGE
-        listed = set(record.files)
-        objects = {obj['Key'][len(self.prefix):]: obj for obj in self._objects_under(record.key)}
-        dropped = (dropped | split_video_parts(objects, dropped)) - listed
-        aged = {name for name, obj in objects.items() if obj['LastModified'] < cutoff}
-        return sorted(dropped), sorted(aged - listed - dropped - split_video_parts(aged, listed))
+        active = set(record.files)
+        removed = set(before.files) - active if before else set()
+        pending = set(before.retired_files) if before else set()
+        aged = {name for name, copies in objects.items() if all(obj['LastModified'] < cutoff for obj in copies)}
+        return sorted((pending | removed | split_video_parts(objects, removed) | aged)
+                      - active - split_video_parts(objects, active))
 
-    def _delete(self, names: list[str]) -> None:
-        for name in names:
-            self.client.delete_object(Bucket=self.bucket, Key=self.object_key(name))
+    def _delete(self, keys: list[str]) -> None:
+        for key in keys:
+            self.client.delete_object(Bucket=self.bucket, Key=key)
 
-    def _invalidate(self, names: list[str], strict: bool) -> None:
-        """Tell ingestion these objects are gone or replaced. strict: a failure is a
-        TransientError (nothing has changed yet, so the write can simply be retried)."""
-        if self.invalidator is None:
+    def _retire(self, record: Record, *, check: Callable[[], None] = lambda: None) -> None:
+        if not record.retired_files and not record.deleted:
             return
-        for name in dict.fromkeys(names):
+        try:
+            self._retire_published(record, check)
+        except ConflictError:
+            pass
+        except Exception:
+            log.warning('S3 retirement for %s remains pending', record.key, exc_info=True)
+
+    def _retire_published(self, record: Record, check: Callable[[], None]) -> None:
+        names = set(record.retired_files)
+        pending = set(names)
+        if names:
+            check()
+            if writer_gate.has_ingest_readers(record.key):
+                return
+            objects = self._publication_objects(record.key, check)
+            names.update(split_video_parts(objects, names))
+            active = set(record.files) | split_video_parts(objects, record.files)
+            if names & active or any(not name.startswith(record.key + '/') for name in names):
+                raise ValueError(f'Invalid retirement identities for {record.key}')
+            pending = set(names)
             try:
-                self.invalidator.invalidate(self.uri(name), file_id(self.object_key(name)))
-            except Exception as exc:
-                if strict:
-                    raise TransientError(f'Could not clear ingestion state for {name}: '
-                                         f'{exc}') from exc
-                log.warning('Could not clear ingestion state for %s: %s', name, exc)
+                for name in sorted(names):
+                    check()
+                    try:
+                        if self.invalidator is not None:
+                            self.invalidator.invalidate(self.uri(name), file_id(self.object_key(name)))
+                        self._delete([obj['Key'] for obj in objects.get(name, ())])
+                    except Exception:
+                        log.warning('S3 retirement for %s remains pending', name, exc_info=True)
+                        continue
+                    pending.remove(name)
+            except Exception:
+                log.warning('S3 retirement for %s remains pending', record.key, exc_info=True)
+            if pending == names:
+                return
+
+        marker = record.retirement_marker
+        if record.deleted and not pending:
+            try:
+                self.client.delete_object(Bucket=self.metadata_bucket, Key=self._record_key(record.key),
+                                          IfMatch=record.etag)
+            except ClientError as exc:
+                if exc.response['Error']['Code'] in _CONFLICT_CODES:
+                    raise ConflictError(f'{record.key} changed before retirement finished') from exc
+                raise
+        else:
+            updated = replace(record, retired_files=sorted(pending), retirement_marker=marker if pending else '')
+            self._write_record(updated, record)
+            record.etag, record.retired_files, record.retirement_marker = (
+                updated.etag, updated.retired_files, updated.retirement_marker)
+        if marker and not pending:
+            self.client.delete_object(Bucket=self.metadata_bucket, Key=self._marker_key(record.key, marker))
+
+    def reconcile_retirements(self, *, check: Callable[[], None] = lambda: None) -> None:
+        prefix = self.prefix + _RETIREMENTS
+        cutoff = datetime.now(timezone.utc) - LEFTOVER_AGE
+        pages = self.client.get_paginator('list_objects_v2').paginate(Bucket=self.metadata_bucket, Prefix=prefix)
+        for page in pages:
+            for obj in page.get('Contents', ()):
+                check()
+                key, _, marker = obj['Key'][len(prefix):].rpartition('/')
+                try:
+                    self._reconcile_marker(key, marker, obj['LastModified'] < cutoff, check)
+                except writer_gate.SourceDeletionInProgress:
+                    continue
+                except (ValueError, ClientError):
+                    log.warning('Could not reconcile S3 retirement marker %s', obj['Key'], exc_info=True)
+
+    @source_mutation
+    def _reconcile_marker(self, key: str, marker: str, stale: bool, check: Callable[[], None]) -> None:
+        record = self._manifest(key)
+        if record is not None and record.retirement_marker == marker:
+            self._retire(record, check=check)
+        elif stale:
+            self.client.delete_object(Bucket=self.metadata_bucket, Key=self._marker_key(key, marker))
 
 
 def get_object(client, bucket: str, key: str):

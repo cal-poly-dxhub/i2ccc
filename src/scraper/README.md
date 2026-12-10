@@ -79,11 +79,10 @@ and `relative_start_time` (for video chunks). See `i2cc_scraper/store.py`.
 and compared by SHA-256; unchanged content isn't rewritten. Crawled pages are compared by their
 extracted text, so markup-only changes don't count. A page whose text is unchanged but whose
 document links changed is stored again, and items it stopped linking are flagged. Stored
-Panopto recordings aren't fetched again; YouTube videos only if the quality setting changed
-(default: at most 360p, which is enough for ingestion; a ready-made mp4 is preferred, so ffmpeg
-is optional). A recording stored without captions is checked again for them (captions only) for
-14 days. YouTube's automatic captions are stored with each line once (they arrive with every
-line repeated three times).
+Panopto recordings aren't fetched again. YouTube videos are fetched again when the quality
+setting changes. The default prefers a ready-made MP4 at up to 360p. The scraper checks for
+new captions for 14 days after storing a recording without them. It deduplicates YouTube's
+automatic captions.
 
 **Failures.** Permanent failures (`not_found`, `access_denied`, `not_downloadable`, `blocked`,
 `unsupported`, ...) are results. Temporary ones (timeouts, HTTP 429/5xx after retries) make
@@ -101,20 +100,21 @@ functions — crawl, plan, one Lambda per item (Distributed Map), report — sto
 ingest bucket and its own metadata into a scraper metadata bucket, both under `i2cc-scraper/`:
 
 ```
-ingest bucket    i2cc-scraper/<key>/<hash>/<Title>.pdf|.txt|.mp4|.en.vtt   what i2ccc ingests,
-                                                          with the S3 metadata its ingest functions read
-                 i2cc-scraper/.staging/<uuid>             downloads in progress (2-day lifecycle)
-metadata bucket  i2cc-scraper/<key>.metadata.json         the Record: what is stored, and how to
-                                                          tell whether the source has changed
-                 i2cc-scraper/.runs/<run id>/...          each run's working files (30-day lifecycle)
+ingest bucket    i2cc-scraper/<key>/<hash>-<uuid>/<title>    published files and indexing metadata
+                 i2cc-scraper/.staging/<uuid>               downloads in progress (2-day lifecycle)
+metadata bucket  i2cc-scraper/<key>.metadata.json           current Record and pending retirements
+                 i2cc-scraper/.retirements/<key>/<uuid>     markers for scheduled cleanup
+                 i2cc-scraper/.runs/<run id>/...            run files (30-day lifecycle)
 ```
 
-The ingest bucket then holds only what is ingested. The metadata bucket is private, enforces
-TLS, and is retained when the stack is deleted, since its Records are the change-detection cache.
+The metadata bucket is private, enforces TLS, and is retained when the stack is deleted since
+its Records are the change-detection cache.
 
-The file name is the title because i2ccc shows it as the citation. When a stored file is
-replaced, its entry in i2ccc's processed-files table and its OpenSearch vectors are deleted, so
-the next ingestion run picks up the new version. The state machine doesn't start ingestion.
+The file name supplies the citation title. The scraper stages every replacement before it
+conditionally publishes the new Record. An interrupted upload preserves the prior Record
+and its index entries. The retirement worker runs every five minutes and retries cleanup of
+superseded S3 objects, processed-file rows, and indexed passages after ingestion readers
+release them. Ingestion picks up the new publication on its next run.
 
 * `src/scraper/Dockerfile` — the Lambda image (this directory is the build context).
 * `cdk/scraper.py` — the CDK construct, `ScraperPipeline` (its docstring shows how to wire it to
@@ -124,6 +124,15 @@ the next ingestion run picks up the new version. The state machine doesn't start
   root's children again without moving them out from under it. Its name is the run ID. The execution's output is the summary, and
   `i2cc-scraper/.runs/<execution name>/report.json` in the metadata bucket has every item's result.
   No HTTP endpoint is included: the admin backend that will submit crawls is separate.
+
+### Rollout
+
+Pause new crawls, ingestion runs, and dashboard deletions before updating the scraper,
+ingestion processors, and chatbot together. Let running workloads finish and confirm that
+their Lambdas and media tasks have exited. Older workers can still write after a workflow stops
+and can bypass the new index-write journal. Keep `SourceScopedDeletion` disabled until the
+updated writers are active and the old tasks have drained. Verify the journal, retirement
+worker, and Drive visibility filter in the deployed environment before resuming normal runs.
 
 ### The admin dashboard's documents table
 
@@ -180,23 +189,20 @@ generic S3 or DynamoDB read/write bundles:
 
 | Function | S3 | Documents table | Other access |
 | --- | --- | --- | --- |
-| Crawl | Content read/write/cleanup; Records; write `crawl.json` | `GetItem`, `UpdateItem` | Clear scraper-owned processed-file rows; clean vectors in the configured index |
-| Plan | Read `crawl.json`; write `items.json`/`plan.json` | `GetItem`, `UpdateItem`, `DeleteItem` (a link that lists as a folder) | Read the configured Google secret |
-| Download | Content/staging read/write/cleanup; Records; write per-item results | `GetItem`, `UpdateItem` | Read the Google secret; clear scraper-owned processed-file rows and vectors |
+| Crawl | Read/write/cleanup for content and Records, write/delete retirement markers, write `crawl.json` | `GetItem`, `UpdateItem` | Check ingestion leases, reconcile index writes, clear retired processed-file rows and vectors |
+| Plan | Read `crawl.json` and current Drive Records, write `items.json` and `plan.json` | `GetItem`, `UpdateItem`, `DeleteItem` for links that list as folders | Read the configured Google secret |
+| Download | Read/write/cleanup for content, staging and Records, write/delete retirement markers, write per-item results | `GetItem`, `UpdateItem` | Read the Google secret, check ingestion leases, reconcile index writes, clear retired processed-file rows and vectors |
 | Report | Read run inputs/results; write `report.json` | `GetItem`, `UpdateItem`; `Query` on `sort_children_within_root` | None |
 | Failure | None | as Report | None |
 | Reconciler | None | as Report, plus `Query` on `query_all_roots` | Describe this state machine's executions |
+| Retirement | Read and update Records, list and delete markers and retired content, delete completed tombstones | None | Check ingestion leases, reconcile index writes, clear retired processed-file rows and vectors |
 
-Content and staging are in the ingest bucket; Records and run files are in the scraper's
-metadata bucket, under the same prefixes. No scraper function can start executions: only the
-workflow itself may, for its Distributed Map's child executions. Rows are written with
-conditional `UpdateItem` only; there is no `PutItem`, `Scan`, or batch write. DynamoDB IAM can't
-limit which `item_url`s a function writes, so the conditions in `documents.py` are what keep a
-crawl to its own rows.
+The state machine role starts its Distributed Map child executions. Document-row updates use
+conditional `UpdateItem`, with ownership enforced by the conditions in `documents.py`.
 
 Content access is confined to the scraper's `pages/`, `files/`, `google_drive/`, `youtube/`,
-and `panopto/` paths. Bucket listing always requires a permitted `s3:prefix`; it cannot list
-unrelated ingestion content. Plan and Report cannot delete objects or change stored content.
+and `panopto/` paths and their quarantine paths. Bucket listing requires a permitted `s3:prefix`.
+Plan and Report can write run files.
 There are no ACL, retention, legal-hold, tagging, or object-version API grants.
 Missing-key reads confirm an ambiguous S3 403 through a list of that exact key prefix; an
 existing denied object or a denied list remains an authorization error.
@@ -211,12 +217,9 @@ the account-wide `AWSLambdaBasicExecutionRole` managed policy is removed from sc
 Google-secret access is `GetSecretValue` only, on that secret, for Plan and Download.
 
 OpenSearch uses the required collection-scoped `aoss:APIAccessAll` IAM gate plus a separate
-data policy granting just `ReadDocument`/`WriteDocument` on the configured index to Crawl and
-Download. There are no index-management grants. These data permissions are **index-wide**:
-they cannot enforce a `scraper-file-id` filter or distinguish bulk deletion from other document
-writes. The application supplies that filter. Data policies are additive; any other policy
-granting these roles broader access still applies. Strict document isolation would require
-a separate index or a more restricted cleanup service.
+data policy granting `ReadDocument` and `WriteDocument` on the configured index to Crawl,
+Download, Retirement, and the deletion worker. The policy applies to the entire index. The
+application scopes cleanup to scraper file identities and IDs from the journal.
 
 The SDK-action baseline can be regenerated locally with IAM Policy Autopilot (no upload flag):
 
@@ -250,13 +253,16 @@ Settings live in `i2cc_scraper.config.Config`, read from `I2CC_*` environment va
 
 * `I2CC_ALLOWED_START_DOMAINS=internet2.edu,...` — only these domains (and subdomains) may be
   crawled. Unset means any; **set it wherever URLs come from users.**
-* Requests to private/internal addresses (`10.*`, `127.*`, `169.254.169.254`, ...) are refused,
-  including after redirects. `I2CC_BLOCK_PRIVATE_ADDRESSES=0` turns that off (local testing only).
+* Guarded mode connects HTTP(S) requests to validated public addresses and applies the same
+  check to redirects. YouTube uses direct HTTP(S) media and captions in this mode, so videos
+  requiring segmented downloads or stream merging can be unavailable. For local testing,
+  `I2CC_BLOCK_PRIVATE_ADDRESSES=0` enables the full yt-dlp download path.
 
-Google Drive uses a service account if one is configured, else public links:
-`I2CC_GOOGLE_CREDENTIALS_JSON` (the key JSON itself — e.g. injected from a secrets manager),
-`GOOGLE_APPLICATION_CREDENTIALS` (a key file), `--credentials KEY.json`, or `./credentials.json`
-(command line only). Share private Drive folders with the service account's email.
+AWS sets `I2CC_REQUIRE_PUBLIC_DRIVE=true`. With a service account, Drive checks for an
+`anyone` permission before importing a file. Without credentials, publication requires a
+successful anonymous download. For local runs, configure a service account with
+`I2CC_GOOGLE_CREDENTIALS_JSON`, `GOOGLE_APPLICATION_CREDENTIALS`, or `--credentials KEY.json`.
+The command-line tools also look for `./credentials.json`.
 
 ## Develop
 

@@ -3,7 +3,7 @@ turns a folder into its files."""
 import logging
 import mimetypes
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
@@ -19,9 +19,11 @@ from .google_urls import EXPORT_FORMATS, _export_url, _original_url, parse_googl
 from .http import _clean_extension, _clean_title, _save
 from .models import FAILED, NEW, UNCHANGED, UPDATED, Context, DownloadResult, Source
 from ..scraper import new_session, timeout_of
+from ..store import ConflictError, Record
 from ..url_classifier import GOOGLE_DRIVE
 
 log = logging.getLogger('i2cc_scraper.downloader')
+INACCESSIBLE = (Reason.ACCESS_DENIED, Reason.NOT_FOUND)
 
 
 def fetch_google_drive(source: Source, ctx: Context) -> DownloadResult:
@@ -39,7 +41,7 @@ def fetch_google_drive(source: Source, ctx: Context) -> DownloadResult:
     expand() yourself and ingest() each item separately.
     """
     link_kind, file_id = parse_google_url(source.url)
-    meta = ctx.drive.get(file_id) if ctx.drive is not None else None
+    meta = _drive_metadata(ctx, file_id)
     if _is_folder(link_kind, meta):
         return _fetch_folder(source, ctx)
     if meta is not None:
@@ -52,10 +54,25 @@ def _is_folder(link_kind: str, meta: Optional[dict]) -> bool:
     return meta['mimeType'] == FOLDER if meta is not None else link_kind == 'folder'
 
 
+def _drive_metadata(ctx: Context, file_id: str) -> Optional[dict]:
+    from ..drive_api import DriveAPIError
+
+    if ctx.drive is None:
+        return None
+    try:
+        return ctx.drive.get(file_id)
+    except DriveAPIError as exc:
+        error = classify_error(exc)
+        if ctx.config.require_public_drive and error.reason in INACCESSIBLE:
+            _restrict_existing(ctx, ctx.store.get(make_key('google_drive', file_id)))
+        raise
+
+
 def _public_item(source: Source, ctx: Context, kind: str, file_id: str) -> DownloadResult:
     """One Drive file through public links. These give no version to compare, so the file is
     downloaded and its hash compared with the stored one (Google's exports are byte-for-byte
     repeatable, so an unchanged deck is reported unchanged)."""
+    source = replace(source, drive_visibility='public')
     key = make_key('google_drive', file_id)
     previous = ctx.store.get(key)
     fmt = None if kind == 'file' else (ctx.options.export_format or EXPORT_FORMATS[kind])
@@ -79,10 +96,17 @@ def _public_item(source: Source, ctx: Context, kind: str, file_id: str) -> Downl
                     saved = _save(ctx, urls[1][0], urls[1][1])
                 except Exception as second:
                     _raise_unless_permanent(second)  # a deadline, a full disk, a bug: not this
+                    if ctx.config.require_public_drive and classify_error(second).reason in INACCESSIBLE:
+                        raise second from exc
                     raise exc  # both routes failed for good: the first error says more
         return Downloaded([('.' + saved.ext, saved.content)], saved.title, saved.content_type)
 
-    return fetch_versioned(ctx, source, GOOGLE_DRIVE, key, previous, download)
+    try:
+        return fetch_versioned(ctx, source, GOOGLE_DRIVE, key, previous, download)
+    except DownloadError as exc:
+        if ctx.config.require_public_drive and exc.reason in INACCESSIBLE:
+            _restrict_existing(ctx, previous)
+        raise
 
 
 def _fetch_folder(source: Source, ctx: Context) -> DownloadResult:
@@ -129,6 +153,8 @@ def expand(entry: 'Source | dict | str', ctx: Context) -> Expanded:
     FAILED result in `failures`, and the rest are still listed. Raises TransientError if a
     listing fails temporarily (nothing has been stored yet, so just retry).
     """
+    from ..drive_api import DriveAPIError
+
     source = Source.of(entry)
     kind = source.kind
     if kind != GOOGLE_DRIVE:
@@ -138,12 +164,16 @@ def expand(entry: 'Source | dict | str', ctx: Context) -> Expanded:
         link_kind, file_id = parse_google_url(source.url)
         if link_kind != 'folder' and re.search(r'/d/', urlparse(source.url).path):
             return Expanded(items=[source])  # a /d/<id> link is a file: no need to ask
-        meta = ctx.drive.get(file_id) if ctx.drive is not None else None
+        try:
+            meta = ctx.drive.get(file_id) if ctx.drive is not None else None
+        except DriveAPIError as exc:
+            if ctx.config.require_public_drive and link_kind != 'folder' and classify_error(exc).reason in INACCESSIBLE:
+                return Expanded(items=[source])
+            raise
         if not _is_folder(link_kind, meta):
             return Expanded(items=[source])
         ctx.progress.discovered(source.url, 'folder', title=source.link_text)
         if meta is not None:
-            expanded.title = meta.get('name', '')
             _expand_api(ctx, meta, (), set(), expanded)
         else:
             _expand_public(ctx, file_id, (), set(), expanded)
@@ -218,6 +248,11 @@ def _expand_api(ctx: Context, meta: dict, path: tuple[str, ...], seen: set[str],
                 expanded: Expanded) -> None:
     from ..drive_api import FOLDER, GOOGLE_APPS_PREFIX, SHORTCUT
 
+    require_public = ctx.config.require_public_drive
+    if not path:
+        if require_public and not ctx.drive.has_public_access(meta['id']):
+            raise DownloadError('Public access to this Drive folder could not be verified.', Reason.ACCESS_DENIED)
+        expanded.title = meta.get('name', '')
     seen.add(meta['id'])
     folder_url = _drive_web_url(meta)
     ctx.progress.discovered(folder_url, 'folder', title=meta.get('name', ''))
@@ -225,11 +260,21 @@ def _expand_api(ctx: Context, meta: dict, path: tuple[str, ...], seen: set[str],
     here = path + (meta['name'],)
     for child in ctx.drive.list_folder(meta['id']):
         child_url = _drive_web_url(child)
+        public = not require_public
         try:
             if child['mimeType'] == SHORTCUT:
+                if require_public and not ctx.drive.has_public_access(child['id']):
+                    continue
                 child = ctx.drive.get(child['shortcutDetails']['targetId'], resolve_shortcut=False)
                 child_url = _drive_web_url(child)
             mime = child['mimeType']
+            if require_public and not ctx.drive.has_public_access(child['id']):
+                if mime != FOLDER:
+                    previous = ctx.store.get(make_key('google_drive', child['id']))
+                    if previous is not None and previous.drive_visibility == 'public':
+                        _add_file(expanded, seen, child['id'], previous.source_url, previous.title, folder_url, here)
+                continue
+            public = True
             ctx.progress.discovered(child_url, 'folder' if mime == FOLDER else GOOGLE_DRIVE,
                                     parent=folder_url, title=child.get('name', ''))
             if mime == FOLDER:
@@ -244,6 +289,11 @@ def _expand_api(ctx: Context, meta: dict, path: tuple[str, ...], seen: set[str],
             _add_file(expanded, seen, child['id'], child_url, child.get('name', ''), folder_url,
                       here)
         except Exception as exc:
+            if not public:
+                error = permanent_error(exc)
+                if error.reason in INACCESSIBLE:
+                    continue
+                raise DownloadError('Could not verify public access to a Drive folder entry.', error.reason) from exc
             ctx.progress.discovered(child_url, GOOGLE_DRIVE, parent=folder_url,
                                     title=child.get('name', ''))
             ctx.progress.discovery(child_url, 'failed', error=str(exc), reason='listing_error')
@@ -354,6 +404,15 @@ NATIVE_KINDS = {
 EXPORT_FORMATS_API = {**EXPORT_FORMATS, 'drawing': 'pdf'}
 
 
+def _restrict_existing(ctx: Context, previous: Optional[Record]) -> None:
+    if previous is not None and previous.drive_visibility == 'public':
+        try:
+            ctx.store.put(replace(previous, drive_visibility='restricted', is_subscriber_content=True),
+                          [], expected=previous)
+        except ConflictError as exc:
+            raise TransientError('The Drive publication changed while checking public access') from exc
+
+
 def _api_item(source: Source, ctx: Context, meta: dict, link_kind: Optional[str]) -> DownloadResult:
     """One Drive file described by its API metadata. Its modifiedTime (native files) or
     md5Checksum (uploads) is the source_version: if it matches the stored Record, nothing is
@@ -363,6 +422,13 @@ def _api_item(source: Source, ctx: Context, meta: dict, link_kind: Optional[str]
     file_id, name, mime = meta['id'], meta['name'], meta['mimeType']
     key = make_key('google_drive', file_id)
     previous = ctx.store.get(key)
+    if ctx.config.require_public_drive:
+        if not ctx.drive.has_public_access(file_id):
+            _restrict_existing(ctx, previous)
+            raise DownloadError('Public access to this Drive file could not be verified.', Reason.ACCESS_DENIED)
+        source = replace(source, drive_visibility='public')
+    else:
+        source = replace(source, drive_visibility='restricted')
     title = _clean_title(name)
 
     # Native Google Slides/Docs/Sheets/Drawings: export.
