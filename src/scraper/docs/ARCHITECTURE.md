@@ -500,9 +500,10 @@ keep their evidence, and a dashboard deletion releases its lease when the journa
 
 Both callers require journal coverage from creation or a completed rebuild of the active
 index. The rebuild routes ingestion to a fresh index with its own journal and processing cache.
-Completion verifies the new run and retires the previous index before recording coverage. A row
-created with the journal can establish that it never published indexable content when its
-storage, journal, cache, and citation checks also agree. [Rebuild runbook](../README.md#rebuild-an-index-that-needs-reconciliation)
+Completion verifies the run's source inventory and routed-file results before retiring the
+previous index and recording coverage. A row created with the journal can establish that it never
+published indexable content when its storage, journal, cache, and citation checks also agree.
+[Rebuild runbook](../README.md#rebuild-an-index-that-needs-reconciliation)
 
 ### The decision procedure
 

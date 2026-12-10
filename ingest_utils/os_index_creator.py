@@ -14,6 +14,7 @@ LITERAL_INDEX = re.compile(r"[a-z0-9][a-z0-9._-]{0,254}")
 GENERATION_FIELD = "i2cc_index_generation"
 PREVIOUS_FIELD = "i2cc_previous_index"
 COMPLETED_FIELD = "i2cc_index_rebuild_completed"
+SOURCE_EXCLUSIONS = {"restricted_drive", "retired", "unsupported_format"}
 
 
 def search_client(config):
@@ -111,6 +112,23 @@ def verify_ingestion(config, execution_arn):
     if (run.get("search_index") != config["deployed_search_index"] or "total" not in run
             or run.get("completed", 0) != run["total"] or run.get("failed", 0) != 0):
         raise RuntimeError("Ingestion did not complete every routed file for the rebuild generation")
+    if not full_source_coverage(run.get("source_coverage")):
+        raise RuntimeError("Ingestion did not cover the complete source inventory for the rebuild generation")
+
+
+def full_source_coverage(raw):
+    try:
+        coverage = json.loads(raw)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(coverage, dict) or coverage.get("complete") is not True:
+        return False
+    expected, covered, failed = (coverage.get(field) for field in ("expected", "covered", "failed"))
+    excluded = coverage.get("excluded")
+    if not isinstance(excluded, dict) or not SOURCE_EXCLUSIONS.issuperset(excluded):
+        return False
+    return (all(type(count) is int and count >= 0 for count in (expected, covered, failed, *excluded.values()))
+            and failed == 0 and expected == covered + sum(excluded.values()))
 
 
 def check_create_index(search, index):

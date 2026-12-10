@@ -793,7 +793,6 @@ class RagIngest(Construct):
             )
         )
 
-        # Records how many documents this run found. Runs after routing-task.
         set_total = tasks.DynamoUpdateItem(
             self,
             "SetTotalDocuments",
@@ -803,7 +802,7 @@ class RagIngest(Construct):
                     sfn.JsonPath.string_at("$$.Execution.Id")
                 )
             },
-            update_expression="SET #total = :total, search_index = :index",
+            update_expression="SET #total = :total, search_index = :index, source_coverage = :coverage",
             expression_attribute_names={"#total": "total"},
             expression_attribute_values={
                 ":total": tasks.DynamoAttributeValue.number_from_string(
@@ -813,6 +812,9 @@ class RagIngest(Construct):
                     )
                 ),
                 ":index": tasks.DynamoAttributeValue.from_string(opensearch_index_name),
+                ":coverage": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.json_to_string(sfn.JsonPath.object_at("$.routing_result.Payload.source_coverage")),
+                ),
             },
             result_path=sfn.JsonPath.DISCARD,
         )

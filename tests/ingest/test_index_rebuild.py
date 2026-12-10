@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,8 +31,14 @@ def test_rebuild_completion_requires_a_full_ingestion_for_the_deployed_generatio
     run.update(search_index=index, completed=1, failed=1)
     with pytest.raises(RuntimeError, match='every routed file'):
         creator.main()
-    assert not finished
 
     run.update(completed=2, failed=0)
+    with pytest.raises(RuntimeError, match='source inventory'):
+        creator.main()
+    assert not finished
+
+    run['source_coverage'] = json.dumps({
+        'complete': True, 'expected': 2, 'covered': 1, 'failed': 0, 'excluded': {'restricted_drive': 1},
+    })
     creator.main()
     assert finished == [(index, 'previous')]

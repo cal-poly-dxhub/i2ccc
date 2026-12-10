@@ -145,13 +145,17 @@ coverage for the current publications. Recrawls preserve the source's history fl
 2. From `ingest_utils`, run `python os_index_creator.py --prepare-rebuild`. Set
    `opensearch_index_name` in `config.yaml` to the printed name and deploy that configuration.
    The stack routes search and writers to the fresh index with its own processed-file cache
-   and write journal. Each name is used for one physical index.
+   and write journal. Each name is used for one physical index. Allow a search maintenance
+   window, since the chatbot can return partial results until the index is populated.
 3. Run `python run_step_function.py` with its default input. Save the execution ARN, wait for
    the run to finish, and validate the rebuilt search results and document outcomes.
 4. Run `python os_index_creator.py --complete-rebuild PREVIOUS_INDEX INGESTION_EXECUTION_ARN`
-   with the exact former index name. The command verifies the deployed index and full ingestion
-   counts, deletes the previous index, then records completion on the new index. You can retry
-   completion with the same arguments after an interrupted response.
+   with the exact former index name. The command checks the routed-file results and the source
+   inventory recorded by that run. Every intended dashboard publication must be covered or
+   explicitly excluded as restricted Drive content, retired content, or an unsupported format.
+   Resolve missing manifests, validation errors, and other routing failures before rerunning
+   ingestion. Completion deletes the previous index and records coverage on the new index.
+   You can retry completion with the same arguments after an interrupted response.
 
 The retirement schedule resumes eligible cleanup after completion. Retry dashboard deletions
 that need repair. Use another fresh index for later rebuilds, including after a cutover that
