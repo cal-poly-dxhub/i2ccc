@@ -88,3 +88,17 @@ def test_acquire_lock_is_conditional_and_first(template):
     assert "IngestAlreadyRunning" in definition
     assert "$$.Execution.Id" in definition or "Execution.Id" in definition
     assert '\\"StartAt\\":\\"acquire-lock\\"' in definition.replace("\\\\", "\\")
+
+
+def test_distributed_ingestion_uses_the_manifest_and_reports_to_the_parent_run(template):
+    sm = next(iter(template.find_resources("AWS::StepFunctions::StateMachine").values()))
+    parts = sm["Properties"]["DefinitionString"]["Fn::Join"][1]
+    states = json.loads(''.join(part if isinstance(part, str) else 'resource' for part in parts))["States"]
+    fan_out = states["Map"]
+    assert fan_out["ItemReader"]["Parameters"]["Key.$"] == "$.routing_result.Payload.manifest_key"
+    assert fan_out["ItemProcessor"]["ProcessorConfig"] == {"Mode": "DISTRIBUTED", "ExecutionType": "STANDARD"}
+    assert fan_out["ItemSelector"]["execution.$"] == "$$.Execution.Id"
+    assert fan_out["ItemProcessor"]["States"]["CountCompleted"]["Parameters"]["Key"] == {
+        "execution_arn": {"S.$": "$.execution"},
+    }
+    assert fan_out["ResultWriter"]["Parameters"]["Prefix"] == "results"

@@ -4,18 +4,17 @@ import hashlib
 import json
 import logging
 import os
+import re
+from tempfile import TemporaryFile
 
 import boto3
 from boto3.dynamodb.conditions import Attr
 from botocore.exceptions import ClientError
-from routing.ingestion_status import IngestionStatus, id_for
+from routing.ingestion_status import COMPLETE, CONTENT_REVISION, IngestionStatus, id_for, root_key
 from shared_utils.ingest_helpers import INDEXING_PROCESSORS
 from writer_gate import lambda_writer
 
-# Get DynamoDB table name from environment variable
 PROCESSED_FILES_TABLE = os.getenv("PROCESSED_FILES_TABLE")
-
-# Initialize DynamoDB client
 dynamodb = boto3.resource("dynamodb")
 processed_files_table = dynamodb.Table(PROCESSED_FILES_TABLE)
 logger = logging.getLogger(__name__)
@@ -25,6 +24,7 @@ PROCESSORS = {
     **dict.fromkeys(("txt", "vtt"), "process-text"),
     "pdf": "process-pdf",
 }
+PUBLICATION = re.compile(r'[0-9a-f]{0,12}-[0-9a-f]{32}')
 
 
 def get_processed_files():
@@ -60,12 +60,30 @@ def file_id(key):
     return hashlib.sha1(key.encode()).hexdigest()[:20]
 
 
+def read_manifest(s3, bucket, key):
+    try:
+        response = s3.get_object(Bucket=bucket, Key=key)
+    except ClientError as exc:
+        if exc.response['Error']['Code'] not in ('AccessDenied', '403'):
+            raise
+        listed = s3.list_objects_v2(Bucket=bucket, Prefix=key, MaxKeys=1)
+        if any(obj['Key'] == key for obj in listed.get('Contents', [])):
+            raise
+        return None
+    with response['Body'] as body:
+        return json.load(body)
+
+
 def resolve_files(s3, bucket, scraper_prefix, metadata_bucket, store_key):
-    with s3.get_object(Bucket=metadata_bucket, Key=f"{scraper_prefix}{store_key}.metadata.json")["Body"] as body:
-        record = json.load(body)
-    if record.get("key") != store_key:
+    record = read_manifest(s3, metadata_bucket, f"{scraper_prefix}{store_key}.metadata.json")
+    if record is None:
+        raise FileNotFoundError(store_key)
+    if not isinstance(record, dict) or record.get("key") != store_key:
         raise ValueError(f"Unexpected scraper record for {store_key}")
-    known = {scraper_prefix + name for name in record["files"] if extension(name) in PROCESSORS}
+    files = record.get("files")
+    if not isinstance(files, list) or any(not isinstance(name, str) or not name.startswith(store_key + "/") for name in files):
+        raise ValueError(f"Invalid file names for {store_key}")
+    known = {scraper_prefix + name for name in files if extension(name) in PROCESSORS}
     prefix = f"{scraper_prefix}{store_key}/"
     present, quarantined, parts, checked = {}, set(), defaultdict(dict), set()
     missing = False
@@ -81,7 +99,7 @@ def resolve_files(s3, bucket, scraper_prefix, metadata_bucket, store_key):
             if exc.response["Error"]["Code"] not in ("404", "412", "NoSuchKey", "PreconditionFailed"):
                 raise
             checked.add(original)
-            missing = True
+            missing = missing or original in known
             continue
         if metadata.get("scraper-key") != store_key or metadata.get("scraper-file-id") != file_id(original):
             continue
@@ -105,77 +123,96 @@ def resolve_files(s3, bucket, scraper_prefix, metadata_bucket, store_key):
                 present[part["Key"]] = part
             else:
                 missing = True
-    return record.get("content_sha256"), present, missing, checked
+    error = "One or more stored documents are missing or quarantined." if missing else None
+    return record.get("content_sha256"), present, error, checked
 
 
 def source_work(s3, bucket, prefix, execution, cached):
     status = IngestionStatus()
-    roots = {row["item_url"]: row for row in document_rows(status, Attr("list_key").eq("ROOT"))}
+    roots = {row["item_url"]: row for row in document_rows(status, Attr("list_key").eq("ROOT"))
+             if row.get("item_status") != "crawl_in_progress" and row.get("delete_status") not in ("queued", "deleting")}
     scraper_prefix = os.environ["SCRAPER_PREFIX"]
     metadata_bucket = os.environ["SCRAPER_METADATA_BUCKET"]
     groups = defaultdict(list)
+    eligible = set()
+    managed = set()
     for row in document_rows(status, Attr("store_key").exists()):
+        store_key = row["store_key"]
+        managed.add(store_key)
         root_url = row.get("root_url", row["item_url"])
         if root_url in roots:
-            groups[row["store_key"]].append((root_url, row))
+            groups[store_key].append((root_url, row))
+            location = f"{scraper_prefix}{store_key}/"
+            if location.startswith(prefix) or prefix.startswith(location):
+                eligible.add(root_url)
+    relevant = {key: included for key, rows in groups.items()
+                if (included := [(url, row) for url, row in rows if url in eligible])}
     pending, checked = {}, set()
     root_work = defaultdict(dict)
-    blocked = set()
+    blocked = {}
 
     def read_record(store_key):
         try:
             return resolve_files(s3, bucket, scraper_prefix, metadata_bucket, store_key)
+        except FileNotFoundError:
+            error = "A stored content manifest is missing."
         except (ValueError, KeyError, TypeError):
             logger.exception("Invalid manifest for scraper key %s", store_key)
+            error = "A stored content manifest is invalid."
         except ClientError as exc:
-            if exc.response["Error"]["Code"] == "AccessDenied":
-                # A GetObject-only role can receive 403 when a record is absent.
-                logger.warning("Could not read the scraper manifest for %s: %s", store_key, exc)
-            elif exc.response["Error"]["Code"] not in ("404", "NoSuchKey"):
+            code = exc.response["Error"]["Code"]
+            if code in ("404", "NoSuchKey"):
+                error = "A stored content manifest is missing."
+            elif code in ("AccessDenied", "403"):
+                logger.exception("Access denied while resolving scraper key %s", store_key)
+                error = "Ingestion does not have permission to read all stored content."
+            else:
                 raise
-        return None, {}, True, set()
+        return None, {}, error, set()
 
     with ThreadPoolExecutor(max_workers=12) as pool:
-        for associations, (content_hash, objects, missing, associated) in zip(groups.values(), pool.map(read_record, groups)):
+        for associations, (content_hash, objects, error, associated) in zip(relevant.values(), pool.map(read_record, relevant)):
             checked.update(associated)
             for root_url, row in associations:
-                root = roots[root_url]
-                if root.get("item_status") == "crawl_in_progress" or root.get("delete_status") in ("queued", "deleting"):
+                work = root_work[root_url]
+                if error:
+                    blocked.setdefault(root_url, error)
+                if row.get("item_status") == "crawl_in_progress" or row.get("delete_status") in ("queued", "deleting"):
+                    blocked.setdefault(root_url, "Documents are still being crawled or deleted.")
                     continue
-                if missing or row.get("item_status") == "crawl_in_progress" or row.get("delete_status") in ("queued", "deleting"):
-                    blocked.add(root_url)
                 if row.get("content_sha256") != content_hash:
-                    blocked.add(root_url)
+                    blocked.setdefault(root_url, "Stored content changed before it could be indexed.")
                     continue
                 for key, obj in objects.items():
                     uri = f"s3://{bucket}/{key}"
                     if cache_success(obj, cached.get(uri, {})):
                         continue
                     if not key.startswith(prefix):
-                        blocked.add(root_url)
+                        blocked.setdefault(root_url, "Some documents are outside this ingestion prefix.")
                         continue
-                    root_work[root_url][key] = (obj, row)
+                    work[key] = (obj, row)
     for url, work in root_work.items():
+        root = roots[url]
+        error = blocked.get(url)
+        if (not work and not error and root.get("ingestion_status") == COMPLETE
+                and root.get("ingestion_display_revision") == root.get(CONTENT_REVISION, "0")):
+            continue
         members = {id_for(f"s3://{bucket}/{key}"): row for key, (_, row) in work.items()}
-        if status.start(execution, roots[url], members, url in blocked):
+        if status.start(execution, root, members, error):
+            if not work:
+                status.finish(root_key(execution, url))
             pending.update({key: obj for key, (obj, _) in work.items()})
-    return pending, checked
+    return pending, checked, managed
 
 
 def reset_processed_files():
-    """
-    Reset the processed files by clearing the DynamoDB table.
-    """
     try:
-        # Scan the table to get all items
         response = processed_files_table.scan()
-        
-        # Delete all items
+
         with processed_files_table.batch_writer() as batch:
             for item in response['Items']:
                 batch.delete_item(Key={'s3_uri': item['s3_uri']})
-        
-        # Handle pagination if there are more items
+
         while 'LastEvaluatedKey' in response:
             response = processed_files_table.scan(
                 ExclusiveStartKey=response['LastEvaluatedKey']
@@ -196,31 +233,13 @@ def reset_processed_files():
 
 @lambda_writer
 def lambda_handler(event, context):
-    """
-    Takes in a bucket and folder name and returns
-    a list of objects and their metadata.
-
-    Example event:
-    {
-        "Bucket": "media-processing-bucket",
-        "Prefix": "input-folder/"
-    }
-
-    If event is empty, uses DEFAULT_BUCKET from environment variables
-    with root directory as prefix.
-
-    Special event for cache reset:
-    {
-        "cache": "reset"
-    }
-    """
+    """Route unprocessed objects under Bucket/Prefix or clear the cache on a reset request."""
 
     s3 = boto3.client("s3")
     execution = event.get("execution")
     if "input" in event:
         event = event["input"]
 
-    # Handle empty event by using environment variables
     if not event or (
         not event.get("Bucket")
         and not event.get("Prefix")
@@ -231,7 +250,7 @@ def lambda_handler(event, context):
             raise ValueError(
                 "No bucket specified in event and DEFAULT_BUCKET environment variable not set"
             )
-        prefix = ""  # Use root directory
+        prefix = ""
         print(f"Using default bucket: {bucket} with root directory")
     elif event.get("Bucket"):
         bucket = event["Bucket"]
@@ -245,16 +264,26 @@ def lambda_handler(event, context):
             )
         prefix = ""
 
-    # Handle cache reset event
     if event.get("cache") == "reset":
-        return reset_processed_files()
+        result = reset_processed_files()
+        if not execution:
+            return result
+        if result["status"] != "success":
+            raise RuntimeError(result["message"])
+        return write_work_manifest(s3, execution, ())
 
     cached = get_processed_files()
-    pending, checked = {}, set()
-    if execution and bucket == os.environ.get("DEFAULT_BUCKET") and os.environ.get("DOCUMENTS_TABLE"):
-        pending, checked = source_work(s3, bucket, prefix, execution, cached)
+    pending, checked, managed = {}, set(), set()
+    tracked_sources = execution and bucket == os.environ.get("DEFAULT_BUCKET") and os.environ.get("DOCUMENTS_TABLE")
+    if tracked_sources:
+        pending, checked, managed = source_work(s3, bucket, prefix, execution, cached)
+    items = routed_items(s3, bucket, prefix, context.aws_request_id, pending, checked, cached, managed, tracked_sources)
+    if not execution:
+        return list(items)
+    return write_work_manifest(s3, execution, items)
 
-    results = []
+
+def routed_items(s3, bucket, prefix, request_id, pending, checked, cached, managed, tracked_sources):
     scraper_prefix = (os.environ.get('SCRAPER_PREFIX') or 'i2cc-scraper').rstrip('/') + '/'
     for obj in list_objects(s3, bucket, prefix):
         key = obj["Key"]
@@ -265,12 +294,30 @@ def lambda_handler(event, context):
         tracked = pending.get(key)
         if not tracked and (key in checked or uri in cached):
             continue
-        results.append({
+        if not tracked and tracked_sources and key.startswith(scraper_prefix):
+            parts = key[len(scraper_prefix):].split('/', 3)
+            if len(parts) == 4 and ("/".join(parts[:2]) in managed or PUBLICATION.fullmatch(parts[2])):
+                continue
+        yield {
             "bucket": bucket, "key": key, "lambda_name": processor, "s3_uri": uri,
-            "data_type": extension(key), "timestamp": context.aws_request_id,
+            "data_type": extension(key), "timestamp": request_id,
             "etag": (tracked or obj).get("ETag", "") if tracked or key.startswith(scraper_prefix) else "",
-        })
+        }
 
-    print(f"Found {len(results)} new files to process")
 
-    return results
+def write_work_manifest(s3, execution, items):
+    key = f"manifests/{id_for(execution)}.json"
+    count = 0
+    with TemporaryFile() as manifest:
+        manifest.write(b'[')
+        for item in items:
+            if count:
+                manifest.write(b',')
+            manifest.write(json.dumps(item, separators=(',', ':')).encode())
+            count += 1
+        manifest.write(b']')
+        manifest.seek(0)
+        s3.upload_fileobj(manifest, os.environ['INGEST_MANIFEST_BUCKET'], key,
+                          ExtraArgs={'ContentType': 'application/json'})
+    logger.info("Routed %d files for %s", count, execution)
+    return {"manifest_key": key, "count": count}

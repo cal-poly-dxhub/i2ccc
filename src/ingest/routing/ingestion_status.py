@@ -66,6 +66,10 @@ def tracker_key(scope, entry):
     return {"pk": scope, "sk": entry}
 
 
+def root_key(execution, url):
+    return tracker_key(execution, "ROOT#" + id_for(url))
+
+
 class IngestionStatus:
     def __init__(self):
         resource = boto3.resource("dynamodb")
@@ -99,9 +103,9 @@ class IngestionStatus:
                                 "ConditionExpression": "attribute_not_exists(pk)"}},
         )
 
-    def start(self, execution, root, work, blocked):
+    def start(self, execution, root, work, blocked_error):
         url = root["item_url"]
-        key = tracker_key(execution, "ROOT#" + id_for(url))
+        key = root_key(execution, url)
         saved = snapshot(root, ROOT_FIELDS)
         existing = self.get(key)
         if existing:
@@ -118,8 +122,10 @@ class IngestionStatus:
             ":execution": execution, ":status": PENDING, ":snapshot": saved,
         })
         entry = {**key, "url": url, "title": root.get("title") or url, "snapshot": saved,
-                 "reservation": reservation, "remaining": len(work), "failed": int(blocked),
+                 "reservation": reservation, "remaining": len(work), "failed": int(bool(blocked_error)),
                  "expires_at": expires_at()}
+        if blocked_error:
+            entry["blocked_error"] = blocked_error
         transaction = (
             *self.active_run(execution),
             {"Put": {"TableName": self.tracker.name, "Item": entry,
@@ -206,7 +212,7 @@ class IngestionStatus:
                       "ingestion_display_revision = :revision")
             if not complete:
                 error = ("Source content changed during ingestion." if stale else
-                         terminal_error or "One or more documents could not be indexed.")
+                         terminal_error or root.get("blocked_error") or "One or more documents could not be indexed.")
                 condition["ExpressionAttributeValues"][":error"] = error
                 update += ", ingestion_error = :error"
             actions = [

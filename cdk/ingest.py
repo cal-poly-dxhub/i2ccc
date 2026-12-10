@@ -239,6 +239,14 @@ class RagIngest(Construct):
             removal_policy=RemovalPolicy.DESTROY,
             auto_delete_objects=True,
         )
+        run_artifacts = s3.Bucket(
+            self, "IngestionRunArtifacts",
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            encryption=s3.BucketEncryption.S3_MANAGED,
+            enforce_ssl=True,
+            lifecycle_rules=[s3.LifecycleRule(expiration=Duration.days(30),
+                                              abort_incomplete_multipart_upload_after=Duration.days(1))],
+        )
 
         # Create DynamoDB table for processed files cache
         processed_files_table = dynamodb.Table(
@@ -370,6 +378,7 @@ class RagIngest(Construct):
                 "DEFAULT_BUCKET": input_assets_bucket.bucket_name,
                 "PROCESSED_FILES_TABLE": processed_files_table.table_name,
                 "SCRAPER_PREFIX": scraper_prefix.rstrip("/") + "/",
+                "INGEST_MANIFEST_BUCKET": run_artifacts.bucket_name,
             },
         )
         status_table = dynamodb.Table(
@@ -721,7 +730,7 @@ class RagIngest(Construct):
                 table=run_table,
                 key={
                     "execution_arn": tasks.DynamoAttributeValue.from_string(
-                        sfn.JsonPath.string_at("$$.Execution.Id")
+                        sfn.JsonPath.string_at("$.execution")
                     )
                 },
                 update_expression=f"ADD {attribute} :one",
@@ -738,7 +747,7 @@ class RagIngest(Construct):
             return tasks.LambdaInvoke(
                 self, construct_id, lambda_function=status_fn,
                 payload=sfn.TaskInput.from_object({
-                    "execution": sfn.JsonPath.string_at("$$.Execution.Id"),
+                    "execution": sfn.JsonPath.string_at("$.execution"),
                     "s3_uri": sfn.JsonPath.string_at("$.s3_uri"),
                     "success": success,
                 }),
@@ -785,9 +794,7 @@ class RagIngest(Construct):
                 ":total": tasks.DynamoAttributeValue.number_from_string(
                     sfn.JsonPath.format(
                         "{}",
-                        sfn.JsonPath.array_length(
-                            sfn.JsonPath.string_at("$.routing_result.Payload")
-                        ),
+                        sfn.JsonPath.string_at("$.routing_result.Payload.count"),
                     )
                 )
             },
@@ -851,7 +858,8 @@ class RagIngest(Construct):
             retry_on_service_exceptions=True,
         )
 
-        input_assets_bucket.grant_read_write(routing_lambda)
+        input_assets_bucket.grant_read(routing_lambda)
+        run_artifacts.grant_put(routing_lambda, "manifests/*")
 
         # Grant DynamoDB permissions to Lambda functions
         processed_files_table.grant_read_write_data(routing_lambda)
@@ -1365,13 +1373,19 @@ class RagIngest(Construct):
         )
         choice.otherwise(process_text)
 
-        # Define the Map state
-        map_state = sfn.Map(
+        map_state = sfn.DistributedMap(
             self,
             "Map",
             max_concurrency=max_concurrency,
-            input_path="$",
-            items_path="$.routing_result.Payload",
+            item_reader=sfn.S3JsonItemReader(
+                bucket=run_artifacts, key=sfn.JsonPath.string_at("$.routing_result.Payload.manifest_key"),
+            ),
+            item_selector={
+                **{field: sfn.JsonPath.string_at(f"$$.Map.Item.Value.{field}") for field in
+                   ("bucket", "key", "lambda_name", "s3_uri", "data_type", "timestamp", "etag")},
+                "execution": sfn.JsonPath.string_at("$$.Execution.Id"),
+            },
+            result_writer=sfn.ResultWriter(bucket=run_artifacts, prefix="results"),
             result_path=sfn.JsonPath.DISCARD,
         ).item_processor(choice)
 
@@ -1487,9 +1501,13 @@ class RagIngest(Construct):
 
     def configure_source_status(self, documents_table, metadata_bucket, scraper_prefix):
         self.routing_handler.add_environment("SCRAPER_METADATA_BUCKET", metadata_bucket.bucket_name)
+        manifest_pattern = scraper_prefix.rstrip("/") + "/*.metadata.json"
         self.routing_handler.add_to_role_policy(iam.PolicyStatement(
-            actions=["s3:GetObject"], resources=[metadata_bucket.arn_for_objects(
-                scraper_prefix.rstrip("/") + "/*.metadata.json")],
+            actions=["s3:GetObject"], resources=[metadata_bucket.arn_for_objects(manifest_pattern)],
+        ))
+        self.routing_handler.add_to_role_policy(iam.PolicyStatement(
+            actions=["s3:ListBucket"], resources=[metadata_bucket.bucket_arn],
+            conditions={"StringLike": {"s3:prefix": manifest_pattern}},
         ))
         for fn, actions in (
             (self.routing_handler, ["dynamodb:Scan", "dynamodb:GetItem", "dynamodb:UpdateItem"]),
