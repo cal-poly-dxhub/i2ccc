@@ -454,6 +454,13 @@ The ingestion router uses the current Record to select managed files. Processors
 membership again after acquiring a writer lease. They read S3 object metadata and use the
 file name as the citation title.
 
+PDF ingestion for scraper publications uses temporary Textract results and prepares chunk
+metadata in memory. Dashboard deletion removes and verifies any older Textract output under
+the selected source's normal and quarantine prefixes. Earlier asynchronous jobs can write
+output after the PDF processor exits. Reconcile those outputs once the jobs finish.
+Historical `chunked_jsons/<filename>.json` objects require independent ownership evidence
+because unrelated sources can share the same filename.
+
 ```
 <prefix><key>.metadata.json               the Record, in metadata_bucket (the content bucket if unset)
 <prefix><key>/<hash>-<uuid>/<Title><suffix> content with the first 12 hex digits of the main file's SHA-256

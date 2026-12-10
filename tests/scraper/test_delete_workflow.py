@@ -1,6 +1,8 @@
 import importlib.util
 import json
+import sys
 import time
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -731,6 +733,119 @@ def test_deleted_media_can_be_crawled_again_without_touching_same_name_neighbor(
     documents.finish(ROOT, 'later-crawl')
     worker.run(job, CTX)
     assert documents.get(target) and store.get(key) and len(search.docs) == 4
+
+
+def test_deleting_a_scraped_pdf_removes_extracted_content_without_touching_a_same_named_pdf(
+    journal_workflow, monkeypatch,
+):
+    from test_index_write_journal import Search as JournalSearch
+    from test_ingestion_routing import INGEST, load_ingest_module
+
+    worker, documents, _, request = journal_workflow
+    store = worker.store
+    search = JournalSearch()
+    search.visible = True
+    worker.invalidator.opensearch = search
+    for name, value in {
+        'INDEX_WRITES_TABLE': worker.invalidator.index_writes_table,
+        'SCRAPER_PREFIX': store.prefix, 'SCRAPER_CONTENT_BUCKET': store.bucket,
+        'SCRAPER_METADATA_BUCKET': store.metadata_bucket,
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.syspath_prepend(str(INGEST))
+
+    def analyze(*, file_source, s3_output_path=None, **kwargs):
+        input_bucket, _, input_key = file_source.removeprefix('s3://').partition('/')
+        with store.client.get_object(Bucket=input_bucket, Key=input_key)['Body'] as body:
+            passage = body.read().decode()
+        if s3_output_path:
+            output_bucket, _, prefix = s3_output_path.replace('s3://', '').partition('/')
+            store.client.put_object(Bucket=output_bucket, Key=f'{prefix}simulated-job/1', Body=passage.encode())
+        return SimpleNamespace(pages=[SimpleNamespace(tables=[], get_text=lambda **_: passage)])
+
+    monkeypatch.setitem(sys.modules, 'textractor',
+                        SimpleNamespace(Textractor=lambda **_: SimpleNamespace(start_document_analysis=analyze)))
+    monkeypatch.setitem(sys.modules, 'textractor.data.constants',
+                        SimpleNamespace(TextractFeatures=SimpleNamespace(LAYOUT='LAYOUT', TABLES='TABLES')))
+    aws_utils = load_ingest_module('pdf/aws_utils.py')
+    monkeypatch.setattr(aws_utils, 'download_from_s3', lambda *_: None)
+    writer = load_ingest_module('shared_utils/opensearch_utils.py')
+    monkeypatch.setattr(writer, 'initialize_opensearch', lambda **_: search)
+    for name, module in {
+        'aws_utils': aws_utils,
+        'ingest_helpers': load_ingest_module('shared_utils/ingest_helpers.py'),
+        'langchain_aws': SimpleNamespace(BedrockEmbeddings=lambda **_: SimpleNamespace(embed_query=lambda _: [0.2])),
+        'opensearch_utils': writer,
+        'table_tools': SimpleNamespace(extract_table_content=lambda passage: (passage, '', ''),
+                                       get_table_base64_from_pdf=None),
+        'textractor.data.text_linearization_config': SimpleNamespace(TextLinearizationConfig=lambda **_: None),
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    pdf = load_ingest_module('pdf/main.py')
+
+    def ingest(key):
+        etag = store.client.head_object(Bucket=store.bucket, Key=key)['ETag']
+        result = pdf.lambda_handler({'s3_uri': f's3://{store.bucket}/{key}', 'etag': etag}, CTX)
+        assert result['statusCode'] == 200, result
+
+    def bucket_keys():
+        return {item['Key'] for item in store.client.list_objects_v2(Bucket=store.bucket).get('Contents', ())}
+
+    manual = 'files-to-process/Talk.pdf'
+    manual_chunks = 'chunked_jsons/Talk.pdf.json'
+    store.client.put_object(Bucket=store.bucket, Key=manual, Body=b'Manual upload')
+    ingest(manual)
+    manual_keys = bucket_keys()
+    assert {manual, manual_chunks} <= manual_keys
+    assert any(key.startswith('textract-output/') for key in manual_keys)
+
+    documents.claim_root(ROOT, 'collect-pdfs')
+    progress = documents.reporter(ROOT, 'collect-pdfs')
+    publications = {}
+    for label in ('selected', 'neighbor'):
+        url = f'{ROOT}/{label}/Talk.pdf'
+        key, = store_keys_for_url(url)
+        body = f'{label} passage'.encode()
+        record = store.put(Record(key, url, 'file', [], sha256(body).hexdigest(), title='Talk'),
+                           [('.pdf', store.stage([body]))], expected=None)
+        progress.discovered(url, 'file', parent=ROOT, depth=1)
+        progress.content(url, 'stored', result={'status': 'new', 'key': key, 'files': record.files,
+                                                'content_sha256': record.content_sha256})
+        object_key, = map(store.object_key, record.files)
+        assert Path(object_key).name == 'Talk.pdf'
+        publications[label] = (url, key, object_key)
+        ingest(object_key)
+    documents.finish(ROOT, 'collect-pdfs')
+    assert search.passages() == ['Manual upload', 'neighbor passage', 'selected passage']
+
+    target_url, target_key, target_object = publications['selected']
+    neighbor_url, neighbor_key, neighbor_object = publications['neighbor']
+    fresh_outputs = bucket_keys() - manual_keys - {target_object, neighbor_object}
+    historical_outputs = {
+        source: {
+            f'textract-output/{store.bucket}/{location}{store.object_key(source)}/old-generation/Talk/prior-job/1'
+            for location in ('', 'quarantine/')
+        }
+        for source in (target_key, neighbor_key)
+    }
+    for keys in historical_outputs.values():
+        for key in keys:
+            store.client.put_object(Bucket=store.bucket, Key=key, Body=b'Prior extraction')
+
+    job = submit(request, **request.select(target_url, root_url=ROOT))
+    worker.run(job, CTX)
+    assert status(request, job)['status'] == 'deleted'
+
+    assert documents.get(target_url) is None and store.get(target_key) is None
+    assert documents.get(neighbor_url) and store.get(neighbor_key)
+    assert store.read(neighbor_object.removeprefix(store.prefix)) == b'neighbor passage'
+    assert search.passages() == ['Manual upload', 'neighbor passage']
+    assert bucket_keys() == manual_keys | {neighbor_object} | historical_outputs[neighbor_key]
+    assert not fresh_outputs
+    assert pdf.is_file_processed(pdf.processed_files_table, f's3://{store.bucket}/{neighbor_object}')
+    assert not pdf.is_file_processed(pdf.processed_files_table, f's3://{store.bucket}/{target_object}')
+    with store.client.get_object(Bucket=store.bucket, Key=manual_chunks)['Body'] as body:
+        assert b'Manual upload' in body.read()
 
 
 def group_body(request, *urls, request_id=None):

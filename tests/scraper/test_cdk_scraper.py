@@ -181,15 +181,27 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch, ge
                    and resource['Properties'].get('HttpMethod') == method
                    and routes.get(resource['Properties'].get('ResourceId', {}).get('Ref')) == name
                    for resource in resources.values() if resource['Type'] == 'AWS::ApiGateway::Method')
-    worker_policies = json.dumps({key: resource['Properties'] for key, resource in resources.items()
-                                  if resource['Type'] == 'AWS::IAM::Policy' and 'DocumentDeletionWorker' in key})
+    worker_statements = [statement for key, policy in resources.items()
+                         if 'DocumentDeletionWorker' in key
+                         and policy['Type'] in ('AWS::IAM::Policy', 'AWS::IAM::ManagedPolicy')
+                         for statement in policy['Properties']['PolicyDocument']['Statement']]
+    worker_policies = json.dumps(worker_statements)
     assert 'quarantine/custom/scraper/' in worker_policies and '/data/' not in worker_policies
     assert 'custom/scraper/pages/*.metadata.json' in worker_policies
     assert '/index/queued_deletions' in worker_policies and 'dynamodb:Query' in worker_policies
     assert 'source-delete#*' in worker_policies
-    processed_policy = [statement for key, policy in resources.items()
-                        if policy['Type'] == 'AWS::IAM::Policy' and 'DocumentDeletionWorker' in key
-                        for statement in policy['Properties']['PolicyDocument']['Statement']
+    input_bucket = ingest.input_assets_bucket
+    deletable_objects = next(statement['Resource'] for statement in worker_statements
+                             if statement['Action'] == 's3:DeleteObject')
+    list_prefixes = next(statement['Condition']['StringLike']['s3:prefix'] for statement in worker_statements
+                         if statement['Action'] == 's3:ListBucket'
+                         and statement['Resource'] == stack.resolve(input_bucket.bucket_arn))
+    for scope in ('custom/scraper/files/*', 'quarantine/custom/scraper/files/*'):
+        prefix = f'textract-output/{input_bucket.bucket_name}/{scope}'
+        assert stack.resolve(input_bucket.arn_for_objects(prefix)) in deletable_objects
+        assert stack.resolve(prefix) in list_prefixes
+    assert 'chunked_jsons/' not in worker_policies
+    processed_policy = [statement for statement in worker_statements
                         if statement['Resource'] == stack.resolve(ingest.processed_files_table.table_arn)
                         and 'dynamodb:GetItem' in statement['Action']]
     assert len(processed_policy) == 1

@@ -363,9 +363,10 @@ class ScraperPipeline(Construct):
                             "Null": {"dynamodb:LeadingKeys": "false"}},
             ))
 
-            removable = [*content, *("quarantine/" + pattern for pattern in content)]
-            objects(worker, ["s3:DeleteObject"], removable)
-            list_prefixes(worker, removable)
+            removable = content + quarantined
+            textract_outputs = [f"textract-output/{bucket.bucket_name}/{pattern}" for pattern in removable]
+            objects(worker, ["s3:DeleteObject"], removable + textract_outputs)
+            list_prefixes(worker, removable + textract_outputs)
             records = [pattern + ".metadata.json" for pattern in content]
             objects(worker, ["s3:GetObject", "s3:DeleteObject"], records, metadata)
             list_prefixes(worker, records, metadata)
