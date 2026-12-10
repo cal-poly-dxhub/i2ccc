@@ -19,11 +19,12 @@ from typing import Callable, Iterable, Optional, Protocol
 from botocore.exceptions import ClientError
 from requests.utils import requote_uri
 
-from ..downloader.errors import TransientError
+from ..downloader.errors import DownloadError, TransientError
 from ..store import (KEY_PATTERN, METADATA_SUFFIX, STAGING_DIR, UNCHECKED, ConflictError, Content, Record,
                      Staged, check_expected, check_key, check_suffix)
 from . import writer_gate
 from .invalidate import Reconciliation
+from .video_parts import has_complete_video_parts
 from .writer_gate import source_mutation
 
 log = logging.getLogger('i2cc_scraper.aws')
@@ -353,39 +354,38 @@ class S3Store:
                          objects: dict[str, list[dict]], placed: list[str]) -> str:
         basename = PurePosixPath(name).name
         replacement = f'{self._generation_directory(after, generation)}/{basename}'
+        is_video = name.lower().endswith(VIDEO_SUFFIXES)
+        old_key = self.object_key(name)
         primary = objects.get(name)
-        if primary:
+        if primary and (not is_video or primary[0]['Key'] == old_key):
             content_type = after.content_type if name == before.files[0] else ''
             self._copy_object(primary[0], replacement, after, placed, content_type=content_type)
-        elif not name.lower().endswith(VIDEO_SUFFIXES):
+            return replacement
+        if not is_video:
             raise TransientError(f'Cannot publish metadata without {name}')
 
-        old_key = self.object_key(name)
-        parts = sorted(split_video_parts(objects, (name,)))
-        suffix_length = len(PurePosixPath(name).suffix)
-        part_counts = set()
-        for part in parts:
+        parts = {}
+        for part in sorted(split_video_parts(objects, (name,))):
             obj = objects[part][0]
+            if obj['Key'] != self.object_key(part):
+                continue
             head = self.client.head_object(Bucket=self.bucket, Key=obj['Key'], IfMatch=obj['ETag'])
             prior = head.get('Metadata', {})
-            if (prior.get('scraper-parent-file-id') != file_id(old_key)
-                    or prior.get('scraper-file-id') != file_id(self.object_key(part))
-                    or 'relative-start-time' not in prior):
-                if primary:
-                    continue
-                raise TransientError(f'Cannot identify the split video part {part}')
+            if (prior.get('scraper-key') == before.key and prior.get('scraper-parent-file-id') == file_id(old_key)
+                    and prior.get('scraper-file-id') == file_id(obj['Key']) and 'relative-start-time' in prior):
+                parts[part] = head | {'Key': obj['Key']}
+        counts = {part: head['Metadata'].get('scraper-parent-parts') for part, head in parts.items()}
+        if not has_complete_video_parts(name, counts):
+            raise DownloadError(f'Cannot update metadata for {name} because its split video parts could not be verified. '
+                                'Restore the original video and rerun ingestion.')
+
+        suffix_length = len(PurePosixPath(name).suffix)
+        for part, head in parts.items():
             replacement_part = replacement[:-suffix_length] + part[len(name) - suffix_length:]
             extra = {'scraper-parent-file-id': file_id(self.object_key(replacement)),
-                     'relative-start-time': prior['relative-start-time']}
-            if 'scraper-parent-parts' in prior:
-                extra['scraper-parent-parts'] = prior['scraper-parent-parts']
-                part_counts.add(prior['scraper-parent-parts'])
-            self._copy_object(head | {'Key': obj['Key']}, replacement_part, after, placed,
-                              extra_metadata=extra)
-        if not primary and not parts:
-            raise TransientError(f'Cannot publish metadata without the video or its parts: {name}')
-        if not primary and part_counts and part_counts != {str(len(parts))}:
-            raise TransientError(f'Cannot publish metadata for an incomplete split video: {name}')
+                     'relative-start-time': head['Metadata']['relative-start-time'],
+                     'scraper-parent-parts': head['Metadata']['scraper-parent-parts']}
+            self._copy_object(head, replacement_part, after, placed, extra_metadata=extra)
         return replacement
 
     def _copy_object(self, source: dict, name: str, record: Record, placed: list[str], *,

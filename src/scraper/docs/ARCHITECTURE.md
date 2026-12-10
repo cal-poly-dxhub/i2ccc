@@ -470,8 +470,11 @@ and staged downloads.
 - **Object metadata.** Ingestion copies indexing metadata into every passage. This includes
   `member-content`, `source-url`, parent folder fields, media offsets, `scraper-key`,
   `scraper-file-id`, and `scraper-visibility` for Drive. If this metadata changes, the scraper
-  copies the affected files and existing video parts to new generation paths before publication.
-  The parts preserve their offsets and carry the new `scraper-parent-file-id`.
+  copies the affected originals to new generation paths. For split-only videos, publication
+  and rebuild routing use the same part check. Every numbered part must carry the same expected
+  count. An unverifiable set leaves the previous publication searchable and reports that the
+  original needs restoring. Verified copies preserve their offsets and carry the new
+  `scraper-parent-file-id`. A denied Drive file still withdraws its publication immediately.
 - **Publication.** `S3Store` places content and any required retirement marker before writing
   the Record with `If-Match`, or `If-None-Match: *` on creation. The new Record includes exact
   identities to retire. A writer that loses the race discards its unpublished files and raises

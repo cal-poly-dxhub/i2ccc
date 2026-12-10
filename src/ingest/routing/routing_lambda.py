@@ -14,6 +14,7 @@ from boto3.dynamodb.conditions import Attr
 from botocore.exceptions import ClientError
 from routing.ingestion_status import COMPLETE, CONTENT_REVISION, IngestionStatus, id_for, root_key
 from shared_utils.ingest_helpers import INDEXING_PROCESSORS
+from shared_utils.video_parts import has_complete_video_parts
 from writer_gate import lambda_writer
 
 PROCESSED_FILES_TABLE = os.getenv("PROCESSED_FILES_TABLE")
@@ -76,15 +77,6 @@ def cache_success(obj, cached):
 
 def file_id(key):
     return hashlib.sha1(key.encode()).hexdigest()[:20]
-
-
-def has_complete_video_parts(original, parts):
-    stem, dot, suffix = original.rpartition(".")
-    if not parts or suffix.lower() not in ("mp4", "webm"):
-        return False
-    count = len(parts)
-    expected = {f"{stem}_chunk_{number:03d}{dot}{suffix}" for number in range(1, count + 1)}
-    return parts.keys() == expected and all(part_count == str(count) for _, part_count in parts.values())
 
 
 def read_manifest(s3, bucket, key):
@@ -157,7 +149,7 @@ def resolve_files(s3, bucket, scraper_prefix, metadata_bucket, store_key):
         generated = parts[file_id(key)]
         if key in quarantined or not generated:
             missing = True
-        if generated and not has_complete_video_parts(key, generated):
+        if generated and not has_complete_video_parts(key, {name: count for name, (_, count) in generated.items()}):
             unverified_parts = True
         for part, _ in generated.values():
             if part:
