@@ -82,6 +82,7 @@ class RagIngest(Construct):
         step_function_timeout_hours: int,
         chunk_size: str,
         overlap: str,
+        scraper_prefix: str = "i2cc-scraper/",
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -361,8 +362,8 @@ class RagIngest(Construct):
             self,
             "RoutingLambda",
             runtime=lambda_.Runtime.PYTHON_3_13,
-            handler="routing_lambda.lambda_handler",
-            code=lambda_.Code.from_asset(str(PROJECT_ROOT / "src/ingest/routing")),
+            handler="routing.routing_lambda.lambda_handler",
+            code=lambda_.Code.from_asset(INGEST_DIR),
             timeout=Duration.minutes(1),
             memory_size=1024,
             environment={
@@ -639,8 +640,32 @@ class RagIngest(Construct):
                 name="PK", type=dynamodb.AttributeType.STRING
             ),
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            time_to_live_attribute="expires_at",
             removal_policy=RemovalPolicy.DESTROY,
         )
+
+        def writer_permissions(principal):
+            principal.add_to_policy(iam.PolicyStatement(
+                actions=["dynamodb:ConditionCheckItem"], resources=[lock_table.table_arn],
+                conditions={"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": [LOCK_KEY]},
+                            "Null": {"dynamodb:LeadingKeys": "false"}},
+            ))
+            principal.add_to_policy(iam.PolicyStatement(
+                actions=["dynamodb:PutItem", "dynamodb:DeleteItem"], resources=[lock_table.table_arn],
+                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["writer#ingest#*"]},
+                            "Null": {"dynamodb:LeadingKeys": "false"}},
+            ))
+
+        for fn in (routing_lambda, text_lambda, pdf_lambda, chunk_video_lambda, quarantine_lambda):
+            fn.add_environment("LOCK_TABLE", lock_table.table_name)
+            writer_permissions(fn.role)
+        for fn in (text_lambda, pdf_lambda, chunk_video_lambda):
+            fn.add_environment("SCRAPER_PREFIX", scraper_prefix)
+        for container in (audio_container, video_container):
+            container.add_environment("LOCK_TABLE", lock_table.table_name)
+            container.add_environment("SCRAPER_PREFIX", scraper_prefix)
+            container.add_environment("MEDIA_RUNTIME_SECONDS", str(step_function_timeout_hours * 3600))
+        writer_permissions(task_role)
 
         # One row per execution with its progress counters (total, completed, failed).
         # The unlock function sets expires_at when the execution ends.
@@ -719,7 +744,11 @@ class RagIngest(Construct):
                     sfn.JsonPath.string_at("$$.Execution.Id")
                 ),
             },
-            condition_expression="attribute_not_exists(PK)",
+            condition_expression="attribute_not_exists(PK) OR "
+                                 "(attribute_exists(delete_owner) AND delete_deadline <= :start)",
+            expression_attribute_values={
+                ":start": tasks.DynamoAttributeValue.from_string(sfn.JsonPath.string_at("$$.Execution.StartTime")),
+            },
             result_path=sfn.JsonPath.DISCARD,
         )
 

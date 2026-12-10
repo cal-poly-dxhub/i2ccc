@@ -5,7 +5,12 @@ import sys
 from typing import Any, Dict
 
 import boto3
-from ingest_helpers import is_file_processed, mark_file_processed
+from ingest_helpers import (
+    get_s3_metadata,
+    is_file_processed,
+    mark_file_processed,
+    validate_scraper_metadata,
+)
 from langchain_aws import BedrockEmbeddings
 from llm_interface import generate_response
 from opensearch_utils import bulk_add_to_opensearch, create_document
@@ -164,11 +169,15 @@ def create_modified_transcript(
 
 
 def process_transcript_and_add_to_opensearch(
-    transcribe_json_file: str, s3_uri: str, source_url: str
+    transcribe_json_file: str, s3_uri: str, source_url: str | dict[str, str]
 ):
     print("Starting transcript processing...")
 
     try:
+        s3_metadata = {"source-url": source_url} if isinstance(source_url, str) else source_url.copy()
+        validate_scraper_metadata(s3_uri, s3_metadata)
+        # Older audio vectors stored a metadata object in this field.
+        s3_metadata.pop("url", None)
         labeled_segments = add_speaker_labels(transcribe_json_file)
         speaker_data = identify_speakers(
             "\n".join([segment[0] for segment in labeled_segments])
@@ -210,8 +219,8 @@ def process_transcript_and_add_to_opensearch(
 
                 # Create metadata dictionary with all additional fields
                 metadata = {
+                    **s3_metadata,
                     "doc_id": doc_id,
-                    "url": source_url,
                     "is_training_resource": False,
                     "special_instructions": "The above is a snippet from the following podcast episode: "
                     + podcast_id,
@@ -273,9 +282,10 @@ if __name__ == "__main__":
     if is_file_processed(processed_files_table, s3_uri):
         print(f"File {s3_uri} has already been processed. Skipping.")
         sys.exit(0)
-    
+
+    metadata = {**get_s3_metadata(s3_uri), "source-url": source_url}
     success = process_transcript_and_add_to_opensearch(
-        transcribe_json_file, s3_uri, source_url
+        transcribe_json_file, s3_uri, metadata
     )
     
     if success:

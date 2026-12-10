@@ -80,6 +80,7 @@ A root is the URL a crawl was started from.
 | `item_type` | `page`, `document`, `pdf`, `video`, `audio` |
 | `list_key` | `"ROOT"` |
 | `level` | Always `0` (the root itself) |
+| `crawl_depth` | The depth the root was crawled to (0-3), so it can be re-crawled the same way. Kept by a retry of some of its items. Missing on roots crawled before it was added |
 
 ## Child Item
 

@@ -1,6 +1,8 @@
 # The ingest scripts read their information from this stack's outputs.
 stack_name: RagChatbotStack
 aws_region: us-east-1
+# Keep the existing namespace when updating a deployed stack.
+# scraper_prefix: i2cc-scraper/
 
 # -------------------------
 # Custom CloudFront domain (optional)

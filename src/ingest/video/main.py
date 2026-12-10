@@ -18,6 +18,7 @@ from ingest_helpers import (
 )
 from ocr_scene_processor import process_scenes_with_ocr_async
 from transcript_splitter import process_video_scenes_and_transcription
+from writer_gate import media_writer
 
 # Configure logging
 logging.basicConfig(
@@ -179,7 +180,7 @@ def main(media_file_uri, transcribe_uri, metadata):
 
 
 # Example usage
-if __name__ == "__main__":
+def run():
     step_function_input = os.environ.get("STEP_FUNCTION_INPUT")
 
     # Test event
@@ -218,3 +219,8 @@ if __name__ == "__main__":
     print(result)
 
     sys.exit(0 if result else 1)
+
+
+if __name__ == "__main__":
+    with media_writer():
+        run()

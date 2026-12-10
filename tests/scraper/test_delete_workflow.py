@@ -1,0 +1,620 @@
+import importlib.util
+import json
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from i2cc_scraper.aws import handlers
+from i2cc_scraper.aws.delete_worker import DeleteWorker, EMPTY_SEARCH_MESSAGE, VERIFIED_EMPTY_MESSAGE
+from i2cc_scraper.aws.invalidate import IngestInvalidator
+from i2cc_scraper.aws.s3store import file_id
+from i2cc_scraper.aws.writer_gate import scraper_run_finished, scraper_writer
+from i2cc_scraper.downloader.commit import store_keys_for_url
+from i2cc_scraper.downloader.errors import TransientError
+from i2cc_scraper.store import Record
+from test_deletion import Search
+
+
+ROOT = 'https://internet2.edu/source'
+CHILD = ROOT + '/child'
+GRANDCHILD = CHILD + '/leaf'
+CTX = SimpleNamespace(aws_request_id='worker-1', get_remaining_time_in_millis=lambda: 900_000)
+
+
+class EmptySearch:
+    def field_caps(self, **kwargs):
+        return {'fields': {}}
+
+    def search(self, **kwargs):
+        return {'hits': {'hits': []}}
+
+
+@pytest.fixture
+def workflow(aws_backend, documents, split_s3_store, monkeypatch):
+    ddb = aws_backend.dynamodb
+    tables = {'DELETIONS_TABLE': ('deletions', 'operation_id'), 'LOCK_TABLE': ('locks', 'PK'),
+              'PROCESSED_FILES_TABLE': ('processed', 's3_uri')}
+    for env, (table, key) in tables.items():
+        ddb.create_table(TableName=table, BillingMode='PAY_PER_REQUEST',
+                         KeySchema=[{'AttributeName': key, 'KeyType': 'HASH'}],
+                         AttributeDefinitions=[{'AttributeName': key, 'AttributeType': 'S'}])
+        monkeypatch.setenv(env, table)
+    for key, value in {'DOCUMENTS_TABLE': documents.table.name, 'RUN_TABLE': 'runs',
+                       'ROOT_QUERY_GSI_NAME': 'query_all_roots', 'STATE_MACHINE_ARN': 'ingest-machine',
+                       'SCRAPER_MACHINE_ARN': 'scraper-machine'}.items():
+        monkeypatch.setenv(key, value)
+    path = Path(__file__).resolve().parents[2] / 'src' / 'admin_api' / 'handler.py'
+    spec = importlib.util.spec_from_file_location('test_delete_api_handler', path)
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+
+    def request(method, path, *, body=None, params=None):
+        result = api.lambda_handler({
+            'httpMethod': method, 'path': path, 'headers': {'Content-Type': 'application/json'},
+            'requestContext': {'stage': 'prod', 'authorizer': {'claims': {'sub': 'admin'}}},
+            'body': json.dumps(body) if body is not None else None,
+            'queryStringParameters': params,
+            'isBase64Encoded': False,
+        }, None)
+        return result['statusCode'], json.loads(result['body'])
+
+    documents.claim_root(ROOT, 'crawl')
+    progress = documents.reporter(ROOT, 'crawl')
+    progress.discovered(CHILD, 'page', parent=ROOT, depth=1)
+    progress.discovered(GRANDCHILD, 'page', parent=CHILD, depth=2)
+    progress.content(CHILD, 'skipped')
+    progress.content(GRANDCHILD, 'skipped')
+    documents.finish(ROOT, 'crawl')
+
+    invalidator = IngestInvalidator('processed', EmptySearch(), 'index', dynamodb=ddb)
+    now = time.time()
+
+    def clock():
+        return now
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    worker = DeleteWorker(ddb, documents=documents.table.name, operations='deletions', locks='locks',
+                          store=split_s3_store, invalidator=invalidator, clock=clock, monotonic=clock)
+    worker.sleep = sleep
+    return worker, documents, ddb, request
+
+
+def status(request, operation_id):
+    return request('GET', '/sources/delete/status', params={'operation_id': operation_id})[1]
+
+
+def submit(request, url, **fields):
+    code, response = request('POST', '/sources/delete', body={'url': url, **fields})
+    assert code == 202, response
+    return response['operation_id']
+
+
+def test_nested_document_deletion_keeps_descendants_and_checks_root_from_base_table(workflow, monkeypatch):
+    worker, documents, ddb, request = workflow
+
+    def no_child_index(**kwargs):
+        pytest.fail('root eligibility must use base-table rows even if the child index is empty')
+
+    monkeypatch.setattr(ddb, 'query', no_child_index)
+    root_job = submit(request, ROOT)
+    worker.run(root_job, CTX)
+    assert status(request, root_job)['status'] == 'delete_failed'
+    assert 'before deleting its root' in status(request, root_job)['message']
+
+    child_job = submit(request, CHILD, root_url=ROOT, crawl_ts=documents.get(CHILD)['crawl_ts'])
+    assert submit(request, CHILD, root_url=ROOT) == child_job
+    assert status(request, child_job)['status'] == 'queued'
+    worker.run(child_job, CTX)
+    worker.run(child_job, CTX)  # duplicate stream delivery cannot repeat a finished operation
+    assert status(request, child_job)['status'] == 'deleted'
+    assert documents.get(CHILD) is None and documents.get(GRANDCHILD)['root_url'] == ROOT
+
+    leaf_job = submit(request, GRANDCHILD, root_url=ROOT)
+    worker.run(leaf_job, CTX)
+    root_job = submit(request, ROOT)
+    worker.run(root_job, CTX)
+    assert status(request, root_job)['status'] == 'deleted'
+    assert documents.get(ROOT) is None
+
+
+def test_stale_snapshot_or_wrong_root_is_not_queued(workflow):
+    _, _, _, request = workflow
+    assert request('POST', '/sources/delete', body={'url': CHILD, 'root_url': ROOT, 'crawl_ts': 'old'})[0] == 409
+    assert request('POST', '/sources/delete', body={'url': CHILD, 'root_url': GRANDCHILD})[0] == 404
+
+
+def test_worker_does_not_delete_new_generation(workflow):
+    worker, documents, _, request = workflow
+    job = submit(request, CHILD, root_url=ROOT)
+    documents.table.update_item(Key={'item_url': CHILD}, UpdateExpression='SET run_id = :new',
+                                ExpressionAttributeValues={':new': 'newer'})
+    worker.run(job, CTX)
+    assert status(request, job)['status'] == 'delete_failed'
+    assert documents.get(CHILD)['run_id'] == 'newer'
+
+
+def test_finalization_response_lost_does_not_overwrite_verified_success(workflow, monkeypatch):
+    worker, documents, _, request = workflow
+    complete = worker.complete
+
+    def response_lost(*args):
+        complete(*args)
+        raise RuntimeError('Transport lost the response after the commit')
+
+    monkeypatch.setattr(worker, 'complete', response_lost)
+    job = submit(request, CHILD, root_url=ROOT)
+    worker.run(job, CTX)
+    assert documents.get(CHILD) is None
+    assert status(request, job)['status'] == 'deleted'
+
+
+def test_expired_worker_is_retryable_and_its_lock_does_not_look_like_an_ingest(workflow):
+    worker, documents, ddb, request = workflow
+    old = submit(request, CHILD, root_url=ROOT)
+    ddb.update_item(TableName='deletions', Key={'operation_id': {'S': old}}, UpdateExpression='SET deadline = :expired',
+                    ExpressionAttributeValues={':expired': {'N': '1'}})
+    documents.table.update_item(Key={'item_url': CHILD}, UpdateExpression='SET delete_deadline = :expired',
+                                ExpressionAttributeValues={':expired': 1})
+    ddb.put_item(TableName='locks', Item={'PK': {'S': 'ingest-lock'}, 'delete_owner': {'S': 'old'},
+                                         'expires_at': {'N': '1'}})
+    assert request('GET', '/ingest/progress')[1] == {'running': False, 'progress': None}
+    assert status(request, old)['status'] == 'delete_failed'
+    new = submit(request, CHILD, root_url=ROOT)
+    assert new != old
+    worker.run(old, CTX)
+    worker.run(new, CTX)
+    assert status(request, new)['status'] == 'deleted'
+
+
+def test_live_writer_survives_closed_scraper_run_and_late_invocations_are_refused(workflow):
+    worker, documents, _, request = workflow
+    job = submit(request, CHILD, root_url=ROOT)
+    with scraper_writer(CTX, 'stopping', start=True):
+        scraper_run_finished('stopping')
+        worker.run(job, CTX)
+        assert status(request, job)['status'] == 'delete_failed'
+        assert documents.get(CHILD)
+    event = {'run_id': 'stopping', 'url': ROOT, 'item': {'url': CHILD}}
+    with pytest.raises(TransientError, match='no longer active'):
+        handlers.ingest(event, CTX)
+    with pytest.raises(TransientError, match='no longer active'):
+        with scraper_writer(CTX, 'stopping', start=True):
+            pytest.fail('a closed crawl must never reopen')
+
+
+def test_writer_admissions_are_fenced_until_the_delete_lease_expires(workflow, monkeypatch):
+    _, _, ddb, _ = workflow
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'src' / 'ingest'))
+    from writer_gate import writer
+
+    ddb.put_item(TableName='locks', Item={'PK': {'S': 'ingest-lock'}, 'delete_owner': {'S': 'admin'},
+                                         'expires_at': {'N': str(int(time.time()) + 300)}})
+    with pytest.raises(ddb.exceptions.TransactionCanceledException):
+        with writer(10):
+            pytest.fail('ingestion passed the deletion fence')
+    with pytest.raises(TransientError):
+        with scraper_writer(CTX, 'new-crawl', start=True):
+            pytest.fail('scraper passed the deletion fence')
+    ddb.delete_item(TableName='locks', Key={'PK': {'S': 'ingest-lock'}})
+    with writer(10):
+        pass
+    with scraper_writer(CTX, 'new-crawl', start=True):
+        pass
+
+
+def test_visibility_deadline_starts_after_the_post_fence_writer_scan(workflow, monkeypatch):
+    worker, _, ddb, request = workflow
+    now = 0.0
+    worker.monotonic = lambda: now
+    scan_writers, scan_documents = worker.active_writers, worker.rows
+    waits = []
+
+    def active_writers(check):
+        nonlocal now
+        if ddb.get_item(TableName='locks', Key={'PK': {'S': 'ingest-lock'}}).get('Item'):
+            now += 10
+        return scan_writers(check)
+
+    def rows(check):
+        nonlocal now
+        now += 25
+        yield from scan_documents(check)
+
+    def sleep(seconds):
+        nonlocal now
+        waits.append(seconds)
+        now += seconds
+
+    monkeypatch.setattr(worker, 'active_writers', active_writers)
+    monkeypatch.setattr(worker, 'rows', rows)
+    worker.sleep = sleep
+    job = submit(request, CHILD, root_url=ROOT)
+    worker.run(job, CTX)
+    assert status(request, job)['status'] == 'deleted'
+    assert sum(waits) == 50
+    assert now == 85
+
+
+@pytest.mark.parametrize('lose_lock', [False, True])
+def test_empty_search_in_progress_message_is_persisted_and_cleared_at_completion(workflow, monkeypatch, lose_lock):
+    worker, documents, ddb, request = workflow
+    now = worker.clock()
+    worker.clock = lambda: now
+    worker.monotonic = lambda: now
+    job = submit(request, CHILD, root_url=ROOT)
+    reads = []
+
+    def sleep(seconds):
+        nonlocal now
+        reads.append(status(request, job))
+        code, page = request('GET', '/sources/children', params={'url': ROOT})
+        child = next(row for row in page['items'] if row['item_url'] == {'S': CHILD})
+        assert code == 200 and child['delete_message'] == {'S': EMPTY_SEARCH_MESSAGE}
+        assert child['delete_status'] == {'S': 'deleting'}
+        now += seconds
+        if lose_lock:
+            ddb.delete_item(TableName='locks', Key={'PK': {'S': 'ingest-lock'}})
+
+    worker.sleep = sleep
+    worker.run(job, CTX)
+    assert len(reads) == (1 if lose_lock else 15)
+    assert all(read['status'] == 'deleting' and read['message'] == EMPTY_SEARCH_MESSAGE for read in reads)
+    if lose_lock:
+        assert status(request, job)['status'] == 'delete_failed' and documents.get(CHILD)
+    else:
+        outcome = status(request, job)
+        assert outcome['status'] == 'deleted' and outcome['message'] == VERIFIED_EMPTY_MESSAGE
+        assert documents.get(CHILD) is None
+
+
+def test_children_continue_past_the_first_page_with_their_saved_parent(workflow):
+    _, _, _, request = workflow
+    code, first = request('GET', '/sources/children', params={'url': ROOT, 'limit': '1'})
+    assert code == 200 and first['next_token']
+    assert first['items'][0]['item_url'] == {'S': CHILD}
+    code, second = request('GET', '/sources/children', params={'url': ROOT, 'page_token': first['next_token']})
+    assert code == 200 and second['next_token'] is None
+    assert second['items'][0]['parent_url'] == {'S': CHILD}
+    assert request('GET', '/sources/children', params={'url': CHILD, 'page_token': first['next_token']})[0] == 400
+
+
+def test_root_response_exposes_documents_after_the_dashboard_cap(workflow):
+    _, documents, _, request = workflow
+    with documents.table.batch_writer() as batch:
+        for i in range(201):
+            batch.put_item(Item={'item_url': f'{ROOT}/recording-{i:03}', 'root_url': ROOT,
+                                 'crawl_ts': f'3000-01-01T01:00:00.{i:03}Z', 'level': 1,
+                                 'item_status': 'crawl_success', 'item_type': 'video'})
+    code, page = request('GET', '/sources')
+    assert code == 200
+    source, = page['items']
+    assert len(source['children']) == 200
+    code, continuation = request('GET', '/sources/children', params={
+        'url': ROOT, 'page_token': source['children_next_token'],
+    })
+    assert code == 200 and continuation['next_token'] is None and len(continuation['items']) == 3
+
+
+def test_deleted_media_can_be_crawled_again_without_touching_same_name_neighbor(workflow, monkeypatch, tmp_path):
+    worker, documents, ddb, request = workflow
+    store = worker.store
+    originals = [(suffix, tmp_path / ('Talk' + suffix)) for suffix in ('.mp4', '.vtt')]
+    for suffix, path in originals:
+        path.write_text(suffix)
+    search = Search({})
+    worker.invalidator.opensearch = search
+    now = 0.0
+    worker.monotonic = lambda: now
+
+    def settle(seconds):
+        nonlocal now
+        now += seconds
+        search.refresh()
+
+    worker.sleep = settle
+
+    def collect(url, progress):
+        key, = store_keys_for_url(url)
+        record = store.put(Record(key, url, 'youtube', [], 'a' * 64, title='Talk'), originals, expected=None)
+        progress.discovered(url, 'youtube', parent=ROOT, depth=1)
+        progress.content(url, 'stored', result={'status': 'new', 'key': key, 'files': record.files,
+                                                'content_sha256': record.content_sha256})
+        original, caption = map(store.object_key, record.files)
+        part = original.removesuffix('.mp4') + '_chunk_001.mp4'
+        store.client.put_object(Bucket=store.bucket, Key=part, Body=b'part')
+        store.client.delete_object(Bucket=store.bucket, Key=original)
+        for name in (part, caption):
+            search.docs[name] = {'type': 'video' if name == part else 'text', 'metadata.scraper-key': key,
+                                 'metadata.scraper-file-id': file_id(name)}
+            if name == part:
+                search.docs[name]['metadata.scraper-parent-file-id'] = file_id(original)
+            ddb.put_item(TableName='processed', Item={'s3_uri': {'S': f's3://{store.bucket}/{name}'}})
+        return key
+
+    target = 'https://www.youtube.com/watch?v=target1'
+    neighbor = 'https://www.youtube.com/watch?v=neighbor1'
+    documents.claim_root(ROOT, 'collect-media')
+    progress = documents.reporter(ROOT, 'collect-media')
+    key, neighbor_key = collect(target, progress), collect(neighbor, progress)
+    documents.finish(ROOT, 'collect-media')
+
+    job = submit(request, target, root_url=ROOT, crawl_ts=documents.get(target)['crawl_ts'])
+    worker.run(job, CTX)
+    outcome = status(request, job)
+    assert outcome['status'] == 'deleted' and 'message' not in outcome
+    assert documents.get(target) is None and documents.get(neighbor) and documents.get(ROOT)
+    assert store.get(key) is None and not store._objects_under(key)
+    assert len(search.docs) == 2 and all(doc['metadata.scraper-key'] == neighbor_key for doc in search.docs.values())
+    assert all(neighbor_key in row['s3_uri']['S'] for row in ddb.scan(TableName='processed')['Items'])
+    assert len(store._objects_under(neighbor_key)) == 2
+
+    documents.claim_root(ROOT, 'later-crawl')
+    collect(target, documents.reporter(ROOT, 'later-crawl'))
+    documents.finish(ROOT, 'later-crawl')
+    worker.run(job, CTX)
+    assert documents.get(target) and store.get(key) and len(search.docs) == 4
+
+
+def submit_group(request, *urls, request_id=None):
+    items = [{'url': url, **({'root_url': ROOT} if url != ROOT else {})} for url in urls]
+    body = {'items': items}
+    if request_id:
+        body['request_id'] = request_id
+    code, result = request('POST', '/sources/delete', body=body)
+    assert code == 202, result
+    return result
+
+
+def test_delete_failed_crawls_without_a_save_keeps_other_search_entries(workflow):
+    worker, documents, _, request = workflow
+    documents.claim_root(ROOT, 'failed-run')
+    progress = documents.reporter(ROOT, 'failed-run')
+    urls = [ROOT + '/never-saved.pdf', ROOT + '/cited.pdf']
+    for url in urls:
+        progress.discovered(url, 'file', parent=ROOT, depth=1)
+        progress.content(url, 'failed', reason='fetch_error')
+    documents.finish(ROOT, 'failed-run')
+    search = Search({'anonymous': {'type': 'pdf'},
+                     'cited': {'type': 'pdf', 'metadata.source-url': urls[1]}})
+    # An index populated only by earlier ingest versions.
+    search.capabilities = {k: v for k, v in search.capabilities.items() if 'scraper-' not in k}
+    worker.invalidator.opensearch = search
+    job = submit_group(request, *urls)['operation_id']
+    worker.run(job, CTX)
+    deleted, unresolved = status(request, job)['items']
+    assert deleted['status'] == 'deleted' and deleted['message'] == VERIFIED_EMPTY_MESSAGE
+    assert unresolved['status'] == 'delete_failed' and documents.get(urls[1])
+    assert documents.get(urls[0]) is None and documents.get(ROOT)
+    assert set(search.docs) == {'anonymous', 'cited'} and not search.batches
+
+
+@pytest.mark.parametrize('error, expected', [('index_not_found_exception', 'deleted'),
+                                             ('not_found', 'delete_failed')])
+def test_delete_failed_root_before_index_creation(workflow, monkeypatch, error, expected):
+    from opensearchpy.exceptions import NotFoundError
+
+    worker, documents, _, request = workflow
+    url = 'https://example.org/failed'
+    documents.claim_root(url, 'failed-run')
+    documents.finish(url, 'failed-run', failed=True)
+
+    def missing(**kwargs):
+        raise NotFoundError(404, error, {})
+
+    for method in ('field_caps', 'search'):
+        monkeypatch.setattr(worker.invalidator.opensearch, method, missing)
+    job = submit(request, url)
+    worker.run(job, CTX)
+    assert status(request, job)['status'] == expected
+    assert (documents.get(url) is None) == (expected == 'deleted')
+
+
+def test_group_keeps_per_document_results_across_failures_and_replays(workflow, monkeypatch):
+    worker, documents, ddb, request = workflow
+    missing = ROOT + '/missing'
+    group = submit_group(request, ROOT, CHILD, GRANDCHILD, missing,
+                         request_id='12345678-1234-4567-89ab-123456789012')
+    op = group['operation_id']
+    assert [m['status'] for m in group['items']] == ['queued', 'queued', 'queued', 'delete_failed']
+    assert ddb.scan(TableName='deletions', Select='COUNT')['Count'] == 1
+    assert all(documents.get(url)['delete_operation_id'] == op for url in (ROOT, CHILD, GRANDCHILD))
+    documents.table.update_item(Key={'item_url': GRANDCHILD}, UpdateExpression='SET run_id = :new',
+                                ExpressionAttributeValues={':new': 'recrawled'})
+    complete = worker.complete
+
+    def lose_response(*args):
+        complete(*args)
+        raise RuntimeError('Lost the response after committing the document deletion')
+
+    monkeypatch.setattr(worker, 'complete', lose_response)
+    worker.run(op, CTX)
+    actual = status(request, op)
+    assert actual['status'] == 'delete_failed'
+    assert [item['status'] for item in actual['items']] == ['delete_failed', 'deleted', 'delete_failed', 'delete_failed']
+    assert 'before deleting its root' in actual['items'][0]['message']
+    assert 'changed' in actual['items'][2]['message']
+    assert documents.get(CHILD) is None and documents.get(ROOT) and documents.get(GRANDCHILD)['run_id'] == 'recrawled'
+    worker.run(op, CTX)
+    assert status(request, op) == actual
+    assert submit_group(request, ROOT, CHILD, GRANDCHILD, missing, request_id=op) == actual
+    retry = submit_group(request, GRANDCHILD)['operation_id']
+    assert retry != op
+    worker.run(retry, CTX)
+    assert status(request, retry)['items'][0]['status'] == 'deleted'
+    assert documents.get(ROOT)
+
+
+def test_group_shares_fence_inventories_and_refreshes_both_late_documents(workflow, monkeypatch):
+    from test_deletion import saved, put
+
+    worker, documents, ddb, request = workflow
+    store = worker.store
+    urls = [ROOT + '/one.pdf', ROOT + '/two.pdf']
+    search = Search({})
+    worker.invalidator.opensearch = search
+    uris = set()
+    for i, url in enumerate(urls):
+        key, obj = saved(store, url, name='Paper.pdf')
+        put(store, obj)
+        uri = 's3://' + store.bucket + '/' + obj
+        ddb.put_item(TableName='processed', Item={'s3_uri': {'S': uri}})
+        uris.add(uri)
+        documents.table.put_item(Item={'item_url': url, 'root_url': ROOT, 'store_key': key, 'item_type': 'pdf',
+                                       'item_status': 'crawl_success', 'crawl_ts': '2026-01-01T00:00:00Z'})
+        search.published[str(i)] = {'type': 'pdf', 'metadata.scraper-key': key}
+    group = submit_group(request, *urls)
+    op = group['operation_id']
+    original_scan, original_put, original_get = ddb.scan, ddb.put_item, ddb.get_item
+    scans, locks, verified, polls = [], [], [], []
+    elapsed = 0
+    worker.monotonic = lambda: elapsed
+
+    def scan(**args):
+        scans.append(args['TableName'])
+        return original_scan(**args)
+
+    def put_item(**args):
+        if args['TableName'] == 'locks':
+            locks.append(args['Item']['PK']['S'])
+        return original_put(**args)
+
+    def get_item(**args):
+        if args['TableName'] == 'processed':
+            assert args['ConsistentRead']
+            verified.append(args['Key']['s3_uri']['S'])
+        return original_get(**args)
+
+    def sleep(interval):
+        nonlocal elapsed
+        elapsed += interval
+        if elapsed == 5:
+            assert all(m['message'] == EMPTY_SEARCH_MESSAGE for m in status(request, op)['items'])
+            # The runner holds the storage fence, but independent documents can queue.
+            queued = submit_group(request, CHILD)
+            assert queued['status'] == 'queued'
+        if elapsed > 75:
+            polls.append(interval)
+            assert {i for batch in search.batches for i in batch} == {'0', '1'}
+        if elapsed >= 75:
+            search.refresh()
+
+    monkeypatch.setattr(ddb, 'scan', scan)
+    monkeypatch.setattr(ddb, 'put_item', put_item)
+    monkeypatch.setattr(ddb, 'get_item', get_item)
+    worker.sleep = sleep
+    worker.run(op, CTX)
+    outcome = status(request, op)
+    assert outcome['status'] == 'deleted'
+    assert all(m['status'] == 'deleted' and 'message' not in m for m in outcome['items'])
+    assert all(documents.get(url) is None for url in urls)
+    assert scans.count(documents.table.name) == 1 and scans.count('processed') == 1
+    assert locks == ['ingest-lock'] and set(verified) == uris
+    assert elapsed == 77 and polls == [2]
+    assert search.docs == {}
+
+
+def test_stale_member_yields_until_other_member_finishes(workflow):
+    from test_deletion import saved
+
+    worker, documents, _, request = workflow
+    search = Search({})
+    worker.invalidator.opensearch = search
+    urls = [ROOT + '/stale.pdf', ROOT + '/ready.pdf']
+    for url in urls:
+        key, _ = saved(worker.store, url, name='Paper.pdf')
+        documents.table.put_item(Item={'item_url': url, 'root_url': ROOT, 'store_key': key,
+                                       'item_type': 'pdf', 'item_status': 'crawl_success'})
+        search.published[url] = {'type': 'pdf', 'metadata.scraper-key': key}
+    op = submit_group(request, *urls)['operation_id']
+    elapsed = 0
+    worker.monotonic = lambda: elapsed
+    ctx = SimpleNamespace(aws_request_id='worker', get_remaining_time_in_millis=lambda: (100 - elapsed) * 1000)
+
+    def sleep(interval):
+        nonlocal elapsed
+        elapsed += interval
+        if elapsed == 75:
+            search.refresh()
+        if elapsed >= 77:
+            # Simulate a replica that keeps only the first document visible.
+            search.pending.discard(urls[0])
+            search.refresh()
+        if elapsed == 79:
+            result = status(request, op)
+            assert result['status'] == 'deleting'
+            assert [m['status'] for m in result['items']] == ['deleting', 'deleted']
+
+    worker.sleep = sleep
+    worker.run(op, ctx)
+    result = status(request, op)
+    assert result['status'] == 'delete_failed'
+    assert [m['status'] for m in result['items']] == ['delete_failed', 'deleted']
+    assert documents.get(urls[0]) and documents.get(urls[1]) is None
+    assert search.docs.keys() == {urls[0]}
+
+
+@pytest.mark.parametrize('queue_remaining', [1, 3600])
+def test_worker_claim_sets_one_deadline_even_if_interrupted(workflow, monkeypatch, queue_remaining):
+    worker, documents, ddb, request = workflow
+    op = submit_group(request, CHILD, GRANDCHILD)['operation_id']
+    queued_until = int(worker.clock()) + queue_remaining
+    ddb.update_item(TableName='deletions', Key={'operation_id': {'S': op}}, UpdateExpression='SET deadline = :until',
+                    ExpressionAttributeValues={':until': {'N': str(queued_until)}})
+    for url in (CHILD, GRANDCHILD):
+        documents.table.update_item(Key={'item_url': url}, UpdateExpression='SET delete_deadline = :until',
+                                    ExpressionAttributeValues={':until': queued_until})
+
+    class Interrupted(BaseException):
+        pass
+
+    def stop(check):
+        raise Interrupted()
+
+    monkeypatch.setattr(worker, 'active_writers', stop)
+    with pytest.raises(Interrupted):
+        worker.run(op, CTX)
+    job = ddb.get_item(TableName='deletions', Key={'operation_id': {'S': op}}, ConsistentRead=True)['Item']
+    claimed_until = int(job['deadline']['N'])
+    assert claimed_until != queued_until
+    assert all(documents.get(url)['delete_deadline'] == claimed_until for url in (CHILD, GRANDCHILD))
+    assert all(documents.get(url)['delete_status'] == 'deleting' for url in (CHILD, GRANDCHILD))
+
+
+def test_group_rechecks_processed_entries_after_deletion(workflow, monkeypatch):
+    from test_deletion import saved
+
+    worker, documents, ddb, request = workflow
+    key, obj = saved(worker.store, CHILD, key=store_keys_for_url(CHILD)[0], name='Old.txt')
+    uri = f's3://{worker.store.bucket}/{obj}'
+    ddb.put_item(TableName='processed', Item={'s3_uri': {'S': uri}})
+    monkeypatch.setattr(worker.invalidator, 'clear_processed', lambda uris, check: None)
+    op = submit_group(request, CHILD, GRANDCHILD)['operation_id']
+    worker.run(op, CTX)
+    items = status(request, op)['items']
+    assert [i['status'] for i in items] == ['delete_failed', 'deleted']
+    assert documents.get(CHILD) and worker.store.get(key)
+    assert ddb.get_item(TableName='processed', Key={'s3_uri': {'S': uri}})['Item']
+    assert documents.get(GRANDCHILD) is None
+
+
+def test_twenty_five_documents_and_following_selection_use_separate_jobs(workflow):
+    worker, documents, ddb, request = workflow
+    urls = [ROOT + f'/agenda-{i}.pdf' for i in range(26)]
+    with documents.table.batch_writer() as batch:
+        for url in urls:
+            batch.put_item(Item={'item_url': url, 'root_url': ROOT, 'item_type': 'pdf', 'item_status': 'crawl_success'})
+    first = submit_group(request, *urls[:25])['operation_id']
+    last = submit_group(request, urls[25])['operation_id']
+    assert first != last and ddb.scan(TableName='deletions', Select='COUNT')['Count'] == 2
+    worker.run(first, CTX)
+    assert status(request, first)['status'] == 'deleted'
+    assert all(m['status'] == 'deleted' for m in status(request, first)['items'])
+    assert status(request, last)['status'] == 'queued' and documents.get(urls[25])
+    worker.run(last, CTX)
+    assert status(request, last)['status'] == 'deleted'
+    assert documents.get(ROOT) and all(documents.get(url) is None for url in urls)

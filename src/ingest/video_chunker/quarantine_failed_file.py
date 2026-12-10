@@ -4,6 +4,7 @@ import os
 import boto3
 from botocore.exceptions import ClientError
 from ingest_helpers import mark_file_processed, parse_s3_uri
+from writer_gate import lambda_writer
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -18,6 +19,7 @@ dynamodb = boto3.resource("dynamodb")
 processed_files_table = dynamodb.Table(PROCESSED_FILES_TABLE) if PROCESSED_FILES_TABLE else None
 
 
+@lambda_writer
 def lambda_handler(event, context):
     """
     Move a failed file to quarantine folder in S3.

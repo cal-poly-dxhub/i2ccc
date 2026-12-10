@@ -29,6 +29,35 @@ pytest tests/admin_api
 
 `test_crawl_results.py` checks that a crawler result becomes the right `documents` rows and statuses. `test_rerun_delete.py` checks that rerun and delete remove one source's chunks, processed rows and S3 objects and nothing else.
 
+## Page scraper tests
+
+Run from the repo root (`pytest.ini` points at `tests/scraper`); no credentials needed:
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+pytest
+```
+
+The default test command runs the S3 store and Lambda handler tests against
+[Moto](https://docs.getmoto.org/)'s in-process S3 and DynamoDB mocks. The fixture gives each
+test fresh state and dummy credentials and ignores configured AWS endpoints and profiles.
+
+The mocked AWS suite covers the S3 store (content and Records in separate buckets), the
+handlers run in order, and the admin documents table: claiming a root, levels and folders,
+URLs shared between roots, skipping unchanged content, fencing late workers, and closing crawls
+that end early (`tests/scraper/test_documents.py`). It creates the table with the design doc's
+key and index schema. Moto checks application behavior, not IAM enforcement.
+
+`tests/scraper/test_cdk_scraper.py` synthesizes the scraper construct and the existing
+`RagChatbotStack` in `us-east-1`. The full-stack test substitutes unbundled Lambda source
+assets for assertions only, so it needs no Docker builds, AWS credentials, or network access;
+the actual deployment's bundling settings remain unchanged. It checks that the scraper
+uses the existing ingestion resources and that chat roles receive no scraper permissions.
+
+Run the offline suites with `python -m pytest tests --ignore=tests/e2e`.
+
+See [src/scraper/README.md](../src/scraper/README.md).
+
 ## Live end-to-end testing
 
 To prevent regressions across the whole system, we provide e2e test using `i2ccc/tests/e2e/fixtures/calendar_rows.html` as a sample confluence page and check it against OpenSearch to ensure that the data is consistent across refactors. This calls AWS and Drive. `pytest` skips this by default.

@@ -12,6 +12,7 @@ from ingest_helpers import (
     parse_s3_uri,
 )
 from opensearch_utils import bulk_add_to_opensearch, create_document
+from writer_gate import lambda_writer
 
 REGION = os.getenv("AWS_REGION")
 OPENSEARCH_ENDPOINT = os.getenv("OPENSEARCH_ENDPOINT")
@@ -144,6 +145,7 @@ def get_filename_from_s3_uri(s3_uri):
     return os.path.basename(parsed_uri.path)
 
 
+@lambda_writer
 def lambda_handler(event, context):
     try:
         s3_uri = event["s3_uri"]

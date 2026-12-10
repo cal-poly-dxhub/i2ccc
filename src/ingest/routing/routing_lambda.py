@@ -3,6 +3,7 @@ import time
 
 import boto3
 from botocore.exceptions import ClientError
+from writer_gate import lambda_writer
 
 # Get DynamoDB table name from environment variable
 PROCESSED_FILES_TABLE = os.getenv("PROCESSED_FILES_TABLE")
@@ -70,6 +71,7 @@ def reset_processed_files():
         }
 
 
+@lambda_writer
 def lambda_handler(event, context):
     """
     Takes in a bucket and folder name and returns

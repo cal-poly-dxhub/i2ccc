@@ -1,5 +1,36 @@
 export type SourceType = 'page' | 'document' | 'pdf' | 'video' | 'audio';
 
+export type DeleteStatus = 'queued' | 'deleting' | 'deleted' | 'delete_failed';
+
+export interface Deletion {
+  id: string;
+  status: DeleteStatus;
+  message?: string;
+  checkFailed?: boolean;
+  unconfirmed?: boolean;
+}
+
+export interface DeletionMember {
+  url: string;
+  rootUrl?: string;
+  status: DeleteStatus;
+  message?: string;
+  existingOperationId?: string;
+}
+
+export interface DeletionOperation extends Deletion {
+  url?: string;
+  rootUrl?: string;
+  items?: DeletionMember[];
+}
+
+export interface DeleteTarget {
+  url: string;
+  title: string;
+  addedAt: string;
+  rootUrl?: string;
+}
+
 /** Root item status, as stored in the documents table (item_status). */
 export type SourceStatus =
   | 'crawl_in_progress'
@@ -7,6 +38,31 @@ export type SourceStatus =
   | 'crawl_failed'
   | 'ingestion_started'
   | 'ingestion_complete';
+
+/** Child item status, as stored in the documents table (item_status). */
+export type ChildStatus =
+  | 'crawl_in_progress'
+  | 'crawl_success'
+  | 'crawl_failed'
+  | 'ingestion_started'
+  | 'ingestion_success'
+  | 'ingestion_failed';
+
+/** A URL a crawl found under a root (documents table row with root_url set). */
+export interface Child {
+  /** The child URL (item_url). */
+  id: string;
+  title: string;
+  url: string;
+  type: SourceType;
+  status: ChildStatus;
+  addedAt: string; // crawl_ts, ISO timestamp
+  /** Links from the root: 1 = linked directly from it. */
+  level: number;
+  /** The page that discovered this URL, if recorded. */
+  parentUrl?: string;
+  deletion?: Deletion;
+}
 
 /** A root item from GET /sources: a URL a crawl was started from. */
 export interface Source {
@@ -17,6 +73,19 @@ export interface Source {
   type: SourceType;
   status: SourceStatus;
   addedAt: string; // crawl_ts, ISO timestamp
+  /** Configured depth of the crawl, when recorded. */
+  crawlDepth?: number;
+  /** Everything found under this root, oldest first. */
+  children: Child[];
+  /** True if the server returned only the first of more children. */
+  childrenTruncated: boolean;
+  childrenNextCursor?: string;
+  deletion?: Deletion;
+}
+
+export interface ChildrenPage {
+  children: Child[];
+  nextCursor?: string;
 }
 
 export interface SourcesPage {

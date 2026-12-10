@@ -1,10 +1,12 @@
-import json
+import hashlib
 import logging
 import os
+import shutil
 import subprocess
+import tempfile
 import boto3
-from botocore.exceptions import ClientError
-from ingest_helpers import parse_s3_uri
+from ingest_helpers import parse_s3_uri, validate_scraper_metadata
+from writer_gate import lambda_writer
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -99,6 +101,7 @@ def create_video_chunk(input_file, output_file, start_time, duration):
         raise
 
 
+@lambda_writer
 def lambda_handler(event, context):
     """
     Split a large video file into chunks and upload to S3.
@@ -129,8 +132,7 @@ def lambda_handler(event, context):
         "total_chunks": 3
     }
     """
-    temp_dir = "/tmp"
-    local_video_path = None
+    temp_dir = None
 
     try:
         s3_uri = event.get("s3_uri")
@@ -147,7 +149,16 @@ def lambda_handler(event, context):
         name_without_ext = os.path.splitext(filename)[0]
         ext = os.path.splitext(filename)[1]
 
+        original = s3_client.head_object(Bucket=bucket, Key=key)
+        source_metadata = original.get("Metadata", {})
+        validate_scraper_metadata(s3_uri, source_metadata)
+        scraper_key = source_metadata.get("scraper-key")
+        source_file_id = source_metadata.get("scraper-file-id")
+        parent_file_id = source_metadata.get("scraper-parent-file-id") or source_file_id
+        source_offset = float(source_metadata.get("relative-start-time") or 0)
+
         # Download video from S3
+        temp_dir = tempfile.mkdtemp()
         local_video_path = os.path.join(temp_dir, filename)
         logger.info(f"Downloading video from S3: {bucket}/{key}")
         s3_client.download_file(bucket, key, local_video_path)
@@ -158,6 +169,8 @@ def lambda_handler(event, context):
 
         # Calculate chunks
         chunks_info = calculate_chunks(duration, file_size_bytes)
+        if not chunks_info:
+            raise ValueError(f"No video chunks produced for {s3_uri}")
 
         # Create and upload chunks
         chunk_results = []
@@ -178,7 +191,18 @@ def lambda_handler(event, context):
             # Upload chunk to S3
             chunk_key = os.path.join(os.path.dirname(key), chunk_filename)
             logger.info(f"Uploading chunk to S3: {bucket}/{chunk_key}")
-            s3_client.upload_file(chunk_local_path, bucket, chunk_key)
+            chunk_metadata = {
+                **source_metadata,
+                "relative-start-time": str(source_offset + chunk["start_time"]),
+            }
+            if parent_file_id:
+                chunk_metadata["scraper-parent-file-id"] = parent_file_id
+                # S3Store identifies each physical file by the hash of its S3 key.
+                chunk_metadata["scraper-file-id"] = hashlib.sha1(chunk_key.encode()).hexdigest()[:20]
+            s3_client.upload_file(
+                chunk_local_path, bucket, chunk_key,
+                ExtraArgs={"Metadata": chunk_metadata, "ContentType": original["ContentType"]},
+            )
 
             chunk_s3_uri = f"s3://{bucket}/{chunk_key}"
             chunk_results.append({
@@ -197,15 +221,12 @@ def lambda_handler(event, context):
             os.remove(chunk_local_path)
             logger.info(f"Chunk {chunk_num} uploaded and cleaned up")
 
-        # Clean up local video file
-        if local_video_path and os.path.exists(local_video_path):
-            os.remove(local_video_path)
-            logger.info("Original video cleaned up from /tmp")
-
         # Delete original large video from S3 after successful chunking
+        original_deleted = False
         try:
             logger.info(f"Deleting original large video from S3: {bucket}/{key}")
             s3_client.delete_object(Bucket=bucket, Key=key)
+            original_deleted = True
             logger.info(f"Successfully deleted original video from S3: {s3_uri}")
         except Exception as e:
             # Log error but don't fail the entire operation since chunks are already created
@@ -214,20 +235,17 @@ def lambda_handler(event, context):
 
         result = {
             "original_s3_uri": s3_uri,
-            "original_deleted": True,  # Track that original was deleted
+            "original_deleted": original_deleted,
             "chunks": chunk_results,
             "total_chunks": len(chunk_results)
         }
 
-        logger.info(f"Successfully chunked video into {len(chunk_results)} parts and deleted original")
+        logger.info("Created %d video parts (original deleted: %s)", len(chunk_results), original_deleted)
         return result
 
     except Exception as e:
-        error_msg = f"Error chunking video: {str(e)}"
-        logger.error(error_msg)
-
-        # Clean up on error
-        if local_video_path and os.path.exists(local_video_path):
-            os.remove(local_video_path)
-
-        raise Exception(error_msg)
+        logger.error("Error chunking video: %s", e)
+        raise
+    finally:
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)

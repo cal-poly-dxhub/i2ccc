@@ -6,12 +6,15 @@ processors import it as a top-level module:
 """
 
 import logging
+import os
 import time
 
 import boto3
+from botocore.exceptions import BotoCoreError, ClientError
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+SCRAPER_PREFIX = (os.getenv("SCRAPER_PREFIX") or "i2cc-scraper").rstrip("/") + "/"
 
 
 def parse_s3_uri(s3_uri):
@@ -29,25 +32,36 @@ def get_bucket_from_s3_uri(s3_uri):
     return parse_s3_uri(s3_uri)[0]
 
 
-def get_s3_metadata(s3_uri, s3_client=None):
-    """Return the custom (x-amz-meta-*) metadata of an S3 object, or {} on error.
+def validate_scraper_metadata(s3_uri, metadata):
+    """Require both indexed identifiers for scraper objects."""
+    _, key = parse_s3_uri(s3_uri)
+    scraper_key = metadata.get("scraper-key")
+    file_id = metadata.get("scraper-file-id")
+    parent_file_id = metadata.get("scraper-parent-file-id")
+    if (key.startswith(SCRAPER_PREFIX) or scraper_key or file_id or parent_file_id) and not (scraper_key and file_id):
+        raise ValueError(f"Missing scraper identifiers for {s3_uri}")
 
-    String values are sanitized: "=" becomes "-" and "?" is removed.
-    """
+
+def get_s3_metadata(s3_uri, s3_client=None):
+    """Keep scraper metadata exact and normalize legacy metadata."""
     s3_client = s3_client or boto3.client("s3")
     bucket, key = parse_s3_uri(s3_uri)
 
     try:
-        response = s3_client.head_object(Bucket=bucket, Key=key)
-        return {
-            k.replace("x-amz-meta-", ""): v.replace("=", "-").replace("?", "")
-            if isinstance(v, str)
-            else v
-            for k, v in response.get("Metadata", {}).items()
-        }
-    except Exception as e:
-        logger.error(f"Error fetching S3 metadata for {s3_uri}: {str(e)}")
+        metadata = s3_client.head_object(Bucket=bucket, Key=key).get("Metadata", {})
+    except (BotoCoreError, ClientError) as exc:
+        if key.startswith(SCRAPER_PREFIX):
+            raise
+        logger.error("Error fetching S3 metadata for %s: %s", s3_uri, exc)
         return {}
+
+    validate_scraper_metadata(s3_uri, metadata)
+    if metadata.get("scraper-key"):
+        return metadata
+    return {
+        k.removeprefix("x-amz-meta-"): v.replace("=", "-").replace("?", "") if isinstance(v, str) else v
+        for k, v in metadata.items()
+    }
 
 
 def is_file_processed(table, s3_uri):

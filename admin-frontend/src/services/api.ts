@@ -1,4 +1,4 @@
-import type { Source, SourcesPage } from '../types';
+import type { Child, ChildrenPage, Deletion, DeletionOperation, DeleteStatus, DeleteTarget, Source, SourcesPage } from '../types';
 
 // In development Vite proxies /api/ to the deployed API (see vite.config.ts), which avoids CORS
 const baseUrl = import.meta.env.DEV ? '/api/' : (import.meta.env.VITE_API_ENDPOINT as string);
@@ -7,18 +7,23 @@ const baseUrl = import.meta.env.DEV ? '/api/' : (import.meta.env.VITE_API_ENDPOI
 export class ApiError extends Error {
   status: number;
 
-  constructor(status: number) {
-    super(`${status}`);
+  constructor(status: number, message?: string) {
+    super(message || `Request failed (${status}).`);
     this.status = status;
   }
 }
 
-async function request<T>(method: string, path: string): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   const idToken = sessionStorage.getItem('cognito_id_token');
   if (idToken) headers.Authorization = `Bearer ${idToken}`;
 
-  const response = await fetch(`${baseUrl.replace(/\/$/, '')}/${path}`, { method, headers });
+  const response = await fetch(`${baseUrl.replace(/\/$/, '')}/${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
+  });
 
   if (response.status === 401) {
     // Expired or rejected token: sign in again
@@ -26,17 +31,45 @@ async function request<T>(method: string, path: string): Promise<T> {
     sessionStorage.removeItem('cognito_access_token');
     window.location.reload();
   }
-  if (!response.ok) throw new ApiError(response.status);
+  if (!response.ok) {
+    const payload = await response.json().catch(() => null);
+    throw new ApiError(response.status, typeof payload?.message === 'string' ? payload.message : undefined);
+  }
   return response.json();
 }
 
 // The API returns DynamoDB items as-is, so every value is wrapped by type: { S: "text" }
 type DdbItem = Record<string, { S?: string; N?: string } | undefined>;
+// /sources adds each root's children next to its attributes
+type RootItem = DdbItem & { children?: DdbItem[]; children_truncated?: boolean; children_next_token?: string };
 
 const str = (item: DdbItem, key: string) => item[key]?.S ?? '';
 
-function toSource(item: DdbItem): Source {
+function toDeletion(item: DdbItem): Deletion | undefined {
+  const id = str(item, 'delete_operation_id');
+  const status = str(item, 'delete_status');
+  if (!id || (status !== 'queued' && status !== 'deleting' && status !== 'delete_failed')) return undefined;
+  return { id, status, message: item.delete_message?.S };
+}
+
+function toChild(item: DdbItem): Child {
   const url = str(item, 'item_url');
+  return {
+    id: url,
+    url,
+    title: str(item, 'title') || url,
+    type: str(item, 'item_type') as Child['type'],
+    status: str(item, 'item_status') as Child['status'],
+    addedAt: str(item, 'crawl_ts'),
+    level: Number(item.level?.N ?? 1),
+    parentUrl: item.parent_url?.S,
+    deletion: toDeletion(item),
+  };
+}
+
+function toSource(item: RootItem): Source {
+  const url = str(item, 'item_url');
+  const depth = item.crawl_depth?.N;
   return {
     id: url,
     url,
@@ -44,15 +77,85 @@ function toSource(item: DdbItem): Source {
     type: str(item, 'item_type') as Source['type'],
     status: str(item, 'item_status') as Source['status'],
     addedAt: str(item, 'crawl_ts'),
+    crawlDepth: depth === undefined ? undefined : Number(depth),
+    children: (item.children ?? []).map(toChild),
+    childrenTruncated: item.children_truncated ?? false,
+    childrenNextCursor: item.children_next_token,
+    deletion: toDeletion(item),
   };
 }
 
 /** GET /sources: roots, newest first. limit is 1 to 50. */
 export async function listSources(limit: number, cursor?: string): Promise<SourcesPage> {
   const query = new URLSearchParams({ limit: String(limit), ...(cursor ? { page_token: cursor } : {}) });
-  const data = await request<{ items: DdbItem[]; next_token?: string | null }>('GET', `sources?${query}`);
+  const data = await request<{ items: RootItem[]; next_token?: string | null }>('GET', `sources?${query}`);
   return { sources: data.items.map(toSource), nextCursor: data.next_token ?? undefined };
 }
+
+export async function listChildren(url: string, cursor: string): Promise<ChildrenPage> {
+  const query = new URLSearchParams({ url, page_token: cursor });
+  const data = await request<{ items: DdbItem[]; next_token?: string | null }>('GET', `sources/children?${query}`);
+  return { children: data.items.map(toChild), nextCursor: data.next_token ?? undefined };
+}
+
+interface DeleteResponse {
+  operation_id: string;
+  status: DeleteStatus;
+  message?: string;
+  url?: string;
+  root_url?: string;
+  items?: {
+    url: string;
+    root_url?: string;
+    status: DeleteStatus;
+    message?: string;
+    existing_operation_id?: string;
+  }[];
+}
+
+const validDeleteStatus = (status: DeleteStatus) => ['queued', 'deleting', 'deleted', 'delete_failed'].includes(status);
+
+function deletionResponse(data: DeleteResponse): DeletionOperation {
+  if (typeof data.operation_id !== 'string' || !data.operation_id ||
+      !validDeleteStatus(data.status) ||
+      (data.items !== undefined && (!Array.isArray(data.items) || data.items.some((item) =>
+        !item || typeof item.url !== 'string' || !item.url || !validDeleteStatus(item.status))))) {
+    throw new Error('The server did not return a deletion status.');
+  }
+  return {
+    id: data.operation_id,
+    status: data.status,
+    message: data.message,
+    url: data.url,
+    rootUrl: data.root_url,
+    items: data.items?.map((item) => ({
+      url: item.url,
+      rootUrl: item.root_url,
+      status: item.status,
+      message: item.message,
+      existingOperationId: item.existing_operation_id,
+    })),
+  };
+}
+
+function deletionTarget({ url, rootUrl, addedAt }: DeleteTarget) {
+  return { url, ...(rootUrl ? { root_url: rootUrl } : {}), ...(addedAt ? { crawl_ts: addedAt } : {}) };
+}
+
+export const MAX_DELETE_ITEMS = 25;
+
+function deletionRequest(method: 'GET' | 'POST', path: string, timeout: number, body?: unknown) {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeout);
+  return request<DeleteResponse>(method, path, body, controller.signal)
+    .then(deletionResponse).finally(() => window.clearTimeout(timer));
+}
+
+export const deleteDocuments = (targets: DeleteTarget[], requestId: string) =>
+  deletionRequest('POST', 'sources/delete', 30_000, { items: targets.map(deletionTarget), request_id: requestId });
+
+export const getDeletionStatus = (id: string) =>
+  deletionRequest('GET', `sources/delete/status?${new URLSearchParams({ operation_id: id })}`, 10_000);
 
 /** POST /ingest: starts ingestion of all pending documents. Throws ApiError 409 if one is already running. */
 export const startIngest = () => request<{ executionArn: string }>('POST', 'ingest');
@@ -77,3 +180,20 @@ export interface IngestProgress {
 /** GET /ingest/progress: counts for the running ingestion, or null before it has written any. */
 export const getIngestProgress = async () =>
   (await request<{ running: boolean; progress: IngestProgress | null }>('GET', 'ingest/progress')).progress;
+
+/** Deepest crawl the scraper accepts. */
+export const MAX_CRAWL_DEPTH = 3;
+
+/** POST /crawl: starts a crawl from url. depth defaults to 1 on the server when omitted. */
+export const startCrawl = (url: string, depth?: number) =>
+  request<{ executionArn: string }>('POST', 'crawl', depth === undefined ? { url } : { url, depth });
+
+export type RetryResult =
+  | { executionArn: string; mode: 'retry'; items: number; remaining: number }
+  | { executionArn: string; mode: 'recrawl'; depth: number };
+
+/** POST /sources/retry: fetch the given failed children again, or, without items, retry every
+ * failed child of the source (re-crawling it at its depth if none failed). recrawl: re-crawl it at
+ * its depth regardless. 409 while it is crawling. */
+export const retrySource = (url: string, { items, recrawl }: { items?: string[]; recrawl?: boolean } = {}) =>
+  request<RetryResult>('POST', 'sources/retry', { url, ...(items ? { items } : {}), ...(recrawl ? { recrawl } : {}) });

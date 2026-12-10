@@ -56,6 +56,7 @@ RagChatbotStack(
     step_function_timeout_hours=int(config["step_function_timeout_hours"]),
     chunk_size=config["chunk_size"],
     overlap=config["overlap"],
+    scraper_prefix=config.get("scraper_prefix", "i2cc-scraper/"),
     docs_retrieved=int(config["docs_retrieved"]),
     docs_after_falloff=int(config["docs_after_falloff"]),
     conversation_history_turns=int(config["conversation_history_turns"]),

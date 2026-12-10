@@ -1,25 +1,17 @@
 """Admin API: its own REST API (RagChatbotAdminAPI) for sources added through the admin UI."""
 
-import hashlib
 import shutil
 
-from aws_cdk import BundlingOptions, CfnOutput, DockerVolume, Duration, RemovalPolicy
+from aws_cdk import BundlingOptions, Duration, RemovalPolicy
 from aws_cdk import aws_apigateway as apigw
 from aws_cdk import aws_cognito as cognito
 from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as _lambda
-from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_stepfunctions as sfn
 from constructs import Construct
 
 from .paths import PROJECT_ROOT
-
-# Prefixes the admin API may list and delete. Everything else in the bucket
-# (Confluence and Drive content) is out of its reach.
-ADMIN_PREFIXES = ("web/", "quarantine/web/")
-
-CLEANUP_WORKER_TIMEOUT = Duration.minutes(15)
 
 URL_FILE_NAME = "source_urls.yaml"
 SHARED_DIRECTORY = PROJECT_ROOT / "shared"
@@ -32,14 +24,10 @@ class AdminApi(Construct):
         construct_id: str,
         user_pool: cognito.IUserPool,
         allowed_origins: list[str],
-        input_assets_bucket: s3.IBucket,
-        processed_files_table: dynamodb.ITable,
         lock_table: dynamodb.ITable,
         run_table: dynamodb.ITable,
         ingestion_state_machine: sfn.IStateMachine,
-        opensearch_endpoint: str,
-        opensearch_index_name: str,
-        opensearch_collection_arn: str,
+        scraper_state_machine: sfn.IStateMachine,
         # Fixed name, to avoid circular references with other constructs
         function_name: str = None,
         **kwargs,
@@ -65,9 +53,18 @@ class AdminApi(Construct):
             projection_type=dynamodb.ProjectionType.INCLUDE,
             non_key_attributes=["title", "item_status", "item_type", "level"],
         )
+        deletions_table = dynamodb.Table(
+            self, "DeletionOperations",
+            partition_key=dynamodb.Attribute(name="operation_id", type=dynamodb.AttributeType.STRING),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            stream=dynamodb.StreamViewType.KEYS_ONLY,
+            time_to_live_attribute="expires_at",
+            removal_policy=RemovalPolicy.RETAIN,
+        )
         # Used to query all children items within a root
+        children_gsi_name = "sort_children_within_root"
         documents_table.add_global_secondary_index(
-            index_name="sort_children_within_root",
+            index_name=children_gsi_name,
             partition_key=dynamodb.Attribute(name="root_url", type=dynamodb.AttributeType.STRING),
             sort_key=dynamodb.Attribute(name="crawl_ts", type=dynamodb.AttributeType.STRING),
             projection_type=dynamodb.ProjectionType.INCLUDE,
@@ -91,29 +88,10 @@ class AdminApi(Construct):
             "DOCUMENTS_TABLE": documents_table.table_name,
             "LOCK_TABLE": lock_table.table_name,
             "RUN_TABLE": run_table.table_name,
-            "PROCESSED_FILES_TABLE": processed_files_table.table_name,
-            "BUCKET_NAME": input_assets_bucket.bucket_name,
+            "DELETIONS_TABLE": deletions_table.table_name,
             "STATE_MACHINE_ARN": ingestion_state_machine.state_machine_arn,
+            "SCRAPER_MACHINE_ARN": scraper_state_machine.state_machine_arn
         }
-
-        # Removes a source's content for rerun and delete, which can take longer than
-        # API Gateway's 29 seconds. Failures are recorded on the source row and retried
-        # from the UI, so Lambda's own retries are off.
-        worker = _lambda.Function(
-            self,
-            "AdminCleanupWorker",
-            runtime=_lambda.Runtime.PYTHON_3_13,
-            code=code,
-            handler="worker.lambda_handler",
-            timeout=CLEANUP_WORKER_TIMEOUT,
-            memory_size=512,
-            retry_attempts=0,
-            environment={
-                **common_env,
-                "OPENSEARCH_ENDPOINT": opensearch_endpoint,
-                "OPENSEARCH_INDEX": opensearch_index_name,
-            },
-        )
 
         function = _lambda.Function(
             self,
@@ -126,62 +104,33 @@ class AdminApi(Construct):
             memory_size=512,
             environment={
                 **common_env,
-                "STATE_MACHINE_ARN": ingestion_state_machine.state_machine_arn,
-                "CLEANUP_FUNCTION_NAME": worker.function_name,
-                # Past this, the cleanup worker is known to have stopped, so a source
-                # still marked busy counts as failed
-                "CLEANUP_TIMEOUT_MINUTES": str(int(CLEANUP_WORKER_TIMEOUT.to_minutes()) + 1),
                 "ROOT_QUERY_GSI_NAME": root_query_gsi_name,
+                "CHILDREN_GSI_NAME": children_gsi_name,
                 "ALLOWED_ORIGINS": ",".join(allowed_origins),
             },
         )
 
-        for fn in (function, worker):
-            documents_table.grant_read_write_data(fn)
-            # Listing under the admin prefixes: status of chunked videos, and cleanup
-            fn.add_to_role_policy(
-                iam.PolicyStatement(
-                    actions=["s3:ListBucket"],
-                    resources=[input_assets_bucket.bucket_arn],
-                    conditions={"StringLike": {"s3:prefix": [f"{p}*" for p in ADMIN_PREFIXES]}},
-                )
-            )
-
-        # API: read-only on ingest state, plus starting ingests and cleanups
         function.add_to_role_policy(
-            iam.PolicyStatement(
-                actions=["dynamodb:BatchGetItem", "dynamodb:GetItem"],
-                resources=[processed_files_table.table_arn],
-            )
+            iam.PolicyStatement(actions=["dynamodb:GetItem", "dynamodb:BatchGetItem", "dynamodb:Query",
+                                         "dynamodb:UpdateItem"],
+                                resources=[documents_table.table_arn, documents_table.table_arn + "/index/*"])
         )
+        function.add_to_role_policy(iam.PolicyStatement(actions=["dynamodb:GetItem", "dynamodb:PutItem"],
+                                                        resources=[deletions_table.table_arn]))
         function.add_to_role_policy(
             iam.PolicyStatement(
                 actions=["states:StartExecution", "states:ListExecutions"],
                 resources=[ingestion_state_machine.state_machine_arn],
             )
         )
+        function.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["states:StartExecution", "states:ListExecutions"],
+                resources=[scraper_state_machine.state_machine_arn],
+            )
+        )
         lock_table.grant_read_data(function)
         run_table.grant_read_data(function)
-        worker.grant_invoke(function)
-
-        # Worker: the deletes, limited to content under the admin prefixes
-        worker.add_to_role_policy(
-            iam.PolicyStatement(
-                actions=["dynamodb:BatchWriteItem", "dynamodb:DeleteItem"],
-                resources=[processed_files_table.table_arn],
-            )
-        )
-        worker.add_to_role_policy(
-            iam.PolicyStatement(
-                actions=["s3:DeleteObject"],
-                resources=[input_assets_bucket.arn_for_objects(f"{p}*") for p in ADMIN_PREFIXES],
-            )
-        )
-        # The collection's data access policy already grants the whole account,
-        # so the IAM permission is all the role needs
-        worker.add_to_role_policy(
-            iam.PolicyStatement(actions=["aoss:APIAccessAll"], resources=[opensearch_collection_arn])
-        )
 
         api = apigw.RestApi(
             self,
@@ -210,10 +159,17 @@ class AdminApi(Construct):
         ingest.add_method("POST", integration, **auth)
         ingest.add_resource("status").add_method("GET", integration, **auth)
         ingest.add_resource("progress").add_method("GET", integration, **auth)
-        api.root.add_resource("sources").add_method("GET", integration, **auth)
+        sources = api.root.add_resource("sources")
+        sources.add_method("GET", integration, **auth)
+        sources.add_resource("retry").add_method("POST", integration, **auth)
+        sources.add_resource("children").add_method("GET", integration, **auth)
+        deletion = sources.add_resource("delete")
+        deletion.add_method("POST", integration, **auth)
+        deletion.add_resource("status").add_method("GET", integration, **auth)
+        api.root.add_resource("crawl").add_method("POST", integration, **auth)
 
         self.api = api
         self.api_url = api.url
         self.documents_table = documents_table
         self.function = function
-        self.cleanup_worker = worker
+        self.deletions_table = deletions_table
