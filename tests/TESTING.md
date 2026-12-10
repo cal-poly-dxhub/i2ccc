@@ -54,8 +54,7 @@ assets for assertions only, so it needs no Docker builds, AWS credentials, or ne
 the actual deployment's bundling settings remain unchanged. It checks that the scraper
 uses the existing ingestion resources and that chat roles receive no scraper permissions.
 
-Python CI runs the scraper/CDK and collector tests, including the mocked AWS tests; live
-end-to-end tests remain opt-in.
+Run the offline suites with `python -m pytest tests --ignore=tests/e2e`.
 
 See [src/scraper/README.md](../src/scraper/README.md).
 
