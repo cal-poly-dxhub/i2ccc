@@ -377,18 +377,48 @@ def post_crawl(body):
 def test_crawl_starts_the_scraper(body, depth):
     with patch.object(handler, "sfn") as sfn, patch.object(handler, "ddb") as ddb:
         ddb.get_item.return_value = {}
-        sfn.start_execution.return_value = {"executionArn": CRAWL_ARN}
+
+        def start_execution(**kwargs):
+            ddb.update_item.assert_called_once()
+            write = ddb.update_item.call_args.kwargs
+            assert write["ConditionExpression"] == "attribute_not_exists(item_url)"
+            assert write["ExpressionAttributeValues"][":run_id"] == {"S": kwargs["name"]}
+            return {"executionArn": CRAWL_ARN}
+
+        sfn.start_execution.side_effect = start_execution
 
         resp = post_crawl(body)
 
     assert resp["statusCode"] == 202
-    assert json.loads(resp["body"])["executionArn"] == CRAWL_ARN
+    result = json.loads(resp["body"])
+    assert result["executionArn"] == CRAWL_ARN
+    assert result["source"]["item_url"] == {"S": "https://internet2.edu/a"}
+    assert result["source"]["item_status"] == {"S": "crawl_in_progress"}
+    assert result["source"]["crawl_depth"] == {"N": str(depth)}
     sfn.start_execution.assert_called_once()
     kwargs = sfn.start_execution.call_args.kwargs
     assert kwargs["stateMachineArn"] == handler.SCRAPER_MACHINE_ARN
     # Stripped, and depth always explicit
     assert json.loads(kwargs["input"]) == {"url": "https://internet2.edu/a", "depth": depth}
-    assert "name" not in kwargs  # Step Functions' generated UUID becomes the run ID
+
+
+@pytest.mark.parametrize("rejected", [True, False])
+def test_failed_start_of_a_new_crawl_only_marks_definite_rejections(rejected):
+    error = (ClientError({"Error": {"Code": "StateMachineDoesNotExist"},
+                          "ResponseMetadata": {"HTTPStatusCode": 400}}, "StartExecution")
+             if rejected else ConnectTimeoutError(endpoint_url="https://states.example"))
+    with patch.object(handler, "sfn") as sfn, patch.object(handler, "ddb") as ddb:
+        ddb.get_item.return_value = {}
+        sfn.start_execution.side_effect = error
+        resp = post_crawl({"url": "https://internet2.edu/a"})
+
+    assert resp["statusCode"] == (502 if rejected else 503)
+    assert ddb.update_item.call_count == (2 if rejected else 1)
+    if rejected:
+        write = ddb.update_item.call_args.kwargs
+        assert write["ConditionExpression"] == "run_id = :run AND item_status = :busy"
+        assert write["ExpressionAttributeValues"][":run"] == {"S": sfn.start_execution.call_args.kwargs["name"]}
+        assert write["ExpressionAttributeValues"][":failed"] == {"S": "crawl_failed"}
 
 
 @pytest.mark.parametrize("status", ["crawl_complete", "crawl_failed", "ingestion_complete"])

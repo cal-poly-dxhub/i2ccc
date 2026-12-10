@@ -163,7 +163,7 @@ def test_scraper_is_integrated_into_the_existing_stack(tmp_path, monkeypatch):
     })
     routes = {key: resource['Properties']['PathPart'] for key, resource in resources.items()
               if resource['Type'] == 'AWS::ApiGateway::Resource'}
-    for name, method in (('delete', 'POST'), ('status', 'GET'), ('children', 'GET')):
+    for name, method in (('delete', 'POST'), ('status', 'GET'), ('children', 'GET'), ('completions', 'GET')):
         assert any(resource['Properties'].get('AuthorizationType') == 'COGNITO_USER_POOLS'
                    and resource['Properties'].get('HttpMethod') == method
                    and routes.get(resource['Properties'].get('ResourceId', {}).get('Ref')) == name

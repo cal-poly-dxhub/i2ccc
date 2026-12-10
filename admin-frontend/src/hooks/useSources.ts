@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
 import * as api from '../services/api';
 import type { Child, Deletion, Source, SourceStatus, SourcesPage } from '../types';
 import { useDeletion } from './useDeletion';
@@ -22,8 +22,8 @@ export interface RetryOptions {
 const ACTIVE_POLL_MS = 5_000;
 const IDLE_POLL_MS = 30_000;
 const STATUS_RETRY_MS = 2_000;
+const FIRST_PAGE_INDEX_GRACE_MS = 60_000;
 export const SUCCESS_NOTICE_MS = 5_000;
-const BUSY_STATUSES: SourceStatus[] = ['crawl_in_progress', 'ingestion_started'];
 const FAILED_CHILD: Child['status'][] = ['crawl_failed', 'ingestion_failed'];
 const CHILD_PAGES_KEY = 'i2-child-pages';
 const EMPTY_SOURCES: Source[] = [];
@@ -58,9 +58,12 @@ export function useSources(enabled: boolean) {
   const [ingestRunning, setIngestRunning] = useState<boolean | null>(null);
   const [progress, setProgress] = useState<api.IngestProgress | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [completions, setCompletions] = useState<Notice[]>([]);
+  const completion = completions[0];
   const [childLoad, setChildLoad] = useState<Record<string, 'loading' | 'error'>>({});
   const [wantedChildPages] = useState(restoreChildPages);
   const lastData = useRef<SourcesPage | null>(null);
+  const submittedSources = useRef(new Map<string, { source: Source; expiresAt: number }>());
   // Each listed source's status at the last poll, to spot a crawl finishing
   const lastStatus = useRef<Map<string, SourceStatus>>(new Map());
   const latestRequest = useRef(0);
@@ -71,10 +74,7 @@ export function useSources(enabled: boolean) {
 
   const applyRunning = useCallback((running: boolean, lastRunStatus?: string) => {
     if (wasRunning.current === true && !running) {
-      // Only report an outcome the server actually stated
-      if (lastRunStatus === 'SUCCEEDED') {
-        setNotice({ text: 'Ingestion finished.', tone: 'success' });
-      } else if (lastRunStatus && lastRunStatus !== 'RUNNING') {
+      if (lastRunStatus && lastRunStatus !== 'SUCCEEDED' && lastRunStatus !== 'RUNNING') {
         setNotice({ text: 'Ingestion failed.', tone: 'error' });
       }
     }
@@ -139,6 +139,14 @@ export function useSources(enabled: boolean) {
         return current;
       }));
       if (requestId !== latestRequest.current) return;
+      if (page === 0 && submittedSources.current.size) {
+        const listed = new Set(sources.map((source) => source.id));
+        const now = Date.now();
+        for (const [id, { expiresAt }] of submittedSources.current) {
+          if (listed.has(id) || now >= expiresAt) submittedSources.current.delete(id);
+        }
+        sources.unshift(...Array.from(submittedSources.current.values(), ({ source }) => source).reverse());
+      }
       const next = { ...result, sources };
       lastData.current = next;
       setData(next);
@@ -152,6 +160,7 @@ export function useSources(enabled: boolean) {
   }, [cursors, page, pageSize, checkStatus, wantedChildPages]);
 
   const deletion = useDeletion(enabled, data?.sources ?? EMPTY_SOURCES, setNotice, refresh);
+  const refreshAfterCompletion = useEffectEvent(() => { void refresh(); });
 
   const loadMoreChildren = useCallback((source: Source) => {
     if (!source.childrenNextCursor || childLoad[source.id] === 'loading') return;
@@ -178,8 +187,40 @@ export function useSources(enabled: boolean) {
     return () => window.clearInterval(id);
   }, [enabled, ingestRunning, checkStatus]);
 
+  useEffect(() => {
+    if (!enabled) return;
+    const controller = new AbortController();
+    let cursor: string | undefined;
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const result = await api.getIngestionCompletions(cursor, controller.signal);
+        if (controller.signal.aborted) return;
+        const previousCursor = BigInt(cursor ?? '0');
+        cursor = result.cursor;
+        const notices: Notice[] = result.events.filter((event) => BigInt(event.id) > previousCursor).map(
+          (event) => ({ text: `Ingestion completed for ${event.title}.`, tone: 'success' }),
+        );
+        if (notices.length) {
+          setCompletions((previous) => [...previous, ...notices]);
+          refreshAfterCompletion();
+        }
+        timer = window.setTimeout(poll, result.has_more ? 0 : ACTIVE_POLL_MS);
+      } catch {
+        if (!controller.signal.aborted) timer = window.setTimeout(poll, ACTIVE_POLL_MS);
+      }
+    };
+    void poll();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      setCompletions([]);
+    };
+  }, [enabled]);
+
   const active =
-    ingestRunning || deletion.pendingCount > 0 || (data?.sources.some((s) => BUSY_STATUSES.includes(s.status)) ?? false);
+    ingestRunning || deletion.pendingCount > 0 ||
+    (data?.sources.some((s) => s.status === 'crawl_in_progress' || s.ingestionStatus === 'in_progress') ?? false);
   useEffect(() => {
     if (!enabled) return;
     const id = window.setInterval(() => { void refresh(true); }, active ? ACTIVE_POLL_MS : IDLE_POLL_MS);
@@ -240,11 +281,28 @@ export function useSources(enabled: boolean) {
   /** Start a crawl from url. Throws if the server refuses, so the caller can keep its form open. */
   const startCrawl = useCallback(
     async (url: string, depth?: number) => {
-      await api.startCrawl(url, depth);
+      const { source } = await api.startCrawl(url, depth).catch((error: unknown) => {
+        void refresh();
+        throw error;
+      });
       setNotice({ text: `Crawl submitted for ${url}${depth === undefined ? '' : ` (depth ${depth})`}.`, tone: 'success' });
-      refresh();
+      if (!source) {
+        void refresh();
+        return;
+      }
+      submittedSources.current.set(source.id, { source, expiresAt: Date.now() + FIRST_PAGE_INDEX_GRACE_MS });
+      latestRequest.current++;
+      const current = page === 0 ? lastData.current : null;
+      const next = {
+        ...current,
+        sources: [source, ...(current?.sources ?? []).filter((item) => item.id !== source.id)],
+      };
+      lastData.current = next;
+      setData(next);
+      setCursors([undefined]);
+      setPage(0);
     },
-    [refresh],
+    [page, refresh],
   );
 
   /** Retry the given failed children of a source, or, without items, the whole source. */
@@ -283,12 +341,18 @@ export function useSources(enabled: boolean) {
     [refresh],
   );
 
-  const dismissNotice = useCallback(() => setNotice(null), []);
+  const dismissNotice = useCallback(() => {
+    if (completion) {
+      setCompletions((previous) => previous[0] === completion ? previous.slice(1) : previous);
+    } else {
+      setNotice(null);
+    }
+  }, [completion]);
 
   return {
     sources: deletion.displayed,
     loaded: data !== null,
-    notice,
+    notice: completion ?? notice,
     dismissNotice,
     ingestRunning,
     progress,

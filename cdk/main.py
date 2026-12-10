@@ -168,6 +168,7 @@ class RagChatbotStack(Stack):
             run_table=ingest_stack.run_table,
             ingestion_state_machine=ingest_stack.state_machine,
             scraper_state_machine=scraper_state_machine,
+            ingestion_status_table=ingest_stack.status_table,
             source_scoped_deletion=source_scoped_deletion,
             function_name=admin_function_name,
         )
