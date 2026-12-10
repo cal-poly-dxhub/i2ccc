@@ -26,12 +26,16 @@ def test_rebuild_completion_requires_a_full_ingestion_for_the_deployed_generatio
     monkeypatch.setattr(creator, 'complete_rebuild', lambda _, target, previous: finished.append((target, previous)))
     monkeypatch.setattr(sys, 'argv', ['os_index_creator.py', '--complete-rebuild', 'previous', 'run-arn'])
 
-    with pytest.raises(RuntimeError, match='every routed file'):
+    with pytest.raises(RuntimeError, match=f"search_index='previous', expected deployed index '{index}'"):
         creator.main()
     run.update(search_index=index, completed=1, failed=1)
-    with pytest.raises(RuntimeError, match='every routed file'):
+    with pytest.raises(RuntimeError, match='total=2, completed=1, failed=1'):
         creator.main()
 
+    del run['total']
+    with pytest.raises(RuntimeError, match='no routed-file total'):
+        creator.main()
+    run['total'] = 2
     run.update(completed=2, failed=0)
     with pytest.raises(RuntimeError, match='source inventory'):
         creator.main()
@@ -40,5 +44,10 @@ def test_rebuild_completion_requires_a_full_ingestion_for_the_deployed_generatio
     run['source_coverage'] = json.dumps({
         'complete': True, 'expected': 2, 'covered': 1, 'failed': 0, 'excluded': {'restricted_drive': 1},
     })
+    creator.main()
+    assert finished == [(index, 'previous')]
+
+    monkeypatch.setattr(sys, 'argv', ['os_index_creator.py', '--check-rebuild-run', 'run-arn'])
+    monkeypatch.setattr(creator, 'search_client', lambda _: pytest.fail('read-only check opened OpenSearch'))
     creator.main()
     assert finished == [(index, 'previous')]

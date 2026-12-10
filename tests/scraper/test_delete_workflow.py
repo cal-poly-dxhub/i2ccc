@@ -524,6 +524,39 @@ def test_live_writer_survives_closed_scraper_run_and_late_invocations_are_refuse
             pytest.fail('a closed crawl must never reopen')
 
 
+@pytest.mark.parametrize('deletion_started', [False, True])
+def test_ingest_writer_rechecks_deletion_lock_after_transaction_conflict(workflow, monkeypatch, deletion_started):
+    from src.ingest import writer_gate
+
+    _, _, ddb, _ = workflow
+    transact = ddb.transact_write_items
+    conflict = ddb.exceptions.TransactionCanceledException(
+        {'Error': {'Code': 'TransactionCanceledException'},
+         'CancellationReasons': [{'Code': 'TransactionConflict'}, {'Code': 'None'}]}, 'TransactWriteItems')
+    attempts = 0
+
+    def admit(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            if deletion_started:
+                ddb.put_item(TableName='locks', Item={'PK': {'S': 'ingest-lock'}, 'delete_owner': {'S': 'worker'},
+                                                      'expires_at': {'N': str(int(time.time()) + 60)}})
+            raise conflict
+        return transact(**kwargs)
+
+    monkeypatch.setattr(writer_gate.boto3, 'client', lambda _: ddb)
+    monkeypatch.setattr(ddb, 'transact_write_items', admit)
+    if deletion_started:
+        with pytest.raises(ddb.exceptions.TransactionCanceledException):
+            with writer_gate.writer(60):
+                pytest.fail('ingestion started during deletion')
+    else:
+        with writer_gate.writer(60):
+            assert any(row['PK']['S'].startswith('writer#ingest#') for row in ddb.scan(TableName='locks')['Items'])
+    assert attempts == 2
+
+
 def test_writer_admissions_are_fenced_until_the_delete_lease_expires(workflow, monkeypatch):
     _, _, ddb, _ = workflow
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'src' / 'ingest'))
