@@ -5,12 +5,15 @@ import shutil
 from pathlib import Path
 from typing import Iterator, Optional
 
+import requests
+
 from ..captions import clean_vtt_file
-from ..fileio import CHUNK_SIZE
+from ..fileio import CHUNK_SIZE, write_atomically
+from ..netguard import GuardedAdapter
 from ..scraper import timeout_of
 from .commit import (Downloaded, _is_current, _key_for, add_captions, captions_due,
                      fetch_versioned)
-from .errors import DownloadError, Reason, TransientError
+from .errors import DeadlineExceeded, DownloadError, Reason, TransientError
 from .models import Context, DownloadResult, Source
 from ..url_classifier import YOUTUBE
 
@@ -26,11 +29,8 @@ def fetch_youtube(source: Source, ctx: Context) -> DownloadResult:
     it was stored at another quality (or with Options.force) -- published videos don't
     change. See _youtube_format() for which file is picked.
 
-    yt-dlp picks the format and saves the captions; a single-file format is then streamed
-    straight into the store (no local copy of the video). One that needs ffmpeg to merge
-    separate video and audio streams is downloaded by yt-dlp into the work directory."""
-    import yt_dlp  # imported here so the rest works without yt-dlp installed
-
+    yt-dlp picks the format. Single-file media streams directly into the store. Local runs with
+    address guarding disabled can also use yt-dlp's downloaders for other formats."""
     opts = ctx.options
     key = _key_for(YOUTUBE, source.url)
     video_url = _watch_url(key)
@@ -41,19 +41,19 @@ def fetch_youtube(source: Source, ctx: Context) -> DownloadResult:
         return _recheck_captions(source, ctx, previous)
 
     def download(work: Path) -> Downloaded:
+        guarded = ctx.config.block_private_addresses
         fmt = _youtube_format(int(opts.max_height), opts.audio_only,
-                              bool(shutil.which('ffmpeg')))
+                              not guarded and bool(shutil.which('ffmpeg')))
+        options = _ydl_options(ctx, work, fmt)
         ctx.downloading()
-        try:
-            with yt_dlp.YoutubeDL({**_ydl_options(ctx, work, fmt), 'skip_download': True}) as ydl:
-                info = ydl.extract_info(video_url, download=True)  # picks format, saves captions
-            chosen = _streamable(info)
-            if chosen is None:
-                with yt_dlp.YoutubeDL(_ydl_options(ctx, work, fmt)) as ydl:
-                    info = ydl.extract_info(video_url, download=True)
-        except yt_dlp.utils.DownloadError as exc:
-            raise _youtube_error(exc) from exc
-
+        info = _extract(ctx, video_url, options, skip_download=True)
+        chosen = _streamable(info)
+        if chosen is None:
+            if guarded:
+                raise DownloadError('No single HTTP(S) media file is available for this video',
+                                    Reason.NOT_DOWNLOADABLE)
+            info = _extract(ctx, video_url, options)
+        captions = _subtitle_files(ctx, info, work)
         if chosen is not None:
             ext = re.sub(r'[^a-z0-9]', '', str(chosen.get('ext') or 'mp4').lower()) or 'mp4'
             video = ctx.store.stage(ctx.guard(_ranged_chunks(
@@ -65,9 +65,8 @@ def fetch_youtube(source: Source, ctx: Context) -> DownloadResult:
             if not downloads or not downloads[0].exists():
                 raise DownloadError(f'yt-dlp saved no file for {source.url}')
             files = [('.' + downloads[0].suffix.lstrip('.').lower(), downloads[0])]
-        files += _subtitle_files(info)
         content_type = 'audio/mp4' if opts.audio_only else 'video/mp4'
-        return Downloaded(files, info.get('title', ''), content_type)
+        return Downloaded(files + captions, info.get('title', ''), content_type)
 
     return fetch_versioned(ctx, source, YOUTUBE, key, previous, download, version)
 
@@ -75,8 +74,9 @@ def fetch_youtube(source: Source, ctx: Context) -> DownloadResult:
 def _streamable(info: dict) -> Optional[dict]:
     """The format yt-dlp chose, if it is one file served over plain HTTP(S) -- not separate
     video and audio streams to merge, nor a segmented stream (HLS/DASH)."""
-    chosen = (info.get('requested_downloads') or [{}])[0]
-    if chosen.get('requested_formats') or chosen.get('protocol') not in ('http', 'https'):
+    chosen = (info.get('requested_downloads') or [info])[0]
+    if (chosen.get('requested_formats') or chosen.get('fragments')
+            or chosen.get('protocol') not in ('http', 'https')):
         return None
     return chosen if chosen.get('url') else None
 
@@ -133,23 +133,89 @@ def _ydl_options(ctx: Context, work: Path, fmt: Optional[str]) -> dict:
     }
     if fmt:
         options['format'] = fmt
-    runtime = _js_runtime()
-    if runtime:
-        options['js_runtimes'] = {runtime: {}}  # YouTube needs JavaScript for formats
+    if not ctx.config.block_private_addresses and (runtime := _js_runtime()):
+        options['js_runtimes'] = {runtime: {}}
     return options
 
 
-def _subtitle_files(info: dict) -> list[tuple[str, Path]]:
-    """(suffix, path) for each caption file yt-dlp saved for the video described by info.
-    YouTube's automatic captions repeat every line three times (captions.py); each file is
-    cleaned here, before it's stored, so nothing downstream sees the repeats."""
+def _extract(ctx: Context, url: str, options: dict, *, skip_download: bool = False) -> dict:
+    import yt_dlp
+
+    guarded = ctx.config.block_private_addresses
+    factory = yt_dlp.YoutubeDL
+    if guarded:
+        factory = _guarded_youtube_dl(factory)
+        options = {
+            **options,
+            'allowed_extractors': ['youtube'],
+            'extract_flat': True,
+            'proxy': '',
+            'js_runtimes': {'deno': {}} if shutil.which('deno') else {},
+            'remote_components': [],
+        }
+        if fmt := options.get('format'):
+            options['format'] = f"({fmt})[protocol~='^https?$']"
+        else:
+            options.update(format='best', ignore_no_formats_error=True)
+    elif skip_download:
+        options = {**options, 'skip_download': True}
+    try:
+        with factory(options) as ydl:
+            return ydl.extract_info(url, download=not guarded)
+    except yt_dlp.utils.DownloadError as exc:
+        raise _youtube_error(exc) from exc
+
+
+def _guarded_youtube_dl(base):
+    try:
+        from yt_dlp.networking._requests import RequestsRH
+    except ImportError as exc:
+        raise DownloadError('Guarded YouTube extraction requires the yt-dlp Requests handler') from exc
+
+    class GuardedRequestsRH(RequestsRH):
+        def _create_instance(self, cookiejar, legacy_ssl_support=None):
+            session = super()._create_instance(cookiejar, legacy_ssl_support)
+            adapter = GuardedAdapter()
+            session.mount('http://', adapter)
+            session.mount('https://', adapter)
+            return session
+
+    class GuardedYoutubeDL(base):
+        def build_request_director(self, handlers, preferences=None):
+            return super().build_request_director([GuardedRequestsRH])
+
+    return GuardedYoutubeDL
+
+
+def _subtitle_files(ctx: Context, info: dict, work: Path) -> list[tuple[str, Path]]:
     files = []
     for lang, sub in (info.get('requested_subtitles') or {}).items():
-        if sub.get('filepath') and Path(sub['filepath']).exists():
-            lang = re.sub(r'[^a-z0-9]', '', lang.lower())[:10] or 'en'
-            clean_vtt_file(Path(sub['filepath']))
-            files.append((f'.{lang}.vtt', Path(sub['filepath'])))
+        lang = re.sub(r'[^a-z0-9]', '', lang.lower())[:10] or 'en'
+        if ctx.config.block_private_addresses:
+            path = _download_subtitle(ctx, info, sub, work / f'video.{lang}.vtt')
+        else:
+            path = Path(sub['filepath']) if sub.get('filepath') else None
+        if path is not None and path.exists():
+            clean_vtt_file(path)
+            files.append((f'.{lang}.vtt', path))
     return files
+
+
+def _download_subtitle(ctx: Context, info: dict, sub: dict, path: Path) -> Optional[Path]:
+    if sub.get('ext') != 'vtt':
+        return None
+    if isinstance(data := sub.get('data'), str):
+        path.write_text(data, encoding='utf-8')
+        return path
+    url = sub.get('url') or ''
+    if not url.startswith(('http://', 'https://')) or sub.get('protocol') not in (None, 'http', 'https'):
+        return None
+    headers = sub.get('http_headers') or info.get('http_headers')
+    with ctx.session.get(url, headers=headers, stream=True,
+                         timeout=timeout_of(ctx.session)) as response:
+        response.raise_for_status()
+        write_atomically(path, ctx.guard(response.iter_content(CHUNK_SIZE)))
+    return path
 
 
 def _recheck_captions(source: Source, ctx: Context, previous) -> DownloadResult:
@@ -158,19 +224,18 @@ def _recheck_captions(source: Source, ctx: Context, previous) -> DownloadResult:
     failure here is logged, not an error (the video itself is stored and fine), and counts as
     a check, so a rate-limited or private video is tried once per Config.caption_recheck_hours
     rather than on every run."""
-    import yt_dlp
-
     with ctx.work_dir() as work:
-        options = {**_ydl_options(ctx, work, None), 'skip_download': True,
+        options = {**_ydl_options(ctx, work, None),
                    'writesubtitles': True, 'writeautomaticsub': True}
         try:
-            with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(_watch_url(previous.key), download=True)
-        except yt_dlp.utils.DownloadError as exc:
-            log.warning('Could not re-check captions for %s: %s', source.url,
-                        _youtube_error(exc))
-            return add_captions(ctx, source, previous, [])
-        return add_captions(ctx, source, previous, _subtitle_files(info))
+            info = _extract(ctx, _watch_url(previous.key), options, skip_download=True)
+            files = _subtitle_files(ctx, info, work)
+        except DeadlineExceeded:
+            raise
+        except (DownloadError, TransientError, requests.RequestException) as exc:
+            log.warning('Could not re-check captions for %s: %s', source.url, exc)
+            files = []
+        return add_captions(ctx, source, previous, files)
 
 
 def _youtube_format(max_height: int, audio_only: bool, have_ffmpeg: bool) -> str:
@@ -201,6 +266,8 @@ def _youtube_error(exc: Exception) -> 'DownloadError | TransientError':
     if any(s in lower for s in ('video unavailable', 'has been removed', 'does not exist',
                                 'http error 404')):
         return DownloadError(message, Reason.NOT_FOUND)
+    if 'requested format is not available' in lower:
+        return DownloadError(message, Reason.NOT_DOWNLOADABLE)
     if any(s in lower for s in ('http error 429', 'http error 5', 'timed out',
                                 'connection reset', 'temporary failure')):
         return TransientError(message)

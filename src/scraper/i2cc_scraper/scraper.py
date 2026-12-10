@@ -563,6 +563,8 @@ def new_session(config: Optional[Config] = None,
                          retry_after_max=config.retry_after_max, time_left=time_left)
     session = requests.Session()
     adapter_class = GuardedAdapter if config.block_private_addresses else HTTPAdapter
+    if config.block_private_addresses:
+        session.trust_env = False
     adapter = adapter_class(max_retries=retry)
     session.mount('http://', adapter)
     session.mount('https://', adapter)
