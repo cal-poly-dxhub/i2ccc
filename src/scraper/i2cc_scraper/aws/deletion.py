@@ -293,7 +293,7 @@ def document_deletion_steps(
     inventory: set[str] | None = None, branch_alias_keys: frozenset[str] = frozenset(),
     history_rebuilt: bool | None = None,
     checkpoint: Callable[[Target], None] = lambda _: None,
-    before_delete: Callable[[], None] = lambda: None,
+    before_delete: Callable[[Target | None], None] = lambda _: None,
 ) -> Generator[SearchWait, None, DeletionResult]:
     """Remove a fenced document, yielding each wait required to verify search visibility."""
     if not store.prefix or not invalidator.table or invalidator.opensearch is None or not invalidator.index:
@@ -329,7 +329,7 @@ def document_deletion_steps(
         if paths is not None:
             query = identity_query((file_id(name) for name in target.names), store_key=target.key, paths=paths)
             if not journal and _tracked_since_creation(row, target) and len(keys) == 1:
-                before_delete()
+                before_delete(target)
                 acknowledged = invalidator.submit_visible(query, check=check)
                 first_empty = not acknowledged
             else:
@@ -342,11 +342,11 @@ def document_deletion_steps(
     if journal and not history_rebuilt:
         _require_index_history(row, target)
     if target is None:
-        before_delete()
+        before_delete(None)
         return DeletionResult(None, first_empty)
 
     checkpoint(target)
-    before_delete()
+    before_delete(target)
     if journal:
         while (outcome := invalidator.reconcile_writes(target.key, check=check)) is not Reconciliation.VERIFIED:
             if outcome is Reconciliation.NEEDS_REPAIR:

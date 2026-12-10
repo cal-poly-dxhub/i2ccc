@@ -16,6 +16,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from ..downloader.commit import store_keys_for_url
 from .deletion import DeletionConflict, DeletionNeedsRepair, document_deletion_steps, processed_prefixes
+from .documents import INGESTION_CONTENT_REVISION, INGESTION_REVISION, ROOT
 from .invalidate import VISIBILITY_DELAY, IngestInvalidator, opensearch_client, wait_for_visibility
 from .s3store import S3Store, read_json, write_json
 from .deletion_gate import (ITEM_PREFIX, ROUTE_LIFETIME, WRITER_PREFIX, DeletionInProgress, WriteScope,
@@ -190,6 +191,12 @@ class StorageLease:
     @property
     def cutoff_fields(self):
         return CUTOFF_FIELDS if self.branch else CUTOFF_FIELDS[:1]
+
+
+@dataclass
+class WriterCheck:
+    lease: StorageLease
+    after_routing: bool
 
 
 @dataclass
@@ -573,9 +580,10 @@ class DeleteWorker:
             self.ddb.transact_write_items(TransactItems=[{'Update': hold}, *updates])
             lease.armed.update(batch)
 
-    def active_conflicts(self, lease):
+    def active_conflicts(self, leases: list[StorageLease], context) -> list[bool]:
         now = int(self.clock())
-        subject = lease.key['PK']['S']
+        subjects = {lease.key['PK']['S']: lease for lease in leases}
+        conflicting = set()
         pages = self.ddb.get_paginator('scan').paginate(
             TableName=self.locks, ConsistentRead=True,
             ProjectionExpression='PK, writer_subjects, writer_ancestors, writer_identities, '
@@ -585,23 +593,28 @@ class DeleteWorker:
             ExpressionAttributeValues={':writer': string(WRITER_PREFIX), ':item': string(ITEM_PREFIX), ':now': number(now)},
         )
         for page in pages:
-            lease.check()
+            self.check_time(context)
             for entry in page.get('Items', ()):
                 if entry['PK']['S'].startswith(ITEM_PREFIX):
-                    if lease.branch and subject in entry.get('delete_ancestors', {}).get('SS', ()):
-                        return True
+                    ancestors = entry.get('delete_ancestors', {}).get('SS', ())
+                    conflicting.update(
+                        subject for subject in ancestors if subject in subjects and subjects[subject].branch
+                    )
                     continue
-                if subject in entry.get('writer_subjects', {}).get('SS', ()):
-                    return True
-                if lease.branch and subject in entry.get('writer_ancestors', {}).get('SS', ()):
-                    return True
+                writer_subjects = set(entry.get('writer_subjects', {}).get('SS', ()))
+                writer_ancestors = set(entry.get('writer_ancestors', {}).get('SS', ()))
                 identities = set(entry.get('writer_identities', {}).get('SS', ()))
-                if lease.branch:
-                    identities.update(entry.get('writer_ancestor_identities', {}).get('SS', ()))
                 identities.update(identity_ids(store_keys=entry.get('source_keys', {}).get('SS', ())))
-                if not lease.routes.keys().isdisjoint(identities):
-                    return True
-        return False
+                ancestor_identities = entry.get('writer_ancestor_identities', {}).get('SS', ())
+                conflicting.update(
+                    subject for subject, lease in subjects.items()
+                    if subject in writer_subjects or not lease.routes.keys().isdisjoint(identities)
+                    or (lease.branch and (subject in writer_ancestors
+                                         or not lease.routes.keys().isdisjoint(ancestor_identities)))
+                )
+            if len(conflicting) == len(subjects):
+                break
+        return [lease.key['PK']['S'] in conflicting for lease in leases]
 
     def run(self, operation_id, context):
         self.run_many((operation_id,), context)
@@ -761,17 +774,26 @@ class DeleteWorker:
         try:
             while pending:
                 waiting, prepared = [], []
-                for ready_at, steps in pending:
-                    if ready_at <= self.monotonic():
-                        ready_at = next(steps, None)
-                    if isinstance(ready_at, Member):
-                        prepared.append((ready_at, steps))
-                    elif ready_at is not None:
-                        waiting.append((ready_at, steps))
+                writer_checks = defaultdict(list)
+                for request, steps in pending:
+                    if isinstance(request, (int, float)) and request <= self.monotonic():
+                        request = next(steps, None)
+                    if isinstance(request, WriterCheck):
+                        writer_checks[request.after_routing].append((request.lease, steps))
+                    elif isinstance(request, Member):
+                        prepared.append((request, steps))
+                    elif request is not None:
+                        waiting.append((request, steps))
+                for checks in writer_checks.values():
+                    waiting.extend(self._resume_after_scan(
+                        checks, lambda leases: self.active_conflicts(leases, context),
+                    ))
                 if prepared:
-                    waiting.extend(self._resume_prepared(prepared, context))
+                    waiting.extend(self._resume_after_scan(
+                        prepared, lambda members: self._selection_inventories(members, context),
+                    ))
                 pending = waiting
-                if pending:
+                if pending and all(isinstance(request, (int, float)) for request, _ in pending):
                     yield min(ready_at for ready_at, _ in pending)
         finally:
             for _, steps in pending:
@@ -781,30 +803,34 @@ class DeleteWorker:
         if operation.group:
             self.finalize_group(operation.key, self.read(self.operations, operation.key))
 
-    def _resume_prepared(self, prepared, context):
-        def check():
-            self.check_time(context)
-
-        members = [member for member, _ in prepared]
+    @staticmethod
+    def _resume_after_scan(pending, scan):
         try:
-            rows = self._selection_rows(members, check)
-            processed = self.processed_inventory(members, check)
-            history_rebuilt = self.invalidator.index_history_rebuilt(check=check)
+            results = scan([target for target, _ in pending])
         except WorkerTimeExhausted:
             raise
         except Exception as exc:
-            for _, steps in prepared:
+            for _, steps in pending:
                 try:
                     steps.throw(exc)
                 except StopIteration:
                     pass
             return
-        for member, steps in prepared:
+        for (_, steps), result in zip(pending, results, strict=True):
             try:
-                ready_at = steps.send(SelectionInventory(rows[member.url], processed, history_rebuilt))
+                request = steps.send(result)
             except StopIteration:
                 continue
-            yield ready_at, steps
+            yield request, steps
+
+    def _selection_inventories(self, members, context):
+        def check():
+            self.check_time(context)
+
+        rows = self._selection_rows(members, check)
+        processed = self.processed_inventory(members, check)
+        history_rebuilt = self.invalidator.index_history_rebuilt(check=check)
+        return [SelectionInventory(rows[member.url], processed, history_rebuilt) for member in members]
 
     def _selection_rows(self, members, check):
         selected = {member.url: {} for member in members}
@@ -829,9 +855,7 @@ class DeleteWorker:
         try:
             with self.storage_lease(operation, member, context, deadline) as lease:
                 try:
-                    plan, removed = yield from self._wait_under_lease(
-                        lease, self.fence_selection(operation, member, lease),
-                    )
+                    plan, removed = yield from self.fence_selection(operation, member, lease)
                     shared = None
                     if operation.group:
                         shared = yield member
@@ -872,13 +896,19 @@ class DeleteWorker:
         except self.ddb.exceptions.ConditionalCheckFailedException:
             pass
 
-    def drain_writers(self, lease):
+    def drain_writers(self, lease, *, after_routing=False):
         until = self.monotonic() + WRITER_DRAIN_SECONDS
-        while self.active_conflicts(lease):
+        request = WriterCheck(lease, after_routing)
+        while True:
+            conflicting = yield request
+            lease.check()
+            if not conflicting:
+                return
             now = self.monotonic()
             if now >= until:
                 raise StorageLeaseBusy('This item has a write or deletion in progress. Retrying when it finishes.')
             yield min(until, now + WRITER_POLL_SECONDS)
+            lease.check()
 
     def fence_selection(self, operation, member, lease):
         yield from self.drain_writers(lease)
@@ -899,7 +929,7 @@ class DeleteWorker:
         self.route_targets(lease, identities)
         # A write admitted before routing can touch the subject through another URL,
         # through an ancestor that moved, or through a shared storage key.
-        yield from self.drain_writers(lease)
+        yield from self.drain_writers(lease, after_routing=True)
 
         lease.visibility_deadline = self.monotonic() + VISIBILITY_DELAY
         return plan, removed
@@ -1025,7 +1055,7 @@ class DeleteWorker:
                 self.complete(operation.key, member, lease.key, lease.owner, empty)
             if alias:
                 work.rows.pop(member.url)
-        except WorkerTimeExhausted:
+        except (WorkerTimeExhausted, StorageLeaseBusy):
             raise
         except Exception as exc:
             message = self.error_message(exc, operation.id)
@@ -1047,12 +1077,20 @@ class DeleteWorker:
                     raise DeletionConflict(STORAGE_CHANGED_MESSAGE)
                 row = {**row, 'store_key': key, 'index_journal_since_creation': True}
 
-        def before_delete():
+        cleanup_prepared = False
+
+        def before_delete(target):
+            nonlocal cleanup_prepared
             current = self._member_row(operation, member, lease, descendant=descendants)
             identities = self.routes_for_row(row)
             if self.routes_for_row(current) != identities:
                 raise DeletionConflict(STORAGE_CHANGED_MESSAGE)
             self.arm_cutoff(lease, identities)
+            if target is not None and not cleanup_prepared:
+                # Physical cleanup can change searchable content before a row is removed.
+                self.transact_with_root_revision(lease.key, lease.owner, current.get('root_url') or member.url)
+                self.invalidator.invalidate_processed_success(target.processed, check=lease.check)
+                cleanup_prepared = True
 
         steps = document_deletion_steps(
             self.store, self.invalidator, row, other_rows=work.rows.values(), check=lease.check,
@@ -1110,6 +1148,38 @@ class DeleteWorker:
         return condition_check(self.locks, lock_key, 'delete_owner = :owner AND delete_until > :now',
                                {':owner': string(owner), ':now': number(self.clock())})
 
+    def transact_with_root_revision(self, lock_key, owner, root_url, *actions):
+        """Record a source change under the lease, retrying writes to a shared root."""
+        if not root_url:
+            self.ddb.transact_write_items(TransactItems=[self.lock_condition(lock_key, owner), *actions])
+            return
+        key = {'item_url': string(root_url)}
+        values = {':root': string(ROOT)}
+        revise = {'Update': {'TableName': self.documents, 'Key': key, 'ConditionExpression': 'list_key = :root',
+                             'UpdateExpression': f'SET {INGESTION_REVISION} = :revision, '
+                                                 f'{INGESTION_CONTENT_REVISION} = :revision',
+                             'ExpressionAttributeValues': {**values, ':revision': string(uuid.uuid4().hex)}}}
+        missing = condition_check(self.documents, key, 'attribute_not_exists(list_key) OR list_key <> :root', values)
+        root_action = revise
+        for attempt in range(6):
+            transaction = [self.lock_condition(lock_key, owner), *actions, root_action]
+            try:
+                self.ddb.transact_write_items(TransactItems=transaction)
+                return
+            except self.ddb.exceptions.TransactionCanceledException as exc:
+                reasons = [reason.get('Code') for reason in exc.response.get('CancellationReasons', [])]
+                retryable = {None, 'None', 'TransactionConflict'}
+                if len(reasons) == len(transaction) and reasons[-1] == 'ConditionalCheckFailed' and (
+                    set(reasons[:-1]) <= retryable
+                ):
+                    # An orphan can be removed without creating a replacement root.
+                    root_action = missing if root_action is revise else revise
+                elif not reasons or set(reasons) - retryable:
+                    raise
+                if attempt == 5:
+                    raise StorageLeaseBusy('The source is being updated. Retrying deletion shortly.') from exc
+                self.sleep(0.025 * (attempt + 1))
+
     def operation_update(self, op_key, member, owner, expression, required, values):
         # Old singleton operations store member state at the top level. Groups use a
         # stable list slot, so each transaction updates only its member's state.
@@ -1159,14 +1229,15 @@ class DeleteWorker:
             terminal[':message'] = string(message)
         expr = 'SET @#s = :done' + (', @message = :message' if message else ' REMOVE @message')
         op = self.operation_update(op_key, member, owner, expr, '@#s = :active', terminal)
-        self.ddb.transact_write_items(TransactItems=[
-            self.lock_condition(lock_key, owner),
+        root = owning_root(member.url, member.generation)
+        self.transact_with_root_revision(
+            lock_key, owner, root if root != member.url else None,
             {'Delete': {'TableName': self.documents, 'Key': member.doc_key,
                         'ConditionExpression': 'delete_operation_id = :operation AND ' + where,
                         'ExpressionAttributeNames': names,
                         'ExpressionAttributeValues': {**values, ':operation': op_key['operation_id']}}},
             {'Update': op},
-        ])
+        )
 
     def complete_descendant(self, member, operation, lock_key, owner):
         names, values, where = conditions(member.generation, member.revision_fields)
@@ -1176,14 +1247,16 @@ class DeleteWorker:
             request['ExpressionAttributeValues'] = values
         checkpoint = self.target_checkpoint(operation, member.url)
         try:
-            self.ddb.transact_write_items(TransactItems=[
-                self.lock_condition(lock_key, owner), {'Delete': request},
+            root = owning_root(member.url, member.generation)
+            self.transact_with_root_revision(
+                lock_key, owner, root if root != member.url else None,
+                {'Delete': request},
                 {'Update': {'TableName': self.locks, 'Key': checkpoint,
                             'UpdateExpression': 'SET verified = :verified, expires_at = :expiry',
                             'ConditionExpression': 'attribute_not_exists(verified)',
                             'ExpressionAttributeValues': {':verified': {'BOOL': True},
                                                           ':expiry': number(operation.recovery_until)}}},
-            ])
+            )
         except (BotoCoreError, ClientError):
             if not self.read(self.locks, checkpoint).get('verified'):
                 raise

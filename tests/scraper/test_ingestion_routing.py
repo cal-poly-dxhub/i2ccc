@@ -10,6 +10,7 @@ import boto3
 import pytest
 from botocore.exceptions import ClientError
 
+from i2cc_scraper.aws.deletion_gate import identity_ids, item_id
 from i2cc_scraper.aws.s3store import object_metadata
 from i2cc_scraper.store import Record
 
@@ -368,6 +369,99 @@ def test_root_ingestion_finishes_even_when_no_files_need_work(routing, split_s3_
 
     assert documents.get(ROOT)['ingestion_status'] == expected
     assert len(list(routing.IngestionStatus().entries('completions', 'EVENT#'))) == int(not missing)
+
+
+@pytest.mark.parametrize(('deletion', 'blocked_roots'), [
+    ('ancestor-subtree', {ROOT}), ('ancestor-item', set()), ('shared-storage', {ROOT, 'https://example.org/alias'}),
+])
+def test_cached_aliases_use_their_individual_ancestry_and_shared_storage_route(
+    routing, split_s3_store, documents, deletion, blocked_roots,
+):
+    store = split_s3_store
+    parent = ROOT + '/section'
+    child = parent + '/paper.pdf'
+    alias = 'https://example.org/alias'
+    record = Record('files/paper', alias, 'file', [], 'a' * 64)
+    store.put(record, [('.pdf', store.stage([b'%PDF']))])
+    publication = {'store_key': record.key, 'content_sha256': record.content_sha256}
+    for row in (
+        {'item_url': ROOT, 'list_key': 'ROOT', 'item_status': 'crawl_complete',
+         'ingestion_status': 'completed', 'ingestion_content_revision': 'r1', 'ingestion_display_revision': 'r1'},
+        {'item_url': parent, 'root_url': ROOT, 'parent_url': ROOT, 'item_status': 'crawl_success'},
+        {'item_url': child, 'root_url': ROOT, 'parent_url': parent, 'item_status': 'crawl_success', **publication},
+        {'item_url': alias, 'list_key': 'ROOT', 'item_status': 'crawl_complete', **publication},
+    ):
+        documents.table.put_item(Item=row)
+    etag = store.client.head_object(Bucket=store.bucket, Key=store.object_key(record.files[0]))['ETag']
+    routing.processed_files_table.put_item(Item={
+        's3_uri': store.uri(record.files[0]), 'processor': 'pdf_processor', 'etag': etag,
+    })
+
+    locks = boto3.resource('dynamodb').Table('locks')
+    now = int(time())
+    target = item_id('https://example.org/deleting-alias' if deletion == 'shared-storage' else parent)
+    lease = {'PK': target, 'delete_owner': 'worker', 'delete_turn': 'deletion', 'delete_until': now + 60}
+    if deletion == 'ancestor-subtree':
+        lease['branch_delete'] = True
+    locks.put_item(Item=lease)
+    if deletion == 'shared-storage':
+        identity, = identity_ids(store_keys=(record.key,))
+        locks.put_item(Item={'PK': identity, 'route_version': 'v1', 'lease_key': target,
+                             'lease_turn': 'deletion', 'expires_at': now + 120})
+
+    result = route(routing)
+
+    assert result['count'] == 0
+    assert result['source_coverage'] == {
+        'complete': True, 'expected': 2, 'covered': 2 - len(blocked_roots),
+        'failed': len(blocked_roots), 'excluded': {},
+    }
+    for url in (ROOT, alias):
+        assert documents.get(url)['ingestion_status'] == ('failed' if url in blocked_roots else 'completed')
+    completed = [item['url'] for item in routing.IngestionStatus().entries('completions', 'EVENT#')]
+    assert completed == ([] if alias in blocked_roots else [alias])
+
+
+@pytest.mark.parametrize('change', ['root-revision', 'root-removal', 'child-reservation'])
+def test_cached_coverage_requires_the_current_root_and_child_state(
+    routing, split_s3_store, documents, monkeypatch, change,
+):
+    store = split_s3_store
+    child = ROOT + '/paper.pdf'
+    record = Record('files/paper', child, 'file', [], 'a' * 64)
+    store.put(record, [('.pdf', store.stage([b'%PDF']))])
+    documents.table.put_item(Item={'item_url': ROOT, 'list_key': 'ROOT', 'item_status': 'crawl_complete',
+                                  'ingestion_status': 'completed', 'ingestion_content_revision': 'r1',
+                                  'ingestion_display_revision': 'r1'})
+    documents.table.put_item(Item={'item_url': child, 'root_url': ROOT, 'item_status': 'crawl_success',
+                                  'store_key': record.key, 'content_sha256': record.content_sha256})
+    etag = store.client.head_object(Bucket=store.bucket, Key=store.object_key(record.files[0]))['ETag']
+    routing.processed_files_table.put_item(Item={
+        's3_uri': store.uri(record.files[0]), 'processor': 'pdf_processor', 'etag': etag,
+    })
+    admit = routing.admitted_transaction
+
+    def admit_during_change(*args):
+        if change == 'child-reservation':
+            documents.table.update_item(Key={'item_url': child},
+                                        UpdateExpression='SET delete_status = :status, delete_deadline = :deadline',
+                                        ExpressionAttributeValues={':status': 'queued', ':deadline': int(time()) + 60})
+        admit(*args)
+        if change == 'root-revision':
+            documents.table.update_item(Key={'item_url': ROOT}, UpdateExpression='SET ingestion_content_revision = :rev',
+                                        ExpressionAttributeValues={':rev': 'r2'})
+        if change == 'root-removal':
+            documents.table.delete_item(Key={'item_url': ROOT})
+
+    monkeypatch.setattr(routing, 'admitted_transaction', admit_during_change)
+
+    result = route(routing)
+
+    assert result['count'] == 0
+    assert result['source_coverage'] == {'complete': True, 'expected': 1, 'covered': 0, 'failed': 1, 'excluded': {}}
+    if change == 'child-reservation':
+        assert documents.get(ROOT)['ingestion_error'] == 'Documents are still being crawled or deleted.'
+    assert not list(routing.IngestionStatus().entries('completions', 'EVENT#'))
 
 
 def test_manifest_lookup_distinguishes_access_denial_from_a_missing_key(routing, split_s3_store, monkeypatch):

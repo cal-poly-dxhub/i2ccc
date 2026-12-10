@@ -1497,6 +1497,13 @@ class RagIngest(Construct):
             )
         )
         rule.add_target(targets.LambdaFunction(status_fn, max_event_age=Duration.hours(2), retry_attempts=2))
+        events.Rule(
+            self, "ReconcileIngestionStatus", schedule=events.Schedule.rate(Duration.minutes(1)),
+            targets=[targets.LambdaFunction(
+                status_fn, event=events.RuleTargetInput.from_object({"reconcile": True}),
+                max_event_age=Duration.minutes(5), retry_attempts=2,
+            )],
+        )
 
         state_machine.add_to_role_policy(transcribe_policy)
 
@@ -1565,7 +1572,8 @@ class RagIngest(Construct):
             conditions={"StringLike": {"s3:prefix": manifest_pattern}},
         ))
         for fn, actions in (
-            (self.routing_handler, ["dynamodb:Scan", "dynamodb:GetItem", "dynamodb:UpdateItem"]),
+            (self.routing_handler, ["dynamodb:Scan", "dynamodb:GetItem", "dynamodb:UpdateItem",
+                                    "dynamodb:ConditionCheckItem"]),
             (self.status_handler, ["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:ConditionCheckItem"]),
         ):
             fn.add_environment("DOCUMENTS_TABLE", documents_table.table_name)

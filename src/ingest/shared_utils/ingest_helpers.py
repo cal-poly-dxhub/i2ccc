@@ -67,14 +67,15 @@ def get_s3_metadata(s3_uri, s3_client=None, *, etag=""):
 
 
 def is_file_processed(table, s3_uri, etag=""):
-    """Return True if s3_uri is recorded in the processed-files DynamoDB table.
+    """Return True when the processed-files table still records success for s3_uri.
 
     Returns False on lookup errors, so the file is processed again.
     """
     try:
         item = table.get_item(Key={"s3_uri": s3_uri}, ConsistentRead=bool(etag)).get("Item")
-        return bool(item and (not etag or
-                    (item.get("etag") == etag and item.get("processor") in INDEXING_PROCESSORS)))
+        if not item or item.get("invalidated_by_deletion"):
+            return False
+        return not etag or (item.get("etag") == etag and item.get("processor") in INDEXING_PROCESSORS)
     except Exception as e:
         logger.error(f"Error checking if file is processed: {str(e)}")
         return False

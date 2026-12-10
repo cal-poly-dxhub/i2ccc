@@ -11,8 +11,11 @@ from time import time
 
 import boto3
 from boto3.dynamodb.conditions import Attr
+from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
-from routing.ingestion_status import COMPLETE, CONTENT_REVISION, IngestionStatus, id_for, root_key
+from deletion_gate import (OWNERSHIP_FIELDS, DeletionInProgress, WriteScope, admitted_transaction,
+                           condition_check, snapshot_expression)
+from routing.ingestion_status import COMPLETE, CONTENT_REVISION, ROOT_FIELDS, IngestionStatus, id_for, root_key, snapshot
 from shared_utils.ingest_helpers import INDEXING_PROCESSORS
 from shared_utils.video_parts import has_complete_video_parts
 from writer_gate import source_key_for_uri, writer
@@ -162,7 +165,7 @@ def resolve_files(s3, bucket, scraper_prefix, metadata_bucket, store_key):
     return Publication(content_hash, present, error)
 
 
-def source_work(s3, bucket, prefix, execution, cached, scraper_prefix, coverage):
+def source_work(s3, bucket, prefix, execution, cached, scraper_prefix, coverage, *, cache_started_ms):
     status = IngestionStatus()
     now = int(time())
     has_publication = Attr("published_indexable_content").eq(True)
@@ -203,6 +206,8 @@ def source_work(s3, bucket, prefix, execution, cached, scraper_prefix, coverage)
     root_work = defaultdict(dict)
     root_coverage = defaultdict(Counter)
     blocked = {}
+    client = boto3.client("dynamodb")
+    serialize = TypeSerializer().serialize
 
     def read_record(store_key):
         try:
@@ -223,14 +228,43 @@ def source_work(s3, bucket, prefix, execution, cached, scraper_prefix, coverage)
                 raise
         return Publication(None, {}, error)
 
+    def publication_available(store_key, row):
+        url = row["item_url"]
+        fields = (*OWNERSHIP_FIELDS, "item_status", *SAVED_FIELDS, "delete_operation_id", "delete_status",
+                  "delete_deadline", "delete_recovery_until")
+        saved = {field: serialize(row[field]) for field in fields if field in row}
+        key = {"item_url": serialize(url)}
+        scope = WriteScope(client, status.documents.name)
+        scope.rows[url] = {**key, **saved}
+        try:
+            scope.subject(url, (store_key,))
+            condition, values = snapshot_expression(scope.rows[url], fields)
+            admitted_transaction(client, status.lock_table, scope, cache_started_ms, [
+                *scope.documents_checks(excluding=url), condition_check(scope.documents, key, condition, values),
+            ])
+        except DeletionInProgress:
+            return False
+        return True
+
+    def read_source(source):
+        store_key, associations = source
+        publication = read_record(store_key)
+        checked = []
+        for root_url, row in associations:
+            busy = blocked_for_ingestion(row, now)
+            if not busy and publication.objects and row.get("content_sha256") == publication.content_hash:
+                busy = not publication_available(store_key, row)
+            checked.append((root_url, row, busy))
+        return publication, checked
+
     with ThreadPoolExecutor(max_workers=12) as pool:
-        for associations, publication in zip(relevant.values(), pool.map(read_record, relevant)):
-            for root_url, row in associations:
+        for publication, associations in pool.map(read_source, relevant.items()):
+            for root_url, row, busy in associations:
                 work = root_work[root_url]
                 outcomes = root_coverage[root_url]
                 if publication.error:
                     blocked.setdefault(root_url, publication.error)
-                if blocked_for_ingestion(row, now):
+                if busy:
                     blocked.setdefault(root_url, "Documents are still being crawled or deleted.")
                     outcomes["failed"] += 1
                     continue
@@ -258,7 +292,11 @@ def source_work(s3, bucket, prefix, execution, cached, scraper_prefix, coverage)
         error = blocked.get(url)
         if (not work and not error and root.get("ingestion_status") == COMPLETE
                 and root.get("ingestion_display_revision") == root.get(CONTENT_REVISION, "0")):
-            coverage.update(root_coverage[url])
+            fields = (*ROOT_FIELDS, "ingestion_status", "ingestion_display_revision")
+            if snapshot(status.document(url) or {}, fields) == snapshot(root, fields):
+                coverage.update(root_coverage[url])
+            else:
+                coverage["failed"] += sum(root_coverage[url].values())
             continue
         members = {id_for(f"s3://{bucket}/{key}"): row for key, (_, row) in work.items()}
         if status.start(execution, root, members, error):
@@ -319,6 +357,8 @@ def lambda_handler(event, context):
             raise RuntimeError(result["message"])
         return write_work_manifest(s3, execution, ())
 
+    # A deletion can finish before the cache scan returns its older results.
+    cache_started_ms = int(time() * 1000)
     cached = get_processed_files()
     scraper_prefix = (os.environ.get("SCRAPER_PREFIX") or "i2cc-scraper").rstrip("/") + "/"
     coverage = Counter()
@@ -326,7 +366,8 @@ def lambda_handler(event, context):
     scan_sources = (execution and bucket == default_bucket and os.environ.get("DOCUMENTS_TABLE")
                     and (scraper_prefix.startswith(prefix) or prefix.startswith(scraper_prefix)))
     if scan_sources:
-        managed = source_work(s3, bucket, prefix, execution, cached, scraper_prefix, coverage)
+        managed = source_work(s3, bucket, prefix, execution, cached, scraper_prefix, coverage,
+                              cache_started_ms=cache_started_ms)
     items = routed_items(s3, bucket, prefix, context.aws_request_id, managed, cached, scraper_prefix)
     if not execution:
         return list(items)
