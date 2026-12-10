@@ -165,10 +165,10 @@ class RetryRequest(BaseModel):
 @app.post("/crawl")
 def start_crawl(request: Annotated[CrawlRequest, Body()]):
     url, depth = request.url, request.depth
-    requested_at = now_iso()
+    requested_ms = int(time() * 1000)
     current = ddb.get_item(TableName=DOCUMENTS_TABLE, Key={"item_url": {"S": url}},
                            ConsistentRead=True).get("Item", {})
-    if deletion_active(current):
+    if deletion_active(current, at=requested_ms // 1000):
         audit("start_crawl", "deletion_running", url=request.url)
         return {"message": "Document deletion is in progress. Try again when it finishes."}, 409
     if current.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS:
@@ -177,15 +177,15 @@ def start_crawl(request: Annotated[CrawlRequest, Body()]):
 
     run_id = str(uuid.uuid4())
     try:
-        added = reserve_new_source(url, depth, run_id) if not current else None
+        added = reserve_new_source(url, depth, run_id, requested_ms) if not current else None
         existing_root = current.get("list_key") == {"S": "ROOT"}
-        if (not current and added is None) or (existing_root and not claim_for_run(url, run_id, current)):
+        if (not current and added is None) or (existing_root and not claim_for_run(url, run_id, current, requested_ms)):
             audit("start_crawl", "already_running", url=url, depth=depth)
             return {"message": "A crawl of this URL is already running"}, 409
         if current and not existing_root and DELETIONS_TABLE:
             scope = WriteScope(ddb, DOCUMENTS_TABLE)
             scope.subject(url, possible_storage_keys(url))
-            admitted_transaction(ddb, LOCK_TABLE, scope, int(time() * 1000), scope.documents_checks())
+            admitted_transaction(ddb, LOCK_TABLE, scope, requested_ms, scope.documents_checks())
     except DeletionInProgress as exc:
         audit("start_crawl", "deletion_running", url=url)
         return {"message": str(exc)}, 409
@@ -194,13 +194,14 @@ def start_crawl(request: Annotated[CrawlRequest, Body()]):
     if added:
         result["source"] = added
     return launch_crawl(run_id, {"url": url, "depth": depth}, current, result,
-                        requested_at=requested_at, action="start_crawl", audit_details={"url": url, "depth": depth})
+                        requested_ms=requested_ms, action="start_crawl", audit_details={"url": url, "depth": depth})
 
 
 def launch_crawl(run_id: str, execution_input: dict, before: dict, result: dict, *,
-                 requested_at: str, action: str, audit_details: dict):
+                 requested_ms: int, action: str, audit_details: dict):
     url = execution_input["url"]
     if DELETIONS_TABLE:
+        requested_at = format_timestamp(datetime.fromtimestamp(requested_ms / 1000, UTC))
         execution_input = {**execution_input, "requested_at": requested_at}
     try:
         response = sfn.start_execution(stateMachineArn=SCRAPER_MACHINE_ARN, name=run_id,
@@ -226,7 +227,7 @@ def launch_crawl(run_id: str, execution_input: dict, before: dict, result: dict,
     return {"executionArn": response["executionArn"], **result}, 202
 
 
-def update_crawl_row(url, **update):
+def update_crawl_row(url: str, requested_ms: int, **update):
     if not DELETIONS_TABLE:
         ddb.update_item(**update)
         return
@@ -235,11 +236,11 @@ def update_crawl_row(url, **update):
     condition, values = snapshot_expression(row)
     update["ConditionExpression"] = f'({update["ConditionExpression"]}) AND {condition}'
     update["ExpressionAttributeValues"].update(values)
-    admitted_transaction(ddb, LOCK_TABLE, scope, int(time() * 1000),
+    admitted_transaction(ddb, LOCK_TABLE, scope, requested_ms,
                          [*scope.documents_checks(excluding=url), {"Update": update}])
 
 
-def reserve_new_source(url: str, depth: int, run_id: str) -> dict | None:
+def reserve_new_source(url: str, depth: int, run_id: str, requested_ms: int) -> dict | None:
     now = now_iso()
     fields = {
         "list_key": {"S": "ROOT"}, "level": {"N": "0"}, "title": {"S": url},
@@ -253,7 +254,7 @@ def reserve_new_source(url: str, depth: int, run_id: str) -> dict | None:
     key = {"item_url": {"S": url}}
     try:
         update_crawl_row(
-            url,
+            url, requested_ms,
             TableName=DOCUMENTS_TABLE, Key=key, ConditionExpression="attribute_not_exists(item_url)",
             UpdateExpression="SET " + ", ".join(f"#{field} = :{field}" for field in fields),
             ExpressionAttributeNames={f"#{field}": field for field in fields},
@@ -294,7 +295,7 @@ def retry_source(request: Annotated[RetryRequest, Body()]):
     Without items: if the root has failed children, retries them (up to MAX_RETRY_ITEMS; the
     response says how many are left). Otherwise re-crawls the root as deep as it was crawled.
     """
-    requested_at = now_iso()
+    requested_ms = int(time() * 1000)
     root = ddb.get_item(
         TableName=DOCUMENTS_TABLE,
         Key={"item_url": {"S": request.url}},
@@ -304,7 +305,7 @@ def retry_source(request: Annotated[RetryRequest, Body()]):
     if not root or root.get("list_key", {}).get("S") != "ROOT":
         audit("retry_source", "not_found", **asked)
         return {"message": "No source with this URL"}, 404
-    if deletion_active(root):
+    if deletion_active(root, at=requested_ms // 1000):
         audit("retry_source", "deletion_running", **asked)
         return {"message": "Document deletion is in progress. Try again when it finishes."}, 409
     if root.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS:
@@ -334,32 +335,36 @@ def retry_source(request: Annotated[RetryRequest, Body()]):
 
     run_id = str(uuid.uuid4())
     try:
-        if not claim_for_run(request.url, run_id, root):
+        if not claim_for_run(request.url, run_id, root, requested_ms):
             audit("retry_source", "already_running", **asked)
             return {"message": "This source is already being crawled"}, 409
     except DeletionInProgress as exc:
         audit("retry_source", "deletion_running", **asked)
         return {"message": str(exc)}, 409
     return launch_crawl(run_id, execution_input, root, result, action="retry_source",
-                        requested_at=requested_at, audit_details={**asked, "result": result})
+                        requested_ms=requested_ms, audit_details={**asked, "result": result})
+
+
+def format_timestamp(moment: datetime) -> str:
+    """The scraper's timestamp format: ISO 8601 UTC with milliseconds."""
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def now_iso() -> str:
-    """The scraper's timestamp format: ISO 8601 UTC with milliseconds."""
-    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return format_timestamp(datetime.now(UTC))
 
 
-def claim_for_run(url: str, run_id: str, before: dict) -> bool:
+def claim_for_run(url: str, run_id: str, before: dict, requested_ms: int) -> bool:
     checks, names, values = snapshot_conditions(before, ("run_id", "updated_at", "item_status"))
     condition = "list_key = :root AND item_status <> :busy AND " + checks
     if DELETIONS_TABLE:
         condition += (" AND (attribute_not_exists(delete_deadline) OR delete_status = :failed OR "
                       "(delete_deadline <= :epoch AND (attribute_not_exists(delete_recovery_until) "
                       "OR delete_recovery_until <= :epoch)))")
-        values.update({":epoch": {"N": str(int(time()))}, ":failed": {"S": "delete_failed"}})
+        values.update({":epoch": {"N": str(requested_ms // 1000)}, ":failed": {"S": "delete_failed"}})
     try:
         update_crawl_row(
-            url,
+            url, requested_ms,
             TableName=DOCUMENTS_TABLE,
             Key={"item_url": {"S": url}},
             UpdateExpression="SET item_status = :busy, run_id = :run, updated_at = :now",
@@ -568,10 +573,10 @@ class BranchDeleteRequest(VersionedDeleteRequest):
     request_id: uuid.UUID
 
 
-def deletion_active(row: dict) -> bool:
+def deletion_active(row: dict, *, at: int | None = None) -> bool:
     return (row.get("delete_status", {}).get("S") in DELETE_ACTIVE
             and max(int(row.get(field, {}).get("N", "0"))
-                    for field in ("delete_deadline", "delete_recovery_until")) > int(time()))
+                    for field in ("delete_deadline", "delete_recovery_until")) > (int(time()) if at is None else at))
 
 
 def operation_get(operation_id: str) -> dict:

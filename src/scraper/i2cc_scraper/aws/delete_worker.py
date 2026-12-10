@@ -228,6 +228,13 @@ class DeletionWork:
     history_rebuilt: bool
 
 
+@dataclass
+class SelectionInventory:
+    rows: dict[str, dict]
+    processed: set[str]
+    history_rebuilt: bool
+
+
 class DeleteWorker:
     def __init__(self, ddb, *, documents, operations, locks, store, invalidator,
                  queue_index=None, clock=time.time, monotonic=time.monotonic, sleep=time.sleep):
@@ -753,12 +760,16 @@ class DeleteWorker:
                    for member in operation.members]
         try:
             while pending:
-                waiting = []
+                waiting, prepared = [], []
                 for ready_at, steps in pending:
                     if ready_at <= self.monotonic():
                         ready_at = next(steps, None)
-                    if ready_at is not None:
+                    if isinstance(ready_at, Member):
+                        prepared.append((ready_at, steps))
+                    elif ready_at is not None:
                         waiting.append((ready_at, steps))
+                if prepared:
+                    waiting.extend(self._resume_prepared(prepared, context))
                 pending = waiting
                 if pending:
                     yield min(ready_at for ready_at, _ in pending)
@@ -770,15 +781,63 @@ class DeleteWorker:
         if operation.group:
             self.finalize_group(operation.key, self.read(self.operations, operation.key))
 
+    def _resume_prepared(self, prepared, context):
+        def check():
+            self.check_time(context)
+
+        members = [member for member, _ in prepared]
+        try:
+            rows = self._selection_rows(members, check)
+            processed = self.processed_inventory(members, check)
+            history_rebuilt = self.invalidator.index_history_rebuilt(check=check)
+        except WorkerTimeExhausted:
+            raise
+        except Exception as exc:
+            for _, steps in prepared:
+                try:
+                    steps.throw(exc)
+                except StopIteration:
+                    pass
+            return
+        for member, steps in prepared:
+            try:
+                ready_at = steps.send(SelectionInventory(rows[member.url], processed, history_rebuilt))
+            except StopIteration:
+                continue
+            yield ready_at, steps
+
+    def _selection_rows(self, members, check):
+        selected = {member.url: {} for member in members}
+        roots = {member.url for member in members if member.root_url is None}
+        by_storage = defaultdict(set)
+        for member in members:
+            for key in store_keys_for_url(member.url):
+                by_storage[key].add(member.url)
+        for row in self.rows(check):
+            url, root = row['item_url'], row.get('root_url')
+            related = {member_url for key in store_keys_for_url(url) for member_url in by_storage.get(key, ())}
+            if url in selected:
+                related.add(url)
+            if root in roots:
+                related.add(root)
+            for member_url in related:
+                selected[member_url][url] = row
+        return selected
+
     def delete_selection(self, operation, member, context, deadline, progress, busy):
         owner = context.aws_request_id
         try:
             with self.storage_lease(operation, member, context, deadline) as lease:
                 try:
-                    for ready_at in self.prepare_selection(operation, member, lease, progress):
-                        while (now := self.monotonic()) < ready_at:
-                            yield min(ready_at, now + 5)
-                            lease.check()
+                    plan, removed = yield from self._wait_under_lease(
+                        lease, self.fence_selection(operation, member, lease),
+                    )
+                    shared = None
+                    if operation.group:
+                        shared = yield member
+                    yield from self._wait_under_lease(
+                        lease, self.prepare_selection(operation, member, lease, progress, plan, removed, shared),
+                    )
                 except (WorkerTimeExhausted, StorageLeaseBusy):
                     raise
                 except Exception as exc:
@@ -793,6 +852,16 @@ class DeleteWorker:
                 self.fail(operation.key, member, owner, str(exc))
         except Exception as exc:
             self.fail(operation.key, member, owner, self.error_message(exc, operation.id))
+
+    def _wait_under_lease(self, lease, steps):
+        while True:
+            try:
+                ready_at = next(steps)
+            except StopIteration as outcome:
+                return outcome.value
+            while (now := self.monotonic()) < ready_at:
+                yield min(ready_at, now + 5)
+                lease.check()
 
     def set_busy_message(self, operation, member, owner, message):
         values = {':message': string(message), ':active': string('deleting')}
@@ -811,7 +880,7 @@ class DeleteWorker:
                 raise StorageLeaseBusy('This item has a write or deletion in progress. Retrying when it finishes.')
             yield min(until, now + WRITER_POLL_SECONDS)
 
-    def prepare_selection(self, operation, member, lease, progress):
+    def fence_selection(self, operation, member, lease):
         yield from self.drain_writers(lease)
         plan, removed = None, {}
         if operation.plan_key:
@@ -833,7 +902,18 @@ class DeleteWorker:
         yield from self.drain_writers(lease)
 
         lease.visibility_deadline = self.monotonic() + VISIBILITY_DELAY
-        rows = {row['item_url']: row for row in self.rows(lease.check)}
+        return plan, removed
+
+    def processed_inventory(self, members, check):
+        prefixes = {prefix for member in members for key in store_keys_for_url(member.url)
+                    for prefix in processed_prefixes(self.store, key)}
+        return self.invalidator.processed_uris(prefixes, check=check)
+
+    def prepare_selection(self, operation, member, lease, progress, plan, removed, shared):
+        rows = shared.rows if shared is not None else {row['item_url']: row for row in self.rows(lease.check)}
+        selected_row = self._member_row(operation, member, lease)
+        if not self.routes_for_row(selected_row) <= lease.routes.keys():
+            raise DeletionConflict(STORAGE_CHANGED_MESSAGE)
         if not operation.branch and member.root_url is None:
             children = [row for row in rows.values() if row.get('root_url') == member.url]
             if children and all(self._descendant_reserved(row) and row.get('delete_operation_id') != operation.id
@@ -843,8 +923,7 @@ class DeleteWorker:
                 raise DeletionConflict('Delete this crawl’s documents before deleting its root.')
         batches, aliases = [], {}
         if operation.branch:
-            parent = self._member_row(operation, member, lease)
-            layers = descendant_layers(parent, rows.values())
+            layers = descendant_layers(selected_row, rows.values())
             if any(not self.routes_for_row(row) <= lease.routes.keys() for layer in layers for row in layer):
                 raise StorageLeaseBusy('The subtree changed during preparation. Retrying shortly.')
             if any(self._descendant_busy(row, planned=bool(operation.plan_key)) for layer in layers for row in layer):
@@ -853,7 +932,7 @@ class DeleteWorker:
             progress.removed = len(removed)
             progress.total = 1 + progress.removed + sum(map(len, batches))
             progress.report()
-            aliases, shared_content_kept = branch_aliases(parent, layers, rows.values(), lease.check)
+            aliases, shared_content_kept = branch_aliases(selected_row, layers, rows.values(), lease.check)
             if shared_content_kept:
                 member.completion_message = (
                     'Removed the selected dashboard entries. Shared content is still available through other entries.'
@@ -865,15 +944,16 @@ class DeleteWorker:
             if shared_content_kept:
                 member.completion_message = 'Removed the dashboard entry. Shared content is still available.'
 
-        if batches:
-            # A branch can exceed the size of a DynamoDB filter listing exact prefixes.
-            prefixes = (self.store.uri(''), f's3://{self.store.bucket}/quarantine/{self.store.prefix}')
-        else:
-            prefixes = {prefix for key in store_keys_for_url(member.url) for prefix in processed_prefixes(self.store, key)}
-        inventory = self.invalidator.processed_uris(prefixes, check=lease.check)
-        work = DeletionWork(operation, lease, rows, inventory, aliases,
-                            frozenset(aliases.values()), progress,
-                            self.invalidator.index_history_rebuilt(check=lease.check))
+        if shared is None:
+            if batches:
+                # A branch can exceed the size of a DynamoDB filter listing exact prefixes.
+                prefixes = (self.store.uri(''), f's3://{self.store.bucket}/quarantine/{self.store.prefix}')
+                processed = self.invalidator.processed_uris(prefixes, check=lease.check)
+            else:
+                processed = self.processed_inventory([member], lease.check)
+            shared = SelectionInventory(rows, processed, self.invalidator.index_history_rebuilt(check=lease.check))
+        work = DeletionWork(operation, lease, rows, shared.processed, aliases,
+                            frozenset(aliases.values()), progress, shared.history_rebuilt)
         for batch in batches:
             if failure := (yield from self._delete_batch(work, batch, descendants=True)):
                 url, reason = failure
@@ -966,13 +1046,21 @@ class DeleteWorker:
                 if row.get('store_key', key) != key:
                     raise DeletionConflict(STORAGE_CHANGED_MESSAGE)
                 row = {**row, 'store_key': key, 'index_journal_since_creation': True}
+
+        def before_delete():
+            current = self._member_row(operation, member, lease, descendant=descendants)
+            identities = self.routes_for_row(row)
+            if self.routes_for_row(current) != identities:
+                raise DeletionConflict(STORAGE_CHANGED_MESSAGE)
+            self.arm_cutoff(lease, identities)
+
         steps = document_deletion_steps(
             self.store, self.invalidator, row, other_rows=work.rows.values(), check=lease.check,
             visibility_deadline=lease.visibility_deadline, clock=self.monotonic, now=self.clock(),
             inventory=work.inventory, branch_alias_keys=work.branch_alias_keys,
             history_rebuilt=work.history_rebuilt,
             checkpoint=lambda target: self.checkpoint_target(operation, member, target, lease.key, lease.owner),
-            before_delete=lambda: self.arm_cutoff(lease, self.routes_for_row(row)),
+            before_delete=before_delete,
         )
         while True:
             try:

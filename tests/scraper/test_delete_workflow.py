@@ -2,6 +2,7 @@ import importlib.util
 import json
 import sys
 import time
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -70,6 +71,7 @@ def workflow(aws_backend, documents, split_s3_store, monkeypatch):
         return {'url': url, 'revision': api.delete_revision(row.get('Item', {})), **fields}
 
     request.select = select
+    request.api = api
 
     documents.claim_root(ROOT, 'crawl')
     progress = documents.reporter(ROOT, 'crawl')
@@ -1036,24 +1038,28 @@ def test_group_keeps_per_document_results_across_failures_and_replays(workflow, 
     assert documents.get(ROOT)
 
 
-def test_group_fences_each_selection_and_refreshes_both_late_documents(workflow, monkeypatch):
+def test_group_shares_post_fence_inventory_and_removes_late_passages(workflow, monkeypatch):
     from test_deletion import saved, put
 
     worker, documents, ddb, request = workflow
     store = worker.store
     urls = [ROOT + '/one.pdf', ROOT + '/two.pdf']
-    search = Search({})
+    neighbor = {'type': 'pdf', 'metadata.scraper-key': 'files/neighbor'}
+    search = Search({'neighbor': neighbor})
     worker.invalidator.opensearch = search
-    uris = set()
+    uris, routes = set(), set()
     for i, url in enumerate(urls):
         key, obj = saved(store, url, name='Paper.pdf')
         put(store, obj)
         uri = 's3://' + store.bucket + '/' + obj
         ddb.put_item(TableName='processed', Item={'s3_uri': {'S': uri}})
         uris.add(uri)
+        routes.update(identity_ids(url, (key,)))
         documents.table.put_item(Item={'item_url': url, 'root_url': ROOT, 'store_key': key, 'item_type': 'pdf',
                                        'item_status': 'crawl_success', 'crawl_ts': '2026-01-01T00:00:00Z'})
         search.published[str(i)] = {'type': 'pdf', 'metadata.scraper-key': key}
+    neighbor_uri = store.uri('files/neighbor/old/Paper.pdf')
+    ddb.put_item(TableName='processed', Item={'s3_uri': {'S': neighbor_uri}})
     group = submit_group(request, *urls)
     op = group['operation_id']
     original_scan, original_get = ddb.scan, ddb.get_item
@@ -1062,7 +1068,10 @@ def test_group_fences_each_selection_and_refreshes_both_late_documents(workflow,
     worker.monotonic = lambda: elapsed
 
     def scan(**args):
-        scans.append(args['TableName'])
+        table = args['TableName']
+        if table in (documents.table.name, 'processed'):
+            fenced = {identity for identity in routes if 'lease_key' in worker.read(worker.locks, lock_key(identity))}
+            scans.append((table, fenced))
         return original_scan(**args)
 
     def get_item(**args):
@@ -1094,10 +1103,61 @@ def test_group_fences_each_selection_and_refreshes_both_late_documents(workflow,
     assert outcome['status'] == 'deleted'
     assert all(m['status'] == 'deleted' and 'message' not in m for m in outcome['items'])
     assert all(documents.get(url) is None for url in urls)
-    assert scans.count(documents.table.name) == 2 and scans.count('processed') == 2
+    assert scans == [(documents.table.name, routes), ('processed', routes)]
     assert set(verified) == uris
     assert elapsed == 77 and polls == [2]
-    assert search.docs == {}
+    assert search.docs == {'neighbor': neighbor}
+    assert original_get(TableName='processed', Key={'s3_uri': {'S': neighbor_uri}}).get('Item')
+
+
+def test_group_keeps_an_alias_published_while_a_member_drains_its_writer(workflow):
+    from contextlib import ExitStack
+
+    from test_deletion import put, saved
+
+    worker, documents, ddb, request = workflow
+    store = worker.store
+    ready, shared = ROOT + '/ready.pdf', ROOT + '/shared.pdf'
+    alias = shared.replace('://', '://www.')
+    search = Search({})
+    worker.invalidator.opensearch = search
+    files = {}
+    for url in (ready, shared):
+        key, object_key = saved(store, url, name='Paper.pdf')
+        put(store, object_key)
+        uri = f's3://{store.bucket}/{object_key}'
+        ddb.put_item(TableName='processed', Item={'s3_uri': {'S': uri}})
+        documents.table.put_item(Item={'item_url': url, 'root_url': ROOT, 'store_key': key, 'item_type': 'pdf',
+                                       'item_status': 'crawl_success'})
+        search.docs[url] = {'type': 'pdf', 'metadata.scraper-key': key}
+        files[url] = key, uri
+    shared_key, shared_uri = files[shared]
+    assert store_keys_for_url(alias) == (shared_key,)
+
+    job = submit_group(request, ready, shared)['operation_id']
+    advance = worker.sleep
+    with scraper_writer(CTX, root_url=ROOT), ExitStack() as writers:
+        writers.enter_context(source_writer((shared_key,), url=alias, next_root=ROOT))
+
+        def sleep(seconds):
+            if documents.get(alias) is None:
+                assert 'delete_owner' in worker.read(worker.locks, lock_key(item_id(shared)))
+                documents.table.put_item(Item={'item_url': alias, 'root_url': ROOT, 'store_key': shared_key,
+                                               'item_status': 'crawl_success', 'item_type': 'pdf'})
+                writers.close()
+            search.refresh()
+            advance(seconds)
+
+        worker.sleep = sleep
+        worker.run(job, CTX)
+
+    outcome = status(request, job)
+    assert outcome['status'] == 'deleted'
+    assert 'Shared content' in outcome['items'][1]['message']
+    assert not documents.get(ready) and not documents.get(shared) and documents.get(alias)
+    assert store.get(files[ready][0]) is None and store.get(shared_key)
+    assert ddb.get_item(TableName='processed', Key={'s3_uri': {'S': shared_uri}}).get('Item')
+    assert set(search.docs) == {shared}
 
 
 def test_stale_member_yields_until_other_member_finishes(indexed_workflow):
@@ -1368,6 +1428,51 @@ def test_branch_deletion_uses_crawl_evidence_for_skipped_documents(journal_workf
         assert all(documents.get(url) for url in (root, skipped, failed))
 
 
+def test_interrupted_discovery_keeps_journal_coverage_from_creation(journal_workflow, monkeypatch):
+    worker, documents, _, request = journal_workflow
+    child = ROOT + '/interrupted-discovery'
+    run = 'journalled-crawl'
+    monkeypatch.setenv('TRACK_SOURCE_INGESTION', 'true')
+    monkeypatch.setenv('INDEX_WRITES_TABLE', worker.invalidator.index_writes_table)
+    client = documents.table.meta.client
+    transact = client.transact_write_items
+
+    def lose_response(*, TransactItems):
+        creates_child = any(action.get('Update', {}).get('Key') == {'item_url': child}
+                            for action in TransactItems)
+        response = transact(TransactItems=TransactItems)
+        if creates_child:
+            raise ConnectionError('Discovery response was lost')
+        return response
+
+    with scraper_writer(CTX, run, start=True, root_url=ROOT):
+        documents.claim_root(ROOT, run)
+        progress = documents.reporter(ROOT, run)
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(client, 'transact_write_items', lose_response)
+            with pytest.raises(ConnectionError, match='Discovery response was lost'):
+                progress.discovered(child, 'page', parent=ROOT)
+
+        progress = documents.reporter(ROOT, run)
+        progress.discovered(child, 'page', parent=ROOT)
+        progress.content(child, 'skipped', reason='no_text')
+        progress.discovered(GRANDCHILD, 'page', parent=CHILD)
+        progress.content(GRANDCHILD, 'skipped', reason='no_text')
+        documents.finish(ROOT, run)
+
+    old_job = submit(request, **request.select(GRANDCHILD, root_url=ROOT))
+    worker.run(old_job, CTX)
+    old_result = status(request, old_job)
+    assert old_result['status'] == 'delete_failed' and 'index history' in old_result['message']
+    assert documents.get(GRANDCHILD)
+
+    new_job = submit(request, **request.select(child, root_url=ROOT))
+    worker.run(new_job, CTX)
+    new_result = status(request, new_job)
+    assert new_result['status'] == 'deleted', new_result
+    assert documents.get(child) is None
+
+
 def test_branch_stops_for_unresolved_journal_writes_and_releases_its_lease(journal_workflow):
     from test_deletion import put, saved
 
@@ -1559,6 +1664,52 @@ def test_old_crawl_cannot_republish_a_deleted_source(workflow, monkeypatch):
     with scraper_writer(CTX, 'new-crawl', start=True):
         with source_writer((key,)):
             pass
+
+
+@pytest.mark.parametrize('stale_read', [False, True], ids=['reserve', 'promote'])
+def test_crawl_delayed_past_lease_release_cannot_recreate_the_deleted_child(workflow, monkeypatch, stale_read):
+    worker, documents, _, request = workflow
+    api = request.api
+    original = api.ddb.get_item(TableName=worker.documents, Key={'item_url': {'S': GRANDCHILD}})
+    job = submit(request, **request.select(GRANDCHILD, root_url=ROOT))
+    clock = int(worker.clock())
+    get_item = api.ddb.get_item
+    waited = False
+    executions = []
+
+    def read_after_deletion(**params):
+        nonlocal waited, clock
+        if not waited and params['TableName'] == worker.documents:
+            assert params['Key'] == {'item_url': {'S': GRANDCHILD}}
+            waited = True
+            worker.run(job, CTX)
+            clock = int(worker.clock()) + 1
+            if stale_read:
+                return original
+        return get_item(**params)
+
+    def start_execution(**params):
+        executions.append(json.loads(params['input']))
+        return {'executionArn': 'crawl-execution'}
+
+    def clock_iso():
+        return datetime.fromtimestamp(clock, UTC).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+
+    monkeypatch.setattr(api.ddb, 'get_item', read_after_deletion)
+    monkeypatch.setattr(api, 'time', lambda: clock)
+    monkeypatch.setattr(api, 'now_iso', clock_iso)
+    monkeypatch.setattr(api, 'sfn', SimpleNamespace(start_execution=start_execution))
+
+    code, _ = request('POST', '/crawl', body={'url': GRANDCHILD})
+    assert status(request, job)['status'] == 'deleted'
+    assert code == 409
+    assert documents.get(GRANDCHILD) is None
+    assert not executions
+
+    code, _ = request('POST', '/crawl', body={'url': GRANDCHILD})
+    assert code == 202
+    assert documents.get(GRANDCHILD)['list_key'] == 'ROOT'
+    assert executions == [{'url': GRANDCHILD, 'depth': 1, 'requested_at': clock_iso()}]
 
 
 def test_item_delete_retries_a_source_being_written(workflow):

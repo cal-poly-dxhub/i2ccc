@@ -161,7 +161,11 @@ class DocumentsStore:
     def _update(self, url: str, sets: dict, *, condition: str, values: dict | None = None,
                 remove: tuple[str, ...] = (), names: dict | None = None,
                 track_new: bool = False, content_changed: bool = False, scope=None) -> bool:
-        """One conditional UpdateItem. False when the condition didn't hold."""
+        """Write the row and any affected root revisions atomically under the ownership fence.
+
+        Tracked rows record their ingestion coverage on creation. Return False if a write
+        condition fails so the caller can respect the current owner's state.
+        """
         names = dict(names or {})
         values = dict(values or {})
         before = None
@@ -205,6 +209,16 @@ class DocumentsStore:
             watch, expected = snapshot_expression(saved)
             condition = f'({condition}) AND {watch}'
             values.update({name: decoder.deserialize(value) for name, value in expected.items()})
+        if track_new:
+            if before is None:
+                before = self.get(url)
+            presence = 'attribute_exists(item_url)' if before else 'attribute_not_exists(item_url)'
+            condition = f'({condition}) AND {presence}'
+            if not before:
+                sets = {**sets, 'tracked_with_ingest_ids': True}
+                if os.environ.get('INDEX_WRITES_TABLE'):
+                    sets['tracked_with_index_journal'] = True
+                    sets.setdefault(PUBLISHED_INDEXABLE_CONTENT, False)
         assignments = []
         for i, (attribute, value) in enumerate(sets.items()):
             names[f'#a{i}'] = attribute
@@ -259,8 +273,7 @@ class DocumentsStore:
                             raise
                         time.sleep(0.02 * (attempt + 1))
             else:
-                response = self.table.update_item(**request, ReturnValues='ALL_OLD' if track_new else 'NONE')
-                before = response.get('Attributes')
+                self.table.update_item(**request)
         except ClientError as exc:
             if _failed_check(exc):
                 return False
@@ -269,13 +282,6 @@ class DocumentsStore:
             ):
                 return False
             raise
-        if track_new and not before:
-            tracking = {'tracked_with_ingest_ids': True}
-            if os.environ.get('INDEX_WRITES_TABLE'):
-                tracking['tracked_with_index_journal'] = True
-                tracking[PUBLISHED_INDEXABLE_CONTENT] = ('if_not_exists', False)
-            self._update(url, tracking, condition='run_id = :owner',
-                         values={':owner': sets['run_id']})
         return True
 
     # --- a crawl's root ------------------------------------------------------------------------
