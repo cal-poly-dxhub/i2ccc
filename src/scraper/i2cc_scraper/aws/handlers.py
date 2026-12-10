@@ -23,6 +23,7 @@ from ..downloader import (Context, DeadlineExceeded, DownloadError, DownloadResu
                           Source, classify_error, crawl_into_store, dedupe, expand,
                           failed_result, ingest as ingest_one)
 from ..downloader.commit import store_keys_for_url
+from ..downloader.drive import drive_publications
 from ..downloader.models import FAILED
 from ..logs import setup_logging
 from ..netguard import validate_start_url
@@ -274,9 +275,10 @@ def plan(event: dict, lambda_context) -> dict:
             progress.note_level(asset['url'], asset['depth'], parent=asset.get('found_on') or '')
     items, failures = [], []
     with _context(lambda_context, drive=True, progress=progress) as ctx:
+        publications = drive_publications(ctx)
         for asset in dedupe(found['assets'], ctx.options):
             try:
-                expanded = expand(asset, ctx)
+                expanded = expand(asset, ctx, publications=publications)
             except Exception as exc:  # one folder that can't be listed doesn't stop the run
                 failures.append(_failure(asset.url, asset.kind, exc, asset.link_text))
                 continue

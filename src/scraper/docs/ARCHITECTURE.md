@@ -298,8 +298,9 @@ worker clears the previous files and index entries. The chatbot uses scraper-tag
 passages only when both the passage and the current Record mark them public and the file or
 video parent ID belongs to that Record. Access reflects the last successful check of each
 file. When a crawl encounters an unavailable folder, it schedules the previously published
-descendants for individual permission checks. This withdraws files that lost inherited access
-and preserves files that remain public on their own.
+descendants for individual permission checks. A crawl also rechecks previously published files
+omitted from a readable parent folder. The file checks withdraw revoked publications and preserve
+files that remain independently public after a move.
 
 What gets downloaded for a file:
 

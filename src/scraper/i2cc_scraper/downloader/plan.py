@@ -6,7 +6,7 @@ from typing import Any, Callable, Iterable, Optional, TYPE_CHECKING
 
 from .api import FETCHERS, as_store, ingest, save_page
 from .commit import _predict_key, deferred_result, failed_result, page_key, store_keys_for_url
-from .drive import Expanded, expand, folder_result
+from .drive import Expanded, drive_publications, expand, folder_result
 from .errors import DeadlineExceeded, DiskFullError, DownloadError, Reason, TransientError, classify_error
 from .google_urls import EXPORT_FORMATS, parse_google_url
 from .models import (DEFERRED, FAILED, _field, Context, DownloadResult, Options,
@@ -104,8 +104,9 @@ def _download_all(entries: Iterable['dict | str | object'], ctx: Context,
     items: list[Source] = []
     failures: dict[str, DownloadResult] = {}           # one per item, even if listed twice
     folders: list[tuple[Source, Expanded]] = []
+    publications = drive_publications(ctx)
     for asset in dedupe(assets, ctx.options):
-        expanded, problem = attempt(asset.url, asset.type, lambda: expand(asset, ctx),
+        expanded, problem = attempt(asset.url, asset.type, lambda: expand(asset, ctx, publications=publications),
                                     asset.link_text)
         if problem:
             results.append(problem)

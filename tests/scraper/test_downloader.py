@@ -12,7 +12,7 @@ from scraper_test_helpers import FIXTURES, etag_route, run_cli
 from i2cc_scraper import downloader
 from i2cc_scraper.downloader import (FAILED, NEW, UNCHANGED, UPDATED, Context, Options,
                                      TransientError)
-from i2cc_scraper.drive_api import DriveAPIError
+from i2cc_scraper.drive_api import DriveAPIError, DriveClient
 
 PDF = b'%PDF-1.4 fake pdf'
 
@@ -731,6 +731,19 @@ def test_expand_public_folder_with_a_private_subfolder(store, monkeypatch):
 def test_expand_raises_when_a_listing_fails_temporarily(store):
     drive = FakeDrive().fail_listing(DriveAPIError(503, 'Drive API HTTP 503: Backend Error'))
     with Context(store, drive=drive) as ctx, pytest.raises(TransientError):
+        downloader.expand(ROOT_URL, ctx)
+
+
+def test_incomplete_drive_listing_page_does_not_complete_expansion(store, monkeypatch):
+    drive = FakeDrive()
+    drive.public.update({'root', 'deck'})
+    client = object.__new__(DriveClient)
+    pages = iter(({'files': [drive.files['deck']], 'nextPageToken': 'second'},
+                  {'files': [], 'incompleteSearch': True}))
+    monkeypatch.setattr(client, '_json', lambda *_: next(pages))
+    monkeypatch.setattr(drive, 'list_folder', client.list_folder)
+    settings = downloader.Config.from_env({'I2CC_REQUIRE_PUBLIC_DRIVE': 'true'})
+    with Context(store, drive=drive, config=settings) as ctx, pytest.raises(TransientError, match='incomplete'):
         downloader.expand(ROOT_URL, ctx)
 
 

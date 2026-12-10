@@ -4,8 +4,9 @@ import logging
 import mimetypes
 import re
 from dataclasses import dataclass, field, replace
+from functools import cache
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urlparse
 
 import requests
@@ -142,7 +143,27 @@ class Expanded:
     title: str = ''                   # the folder's name ('' for a non-folder entry)
 
 
-def expand(entry: 'Source | dict | str', ctx: Context) -> Expanded:
+@dataclass
+class _FolderInventory:
+    unavailable: set[str] = field(default_factory=set)
+    observed_children: dict[str, set[str]] = field(default_factory=dict)
+
+
+def drive_publications(ctx: Context) -> Callable[[], list[Record]]:
+    @cache
+    def read() -> list[Record]:
+        records = []
+        for record in ctx.store.drive_records():
+            ctx.check_deadline()
+            if record.drive_visibility == 'public' and record.files:
+                records.append(record)
+        return records
+
+    return read
+
+
+def expand(entry: 'Source | dict | str', ctx: Context, *,
+           publications: Optional[Callable[[], list[Record]]] = None) -> Expanded:
     """The work items for an entry. A Google Drive folder becomes every file in it and its
     subfolders (each with found_on = the folder it's in, and folder_path = the path, e.g.
     "Slides 2026 / Day 2"); anything else is just itself, with no network request.
@@ -162,7 +183,9 @@ def expand(entry: 'Source | dict | str', ctx: Context) -> Expanded:
     if kind != GOOGLE_DRIVE:
         return Expanded(items=[source])
     expanded = Expanded(items=[])
-    seen, recheck_folders = set(), set()
+    seen = set()
+    inventory = _FolderInventory()
+    publications = publications or drive_publications(ctx)
     try:
         link_kind, file_id = parse_google_url(source.url)
         path = urlparse(source.url).path
@@ -173,10 +196,10 @@ def expand(entry: 'Source | dict | str', ctx: Context) -> Expanded:
         except DriveAPIError as exc:
             if ctx.config.require_public_drive and classify_error(exc).reason in INACCESSIBLE:
                 if link_kind == 'folder':
-                    recheck_folders.add(file_id)
+                    inventory.unavailable.add(file_id)
                 else:
                     if path == '/open':
-                        _queue_folder_rechecks(ctx, {file_id}, seen, expanded)
+                        _queue_folder_rechecks(publications, _FolderInventory(unavailable={file_id}), seen, expanded)
                     if not expanded.items:
                         return Expanded(items=[source])
             raise
@@ -184,14 +207,14 @@ def expand(entry: 'Source | dict | str', ctx: Context) -> Expanded:
             return Expanded(items=[source])
         ctx.progress.discovered(source.url, 'folder', title=source.link_text)
         if meta is not None:
-            _expand_api(ctx, meta, (), seen, recheck_folders, expanded)
+            _expand_api(ctx, meta, (), seen, inventory, expanded)
         else:
-            _expand_public(ctx, file_id, (), seen, recheck_folders, expanded)
+            _expand_public(ctx, file_id, (), seen, inventory, expanded)
     except Exception as exc:
         ctx.progress.discovery(source.url, 'failed', error=str(exc), reason='listing_error')
         _add_listing_failure(expanded, source.url, source.link_text, exc)
-    if recheck_folders:
-        _queue_folder_rechecks(ctx, recheck_folders, seen, expanded)
+    if inventory.unavailable or inventory.observed_children:
+        _queue_folder_rechecks(publications, inventory, seen, expanded)
     log.info('Expanded %s: %d item(s), %d failure(s)', source.url, len(expanded.items),
              len(expanded.failures))
     return expanded
@@ -207,7 +230,7 @@ def _add_listing_failure(expanded: Expanded, url: str, name: str, exc: Exception
 
 
 def _expand_public(ctx: Context, folder_id: str, path: tuple[tuple[str, str], ...], seen: set[str],
-                   recheck_folders: set[str], expanded: Expanded) -> None:
+                   inventory: _FolderInventory, expanded: Expanded) -> None:
     seen.add(folder_id)
     folder_url = f'https://drive.google.com/drive/folders/{folder_id}'
     ctx.progress.discovered(folder_url, 'folder')
@@ -216,14 +239,15 @@ def _expand_public(ctx: Context, folder_id: str, path: tuple[tuple[str, str], ..
         name, entries = list_google_folder(folder_id, ctx.session)
     except (DownloadError, requests.HTTPError) as exc:
         if ctx.config.require_public_drive and classify_error(exc).reason in INACCESSIBLE:
-            recheck_folders.add(folder_id)
+            inventory.unavailable.add(folder_id)
         raise
     if ctx.config.require_public_drive and not entries:
-        recheck_folders.add(folder_id)
+        inventory.unavailable.add(folder_id)
     ctx.progress.discovered(folder_url, 'folder', title=name)
     if not path:
         expanded.title = name
     here = (*path, (folder_id, name))
+    observed = set()
     for entry_name, entry_url in entries:
         ctx.progress.discovered(entry_url, GOOGLE_DRIVE, parent=folder_url, title=entry_name)
         try:
@@ -232,16 +256,19 @@ def _expand_public(ctx: Context, folder_id: str, path: tuple[tuple[str, str], ..
                 ctx.progress.content(entry_url, 'skipped', reason='not_downloadable')
                 continue
             kind, entry_id = parse_google_url(entry_url)
+            observed.add(entry_id)
             ctx.progress.discovered(entry_url, 'folder' if kind == 'folder' else GOOGLE_DRIVE,
                                     parent=folder_url, title=entry_name)
             if kind == 'folder':
                 if entry_id not in seen:
-                    _expand_public(ctx, entry_id, here, seen, recheck_folders, expanded)
+                    _expand_public(ctx, entry_id, here, seen, inventory, expanded)
                 continue
             _add_file(expanded, seen, entry_id, entry_url, entry_name, folder_url, here)
         except Exception as exc:
             ctx.progress.discovery(entry_url, 'failed', error=str(exc), reason='listing_error')
             _add_listing_failure(expanded, entry_url, entry_name, exc)
+    if ctx.config.require_public_drive and entries:
+        inventory.observed_children[folder_id] = observed
     ctx.progress.discovery(folder_url, 'complete')
 
 
@@ -274,24 +301,29 @@ def _queue_recheck(record: Optional[Record], seen: set[str], expanded: Expanded)
     expanded.items.append(Source(url, GOOGLE_DRIVE, link_text=record.link_text))
 
 
-def _queue_folder_rechecks(ctx: Context, folders: set[str], seen: set[str], expanded: Expanded) -> None:
-    for record in ctx.store.drive_records():
-        ctx.check_deadline()
-        if record.drive_visibility != 'public' or not record.files:
+def _queue_folder_rechecks(publications: Callable[[], list[Record]], inventory: _FolderInventory,
+                           seen: set[str], expanded: Expanded) -> None:
+    for record in publications():
+        file_id = record.key.split('/', 1)[1]
+        if f'file:{file_id}' in seen:
             continue
-        if folders.intersection(record.drive_folder_ids) or any(
-                _matches_folder(url, folders) for url in (*record.found_on, record.parent_folder_url)):
+        parents = {folder_id for url in (*record.found_on, record.parent_folder_url)
+                   if (folder_id := _folder_id(url))}
+        listed_parents = parents.intersection(inventory.observed_children)
+        missing = listed_parents and all(file_id not in inventory.observed_children[parent] for parent in listed_parents)
+        if missing or inventory.unavailable.intersection(parents.union(record.drive_folder_ids)):
             _queue_recheck(record, seen, expanded)
 
 
-def _matches_folder(url: str, folders: set[str]) -> bool:
+def _folder_id(url: str) -> str:
     try:
         if classify_url(url) == GOOGLE_DRIVE:
             kind, ident = parse_google_url(url)
-            return kind == 'folder' and ident in folders
+            if kind == 'folder':
+                return ident
     except (ValueError, DownloadError):
         pass
-    return False
+    return ''
 
 
 def _no_file_form(url: str) -> bool:
@@ -302,14 +334,14 @@ def _no_file_form(url: str) -> bool:
 
 
 def _expand_api(ctx: Context, meta: dict, path: tuple[tuple[str, str], ...], seen: set[str],
-                recheck_folders: set[str], expanded: Expanded) -> None:
+                inventory: _FolderInventory, expanded: Expanded) -> None:
     from ..drive_api import DriveAPIError, FOLDER, GOOGLE_APPS_PREFIX, SHORTCUT
 
     require_public = ctx.config.require_public_drive
     folder_id = meta['id']
     if not path:
         if require_public and not ctx.drive.has_public_access(folder_id):
-            recheck_folders.add(folder_id)
+            inventory.unavailable.add(folder_id)
             raise DownloadError('Public access to this Drive folder could not be verified.', Reason.ACCESS_DENIED)
         expanded.title = meta.get('name', '')
     seen.add(folder_id)
@@ -321,8 +353,13 @@ def _expand_api(ctx: Context, meta: dict, path: tuple[tuple[str, str], ...], see
         children = ctx.drive.list_folder(folder_id)
     except DriveAPIError as exc:
         if require_public and classify_error(exc).reason in INACCESSIBLE:
-            recheck_folders.add(folder_id)
+            inventory.unavailable.add(folder_id)
         raise
+    if require_public:
+        inventory.observed_children[folder_id] = {
+            child['shortcutDetails']['targetId'] if child['mimeType'] == SHORTCUT else child['id']
+            for child in children
+        }
     for child in children:
         child_url = _drive_web_url(child)
         public = not require_public
@@ -330,15 +367,21 @@ def _expand_api(ctx: Context, meta: dict, path: tuple[tuple[str, str], ...], see
             if child['mimeType'] == SHORTCUT:
                 target_id = child['shortcutDetails']['targetId']
                 if require_public and not ctx.drive.has_public_access(child['id']):
-                    recheck_folders.add(target_id)
+                    inventory.unavailable.add(target_id)
                     _queue_recheck(ctx.store.get(make_key('google_drive', target_id)), seen, expanded)
                     continue
-                child = ctx.drive.get(target_id, resolve_shortcut=False)
+                try:
+                    child = ctx.drive.get(target_id, resolve_shortcut=False)
+                except DriveAPIError as exc:
+                    if require_public and classify_error(exc).reason in INACCESSIBLE:
+                        inventory.unavailable.add(target_id)
+                        _queue_recheck(ctx.store.get(make_key('google_drive', target_id)), seen, expanded)
+                    raise
                 child_url = _drive_web_url(child)
             mime = child['mimeType']
             if require_public and not ctx.drive.has_public_access(child['id']):
                 if mime == FOLDER:
-                    recheck_folders.add(child['id'])
+                    inventory.unavailable.add(child['id'])
                 else:
                     _queue_recheck(ctx.store.get(make_key('google_drive', child['id'])), seen, expanded)
                 continue
@@ -347,7 +390,7 @@ def _expand_api(ctx: Context, meta: dict, path: tuple[tuple[str, str], ...], see
                                     parent=folder_url, title=child.get('name', ''))
             if mime == FOLDER:
                 if child['id'] not in seen:
-                    _expand_api(ctx, child, here, seen, recheck_folders, expanded)
+                    _expand_api(ctx, child, here, seen, inventory, expanded)
                 continue
             if mime.startswith(GOOGLE_APPS_PREFIX) and mime not in NATIVE_KINDS:
                 log.info('Ignoring "%s": a Google %s has no file form', child.get('name'),
