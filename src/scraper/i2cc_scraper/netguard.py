@@ -1,15 +1,15 @@
-"""Validate crawl start URLs and check redirect hosts before sending requests.
-
-DNS checks do not pin the connection address. Network egress controls must enforce
-the public-address boundary for the actual connection.
-"""
+"""Validate crawl start URLs and connect guarded HTTP requests to public addresses."""
 import ipaddress
 import socket
+import sys
 from typing import Optional
 from urllib.parse import urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 
 from . import config as config_module
 from .config import Config
@@ -56,33 +56,99 @@ def domain_allowed(host: str, domains: tuple[str, ...] | list[str] | set[str]) -
 
 
 def check_host(host: str) -> None:
-    """Raise UnsafeURLError if host is, or resolves to, a non-public address. A name that
-    doesn't resolve is left for the HTTP request to fail on."""
+    try:
+        _public_addresses(host)
+    except _UnsafePeer as exc:
+        raise UnsafeURLError(str(exc)) from exc
+
+
+class _UnsafePeer(ValueError):
+    """Keep destination rejections out of urllib3's I/O retry handling."""
+
+
+def _public_addresses(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
     host = host.strip('[]')
     try:
         addresses = [ipaddress.ip_address(host)]
     except ValueError:
         try:
-            infos = _resolve(host)
-        except (socket.gaierror, UnicodeError):
-            return
-        addresses = [ipaddress.ip_address(info[4][0].split('%', 1)[0]) for info in infos]
+            addresses = [ipaddress.ip_address(info[4][0]) for info in _resolve(host)]
+        except (OSError, ValueError) as exc:
+            raise _UnsafePeer(f'Could not resolve a public address for {host}') from exc
+    if not addresses:
+        raise _UnsafePeer(f'Could not resolve a public address for {host}')
+    public = []
     for address in addresses:
-        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
-            address = address.ipv4_mapped
-        if not address.is_global:
-            raise UnsafeURLError(f'{host} is a private or internal address ({address}); '
-                                 'refusing to connect')
+        if isinstance(address, ipaddress.IPv6Address) and address.scope_id is None:
+            address = address.ipv4_mapped or address
+        private_ipv6 = isinstance(address, ipaddress.IPv6Address) and (
+            address.scope_id is not None or address.is_site_local)
+        if private_ipv6 or not address.is_global or address.is_multicast or address.is_reserved:
+            raise _UnsafePeer(f'{host} is a private or internal address ({address}); '
+                              'refusing to connect')
+        public.append(address)
+    return list(dict.fromkeys(public))
 
 
 def _resolve(host: str) -> list:
     return socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
 
 
+class _PublicConnection:
+    def _new_conn(self) -> socket.socket:
+        addresses = _public_addresses(self._dns_host)
+        sys.audit('http.client.connect', self, self.host, self.port)
+        last_error = None
+        for address in addresses:
+            family = socket.AF_INET if address.version == 4 else socket.AF_INET6
+            sock = None
+            try:
+                sock = socket.socket(family, socket.SOCK_STREAM)
+                for option in self.socket_options or ():
+                    sock.setsockopt(*option)
+                sock.settimeout(self.timeout)
+                if self.source_address:
+                    sock.bind(self.source_address)
+                sock.connect((str(address), self.port))
+                return sock
+            except OSError as exc:
+                if sock is not None:
+                    sock.close()
+                last_error = exc
+        if isinstance(last_error, TimeoutError):
+            raise ConnectTimeoutError(self, f'Connection to {self.host} timed out') from last_error
+        raise NewConnectionError(
+            self, f'Failed to connect to {self.host}: {last_error}') from last_error
+
+
+class _PublicHTTPConnection(_PublicConnection, HTTPConnection):
+    pass
+
+
+class _PublicHTTPSConnection(_PublicConnection, HTTPSConnection):
+    pass
+
+
+class _PublicHTTPPool(HTTPConnectionPool):
+    ConnectionCls = _PublicHTTPConnection
+
+
+class _PublicHTTPSPool(HTTPSConnectionPool):
+    ConnectionCls = _PublicHTTPSConnection
+
+
 class GuardedAdapter(HTTPAdapter):
-    """An HTTPAdapter that runs check_host() on every request before sending it. requests
-    sends each redirect hop through the adapter, so redirects are checked too."""
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            'http': _PublicHTTPPool, 'https': _PublicHTTPSPool,
+        }
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        raise UnsafeURLError('Proxies are unavailable in guarded mode')
 
     def send(self, request, *args, **kwargs):
-        check_host(urlparse(request.url).hostname or '')
-        return super().send(request, *args, **kwargs)
+        try:
+            return super().send(request, *args, **kwargs)
+        except _UnsafePeer as exc:
+            raise UnsafeURLError(str(exc), request=request) from exc

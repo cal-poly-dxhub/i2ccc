@@ -19,7 +19,7 @@ dependencies = [
 [project.optional-dependencies]
 # YouTube downloads. yt-dlp must be kept current -- YouTube changes break old versions -- so
 # it is a range with no upper bound. It also wants a JavaScript runtime (deno or node) on PATH.
-youtube = ["yt-dlp>=2025.10"]
+youtube = ["yt-dlp>=2026.10.26", "yt-dlp-ejs>=0.8.0"]
 tui = ["textual>=1.0"]
 # Running in AWS (i2cc_scraper.aws): S3 conditional writes need boto3 1.36+.
 aws = ["boto3>=1.36,<2", "opensearch-py>=2.6,<4"]

@@ -14,5 +14,6 @@ RUN pip install --no-cache-dir -r /build/requirements.txt \
 
 # Only /tmp is writable in Lambda: caches go there.
 ENV HOME=/tmp XDG_CACHE_HOME=/tmp/.cache DENO_DIR=/tmp/.deno
+ENV YTDLP_NO_PLUGINS=1
 
 CMD ["i2cc_scraper.aws.handlers.crawl"]
