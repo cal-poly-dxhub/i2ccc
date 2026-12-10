@@ -42,6 +42,7 @@ def lambda_handler(event, context):
     """
     try:
         s3_uri = event.get("s3_uri")
+        etag = event.get("original_data", {}).get("etag", "")
         if not s3_uri:
             raise ValueError("Missing 's3_uri' in event")
 
@@ -65,12 +66,13 @@ def lambda_handler(event, context):
         s3_client.copy_object(
             CopySource=copy_source,
             Bucket=bucket,
-            Key=quarantine_key
+            Key=quarantine_key,
+            **({"CopySourceIfMatch": etag} if etag else {}),
         )
         logger.info(f"Copied to quarantine: {quarantine_key}")
 
         # Delete original file
-        s3_client.delete_object(Bucket=bucket, Key=key)
+        s3_client.delete_object(Bucket=bucket, Key=key, **({"IfMatch": etag} if etag else {}))
         logger.info(f"Deleted original file: {key}")
 
         quarantine_s3_uri = f"s3://{bucket}/{quarantine_key}"

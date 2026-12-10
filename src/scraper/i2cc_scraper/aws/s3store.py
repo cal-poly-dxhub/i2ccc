@@ -40,6 +40,7 @@ from requests.utils import requote_uri
 from ..downloader.errors import TransientError
 from ..store import (METADATA_SUFFIX, STAGING_DIR, UNCHECKED, ConflictError, Content, Record,
                      Staged, check_expected, check_key, check_suffix)
+from .writer_gate import source_mutation
 
 log = logging.getLogger('i2cc_scraper.aws')
 
@@ -198,6 +199,7 @@ class S3Store:
     def discard(self, staged: Staged) -> None:
         self.client.delete_object(Bucket=self.bucket, Key=staged.ref)
 
+    @source_mutation
     def put(self, record: Record, files: list[tuple[str, Content]],
             keep_other_files: bool = False, expected: object = UNCHECKED) -> Record:
         check_key(record.key)
@@ -239,6 +241,7 @@ class S3Store:
         self._invalidate(dropped + rewritten, strict=False)  # in case ingestion ran meanwhile
         return record
 
+    @source_mutation
     def put_record(self, record: Record, expected: object = UNCHECKED) -> None:
         check_key(record.key)
         current = self.get(record.key)
@@ -249,6 +252,7 @@ class S3Store:
             self._refresh_metadata(current, record)
         self._remove_leftovers(record)
 
+    @source_mutation
     def delete(self, key: str) -> None:
         """The Record goes first, so a crash in between leaves unlisted objects (removed by the
         next write to the key), never a Record listing missing files."""

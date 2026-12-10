@@ -20,6 +20,7 @@ can't overwrite a newer one, and only one crawl of a root runs at a time (claim_
 """
 import time
 from datetime import datetime, timezone
+from functools import wraps
 
 import boto3
 from botocore.exceptions import ClientError
@@ -27,6 +28,7 @@ from botocore.exceptions import ClientError
 from ..downloader.commit import store_keys_for_url
 from ..url_classifier import (FILE, GOOGLE_DRIVE, PANOPTO, YOUTUBE, classify_url,
                               file_extension)
+from .writer_gate import SourceDeletionInProgress, source_writer
 
 ROOT = 'ROOT'
 IN_PROGRESS = 'crawl_in_progress'
@@ -119,6 +121,17 @@ def _failed_check(exc: ClientError) -> bool:
     return exc.response.get('Error', {}).get('Code') == 'ConditionalCheckFailedException'
 
 
+def source_row_write(method):
+    @wraps(method)
+    def update(self, url, *args, **kwargs):
+        try:
+            with source_writer(store_keys_for_url(url)):
+                return method(self, url, *args, **kwargs)
+        except SourceDeletionInProgress:
+            return False  # The crawl can continue with its other sources.
+    return update
+
+
 class DocumentsStore:
     def __init__(self, table_name: str, *, table=None, clock=time.time):
         self.table = table if table is not None else boto3.resource('dynamodb').Table(table_name)
@@ -130,6 +143,7 @@ class DocumentsStore:
     def get(self, url: str) -> dict | None:
         return self.table.get_item(Key={'item_url': url}, ConsistentRead=True).get('Item')
 
+    @source_row_write
     def _update(self, url: str, sets: dict, *, condition: str, values: dict | None = None,
                 remove: tuple[str, ...] = (), names: dict | None = None,
                 track_new: bool = False) -> bool:
@@ -312,6 +326,7 @@ class DocumentsProgress:
             return int(row['level']) + 1
         return 1
 
+    @source_row_write
     def _forget_folder(self, url):
         """A link the crawl stored as a file turned out to be a folder: drop the row it made."""
         try:

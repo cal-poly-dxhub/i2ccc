@@ -1,7 +1,7 @@
 # stacks/main_stack.py
 
 
-from aws_cdk import Stack
+from aws_cdk import CfnParameter, Stack
 from aws_cdk import aws_stepfunctions as sfn
 from constructs import Construct
 
@@ -152,6 +152,11 @@ class RagChatbotStack(Stack):
         scraper_state_machine = sfn.StateMachine.from_state_machine_name(
             self, "ScraperStateMachineRef", scraper_state_machine_name
         )
+        source_scoped_deletion = CfnParameter(
+            self, "SourceScopedDeletion", type="String", default="disabled",
+            allowed_values=["disabled", "enabled"],
+            description="Enable source leases after the updated writers are deployed and prior workflows have ended.",
+        ).value_as_string
 
         # Admin UI backend: sources, crawl/ingest status, rerun and delete
         admin_api = AdminApi(
@@ -163,6 +168,7 @@ class RagChatbotStack(Stack):
             run_table=ingest_stack.run_table,
             ingestion_state_machine=ingest_stack.state_machine,
             scraper_state_machine=scraper_state_machine,
+            source_scoped_deletion=source_scoped_deletion,
             function_name=admin_function_name,
         )
 
@@ -195,6 +201,7 @@ class RagChatbotStack(Stack):
             # The scraper reports each crawl into the admin dashboard's documents table
             documents_table=admin_api.documents_table,
             deletions_table=admin_api.deletions_table,
+            source_scoped_deletion=source_scoped_deletion,
             lock_table=ingest_stack.lock_table,
             state_machine_name=scraper_state_machine_name,
             key_prefix=scraper_prefix,

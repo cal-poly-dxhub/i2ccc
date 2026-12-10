@@ -39,6 +39,7 @@ DOCUMENTS_TABLE = os.environ["DOCUMENTS_TABLE"]
 LOCK_TABLE = os.environ["LOCK_TABLE"]
 RUN_TABLE = os.environ["RUN_TABLE"]
 DELETIONS_TABLE = os.environ.get("DELETIONS_TABLE")
+SOURCE_SCOPED_DELETION = os.environ.get("SOURCE_SCOPED_DELETION") == "enabled"
 ROOT_QUERY_GSI_NAME = os.environ["ROOT_QUERY_GSI_NAME"]
 # Children of a root, keyed on root_url and sorted by crawl_ts (docs/admin-table-design.md)
 CHILDREN_GSI_NAME = os.environ.get("CHILDREN_GSI_NAME", "sort_children_within_root")
@@ -525,10 +526,18 @@ def put_operation(operation: dict) -> dict:
                     "ConditionExpression": "attribute_not_exists(operation_id)"}}
 
 
-def deletion_queue_condition() -> dict:
+def may_use_source_lease(row: dict) -> bool:
+    return (SOURCE_SCOPED_DELETION and bool(row.get("store_key", {}).get("S"))
+            and row.get("tracked_with_ingest_ids") == {"BOOL": True}
+            and row.get("ingest_identity_since_creation") == {"BOOL": True})
+
+
+def deletion_queue_condition(*, allow_ingest=False) -> dict:
+    condition = "(attribute_not_exists(branch_delete) OR expires_at <= :now)"
+    if not allow_ingest:
+        condition = "attribute_not_exists(execution_arn) AND " + condition
     return {"ConditionCheck": {"TableName": LOCK_TABLE, "Key": {"PK": {"S": LOCK_KEY}},
-                               "ConditionExpression": "attribute_not_exists(execution_arn) AND "
-                                                      "(attribute_not_exists(branch_delete) OR expires_at <= :now)",
+                               "ConditionExpression": condition,
                                "ExpressionAttributeValues": {":now": {"N": str(int(time()))}}}}
 
 
@@ -553,7 +562,8 @@ def request_single_delete(request: DeleteRequest):
     if deletion_active(row):
         operation_id = row["delete_operation_id"]["S"]
         return {"operation_id": operation_id, "status": row["delete_status"]["S"]}, 202
-    if row.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS or ingest_lock_held():
+    allow_ingest = may_use_source_lease(row)
+    if row.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS or (not allow_ingest and ingest_lock_held()):
         audit("delete_document", "busy", url=request.url, root_url=request.root_url)
         return {"message": "A crawl or ingestion is active. Try again when it finishes."}, 409
 
@@ -563,7 +573,8 @@ def request_single_delete(request: DeleteRequest):
     if request.root_url is not None:
         operation["root_url"] = {"S": request.root_url}
     try:
-        ddb.transact_write_items(TransactItems=[deletion_queue_condition(), reserve_document(request.url, row, operation),
+        ddb.transact_write_items(TransactItems=[deletion_queue_condition(allow_ingest=allow_ingest),
+                                                 reserve_document(request.url, row, operation),
                                                  put_operation(operation)])
     except ddb.exceptions.TransactionCanceledException as exc:
         if deletion_queue_busy(exc):
@@ -642,7 +653,10 @@ def request_group_delete(request: GroupDeleteRequest):
         return replay_delete(saved, request_hash)
 
     urls = [item.url for item in request.items]
-    projection = ", ".join(("item_url", *DELETE_GENERATION, *DELETE_FIELDS))
+    fields = ("item_url", *DELETE_GENERATION, *DELETE_FIELDS)
+    if SOURCE_SCOPED_DELETION and len(urls) == 1:
+        fields += ("store_key", "tracked_with_ingest_ids", "ingest_identity_since_creation")
+    projection = ", ".join(fields)
     snapshots = rows = document_items(urls, projection, consistent=True)
     operation = delete_operation(operation_id)
     operation["request_hash"] = {"S": request_hash}
@@ -653,8 +667,10 @@ def request_group_delete(request: GroupDeleteRequest):
                         for url, member in zip(urls, members) if member["status"] == {"S": "queued"}]
         operation["members"] = {"L": [{"M": member} for member in members]}
         operation["status"] = {"S": "queued" if reservations else "delete_failed"}
+        allow_ingest = len(urls) == 1 and may_use_source_lease(rows.get(urls[0], {}))
         try:
-            ddb.transact_write_items(TransactItems=[deletion_queue_condition(), put_operation(operation), *reservations])
+            ddb.transact_write_items(TransactItems=[deletion_queue_condition(allow_ingest=allow_ingest),
+                                                     put_operation(operation), *reservations])
         except ddb.exceptions.TransactionCanceledException as exc:
             if saved := operation_get(operation_id):
                 return replay_delete(saved, request_hash)

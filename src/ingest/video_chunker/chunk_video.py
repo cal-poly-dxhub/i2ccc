@@ -149,7 +149,8 @@ def lambda_handler(event, context):
         name_without_ext = os.path.splitext(filename)[0]
         ext = os.path.splitext(filename)[1]
 
-        original = s3_client.head_object(Bucket=bucket, Key=key)
+        etag = event.get("etag", "")
+        original = s3_client.head_object(Bucket=bucket, Key=key, **({"IfMatch": etag} if etag else {}))
         source_metadata = original.get("Metadata", {})
         validate_scraper_metadata(s3_uri, source_metadata)
         scraper_key = source_metadata.get("scraper-key")
@@ -205,6 +206,7 @@ def lambda_handler(event, context):
             )
 
             chunk_s3_uri = f"s3://{bucket}/{chunk_key}"
+            chunk_etag = s3_client.head_object(Bucket=bucket, Key=chunk_key)["ETag"] if etag else ""
             chunk_results.append({
                 "chunk_num": chunk_num,
                 "s3_uri": chunk_s3_uri,
@@ -214,7 +216,8 @@ def lambda_handler(event, context):
                 "duration": chunk["duration"],
                 "lambda_name": event.get("lambda_name", "process-video"),
                 "data_type": event.get("data_type", "mp4"),
-                "timestamp": event.get("timestamp")
+                "timestamp": event.get("timestamp"),
+                "etag": chunk_etag,
             })
 
             # Clean up local chunk file
@@ -225,10 +228,12 @@ def lambda_handler(event, context):
         original_deleted = False
         try:
             logger.info(f"Deleting original large video from S3: {bucket}/{key}")
-            s3_client.delete_object(Bucket=bucket, Key=key)
+            s3_client.delete_object(Bucket=bucket, Key=key, **({"IfMatch": etag} if etag else {}))
             original_deleted = True
             logger.info(f"Successfully deleted original video from S3: {s3_uri}")
         except Exception as e:
+            if etag:
+                raise
             # Log error but don't fail the entire operation since chunks are already created
             logger.error(f"Warning: Failed to delete original video from S3: {str(e)}")
             logger.error("Chunks were successfully created, but original file remains in S3")

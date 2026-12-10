@@ -38,11 +38,11 @@ dynamodb = boto3.resource("dynamodb")
 processed_files_table = dynamodb.Table(PROCESSED_FILES_TABLE)
 
 
-def main(media_file_uri, transcribe_uri, metadata):
+def main(media_file_uri, transcribe_uri, metadata, etag=""):
     pipeline_start_time = time.time()
 
     # Check if file has already been processed
-    if is_file_processed(processed_files_table, media_file_uri):
+    if is_file_processed(processed_files_table, media_file_uri, etag):
         logger.info(
             f"File {media_file_uri} has already been processed. Skipping."
         )
@@ -174,7 +174,7 @@ def main(media_file_uri, transcribe_uri, metadata):
     )
 
     # Mark file as processed in DynamoDB
-    mark_file_processed(processed_files_table, media_file_uri, "video_processor")
+    mark_file_processed(processed_files_table, media_file_uri, "video_processor", etag)
 
     return True
 
@@ -201,26 +201,25 @@ def run():
     try:
         input_data = json.loads(step_function_input)
 
-        transcript_uri = input_data["TranscriptionJob"]["Transcript"][
+        job = input_data.get("transcribe", input_data)["TranscriptionJob"]
+        etag = input_data.get("etag", "")
+        transcript_uri = job["Transcript"][
             "TranscriptFileUri"
         ]
 
-        job_name = input_data["TranscriptionJob"]["TranscriptionJobName"]
-        media_file_uri = input_data["TranscriptionJob"]["Media"]["MediaFileUri"]
-
-        # Get metadata from S3 custom metadata instead of transcribe tags
-        metadata = get_s3_metadata(media_file_uri)
+        media_file_uri = job["Media"]["MediaFileUri"]
 
     except Exception as e:
         logger.error(f"Error processing step function input: {e}")
         sys.exit(1)
 
-    result = main(media_file_uri, transcript_uri, metadata)
+    with media_writer(media_file_uri, etag):
+        metadata = get_s3_metadata(media_file_uri, etag=etag)
+        result = main(media_file_uri, transcript_uri, metadata, etag)
     print(result)
 
     sys.exit(0 if result else 1)
 
 
 if __name__ == "__main__":
-    with media_writer():
-        run()
+    run()
