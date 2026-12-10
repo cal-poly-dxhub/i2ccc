@@ -128,11 +128,16 @@ release them. Ingestion picks up the new publication on its next run.
 ### Rollout
 
 Pause new crawls, ingestion runs, and dashboard deletions before updating the scraper,
-ingestion processors, and chatbot together. Let running workloads finish and confirm that
-their Lambdas and media tasks have exited. Older workers can still write after a workflow stops
-and can bypass the new index-write journal. Keep `SourceScopedDeletion` disabled until the
-updated writers are active and the old tasks have drained. Verify the journal, retirement
-worker, and Drive visibility filter in the deployed environment before resuming normal runs.
+ingestion processors, and chatbot together. Let queued and recovering deletion jobs reach a
+terminal status. Wait for running crawls, ingestion runs, Lambda invocations and media tasks
+to finish. Older writers use the previous locking protocol and can outlive their workflow.
+Deploy the stack with `cdk deploy`. Verify the journal, retirement worker and Drive
+visibility filter before resuming submissions.
+
+Each deletion reserves the selected dashboard entry. During cleanup the worker holds a
+lease keyed by the selected URL. Selecting a branch also covers descendants through their
+recorded parent links. Independent siblings can be deleted or indexed concurrently.
+The full-ingestion lock still limits the stack to one full ingestion run at a time.
 
 #### Rebuild an index that needs reconciliation
 
@@ -228,10 +233,10 @@ generic S3 or DynamoDB read/write bundles:
 | Report | Read run inputs/results; write `report.json` | `GetItem`, `UpdateItem`; `Query` on `sort_children_within_root` | None |
 | Failure | None | as Report | None |
 | Reconciler | None | as Report, plus `Query` on `query_all_roots` | Describe this state machine's executions |
-| Retirement | Read and update Records, list and delete markers and retired content, delete completed tombstones | None | Check ingestion leases, reconcile index writes, clear retired processed-file rows and vectors |
+| Retirement | Read and update Records, list and delete markers and retired content, delete completed tombstones | Read and check ownership | Check ingestion leases, reconcile index writes, clear retired processed-file rows and vectors |
 
-The state machine role starts its Distributed Map child executions. Document-row updates use
-conditional `UpdateItem`, with ownership enforced by the conditions in `documents.py`.
+The state machine role starts its Distributed Map child executions. Writers also use
+`ConditionCheckItem` on the documents table to verify the ownership path when admitting work.
 
 Content access is confined to the scraper's `pages/`, `files/`, `google_drive/`, `youtube/`,
 and `panopto/` paths and their quarantine paths. Bucket listing requires a permitted `s3:prefix`.

@@ -213,7 +213,7 @@ def run():
         logger.error(f"Error processing step function input: {e}")
         sys.exit(1)
 
-    with media_writer(media_file_uri, etag):
+    with media_writer(media_file_uri, etag, input_data.get("execution_start")):
         metadata = get_s3_metadata(media_file_uri, etag=etag)
         result = main(media_file_uri, transcript_uri, metadata, etag)
     print(result)

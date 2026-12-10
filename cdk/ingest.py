@@ -406,7 +406,8 @@ class RagIngest(Construct):
             self, "IngestionStatusHandler",
             runtime=lambda_.Runtime.PYTHON_3_13,
             handler="routing.ingestion_status.handler",
-            code=lambda_.Code.from_asset(INGEST_DIR, exclude=[ROUTING_VIDEO_PARTS]),
+            code=lambda_.Code.from_asset(INGEST_DIR, exclude=[ROUTING_VIDEO_PARTS],
+                                         follow_symlinks=SymlinkFollowMode.EXTERNAL),
             timeout=Duration.minutes(5),
             environment={"INGESTION_STATUS_TABLE": status_table.table_name,
                          "PROCESSED_FILES_TABLE": processed_files_table.table_name},
@@ -423,6 +424,7 @@ class RagIngest(Construct):
             "TextLambda",
             code=lambda_.DockerImageCode.from_image_asset(
                 directory=INGEST_DIR,
+                follow_symlinks=SymlinkFollowMode.EXTERNAL,
                 file="text/Dockerfile",
                 asset_name="text-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
@@ -446,6 +448,7 @@ class RagIngest(Construct):
             "PDFProcessingLambda",
             code=lambda_.DockerImageCode.from_image_asset(
                 directory=INGEST_DIR,
+                follow_symlinks=SymlinkFollowMode.EXTERNAL,
                 file="pdf/Dockerfile",
                 asset_name="pdf-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
@@ -517,6 +520,7 @@ class RagIngest(Construct):
             "CheckFileSizeLambda",
             code=lambda_.DockerImageCode.from_image_asset(
                 directory=INGEST_DIR,
+                follow_symlinks=SymlinkFollowMode.EXTERNAL,
                 file="video_chunker/Dockerfile.light",
                 cmd=["check_file_size.lambda_handler"],
                 asset_name="ingest-light-service",
@@ -546,6 +550,7 @@ class RagIngest(Construct):
             "ChunkVideoLambda",
             code=lambda_.DockerImageCode.from_image_asset(
                 directory=INGEST_DIR,
+                follow_symlinks=SymlinkFollowMode.EXTERNAL,
                 file="video_chunker/Dockerfile",
                 asset_name="video-chunker-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
@@ -581,6 +586,7 @@ class RagIngest(Construct):
             "QuarantineFailedFileLambda",
             code=lambda_.DockerImageCode.from_image_asset(
                 directory=INGEST_DIR,
+                follow_symlinks=SymlinkFollowMode.EXTERNAL,
                 file="video_chunker/Dockerfile.light",
                 cmd=["quarantine_failed_file.lambda_handler"],
                 asset_name="ingest-light-service",
@@ -624,6 +630,7 @@ class RagIngest(Construct):
             "VideoContainer",
             image=ecs.ContainerImage.from_asset(
                 directory=INGEST_DIR,
+                follow_symlinks=SymlinkFollowMode.EXTERNAL,
                 file="video/Dockerfile",
                 asset_name="video-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
@@ -656,6 +663,7 @@ class RagIngest(Construct):
             "AudioContainer",
             image=ecs.ContainerImage.from_asset(
                 directory=INGEST_DIR,
+                follow_symlinks=SymlinkFollowMode.EXTERNAL,
                 file="audio/Dockerfile",
                 asset_name="audio-service",
                 platform=ecr_assets.Platform.LINUX_AMD64,
@@ -693,7 +701,12 @@ class RagIngest(Construct):
         def writer_permissions(principal):
             principal.add_to_policy(iam.PolicyStatement(
                 actions=["dynamodb:ConditionCheckItem"], resources=[lock_table.table_arn],
-                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": [LOCK_KEY, "source-delete#*"]},
+                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["item-delete#*", "delete-route#*"]},
+                            "Null": {"dynamodb:LeadingKeys": "false"}},
+            ))
+            principal.add_to_policy(iam.PolicyStatement(
+                actions=["dynamodb:GetItem"], resources=[lock_table.table_arn],
+                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["delete-route#*"]},
                             "Null": {"dynamodb:LeadingKeys": "false"}},
             ))
             principal.add_to_policy(iam.PolicyStatement(
@@ -705,9 +718,6 @@ class RagIngest(Construct):
         for fn in (routing_lambda, text_lambda, pdf_lambda, chunk_video_lambda, quarantine_lambda):
             fn.add_environment("LOCK_TABLE", lock_table.table_name)
             writer_permissions(fn.role)
-        routing_lambda.add_to_role_policy(iam.PolicyStatement(
-            actions=["dynamodb:Scan"], resources=[lock_table.table_arn],
-        ))
         for fn in (text_lambda, pdf_lambda, chunk_video_lambda, quarantine_lambda):
             fn.add_environment("SCRAPER_PREFIX", scraper_prefix)
         for container in (audio_container, video_container):
@@ -723,11 +733,17 @@ class RagIngest(Construct):
                 resources=[index_writes_table.table_arn],
             ))
         status_fn.add_environment("LOCK_TABLE", lock_table.table_name)
-        status_fn.add_to_role_policy(iam.PolicyStatement(
-            actions=["dynamodb:ConditionCheckItem"], resources=[lock_table.table_arn],
-            conditions={"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": [LOCK_KEY]},
-                        "Null": {"dynamodb:LeadingKeys": "false"}},
-        ))
+        for fn in (routing_lambda, status_fn):
+            fn.add_to_role_policy(iam.PolicyStatement(
+                actions=["dynamodb:ConditionCheckItem"], resources=[lock_table.table_arn],
+                conditions={"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": [LOCK_KEY]},
+                            "Null": {"dynamodb:LeadingKeys": "false"}},
+            ))
+            fn.add_to_role_policy(iam.PolicyStatement(
+                actions=["dynamodb:GetItem", "dynamodb:ConditionCheckItem"], resources=[lock_table.table_arn],
+                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["item-delete#*"]},
+                            "Null": {"dynamodb:LeadingKeys": "false"}},
+            ))
 
         # One row per execution with its progress counters (total, completed, failed).
         # The unlock function sets expires_at when the execution ends.
@@ -834,11 +850,7 @@ class RagIngest(Construct):
                     sfn.JsonPath.string_at("$$.Execution.Id")
                 ),
             },
-            condition_expression="attribute_not_exists(PK) OR "
-                                 "(attribute_exists(delete_owner) AND delete_deadline <= :start)",
-            expression_attribute_values={
-                ":start": tasks.DynamoAttributeValue.from_string(sfn.JsonPath.string_at("$$.Execution.StartTime")),
-            },
+            condition_expression="attribute_not_exists(PK)",
             result_path=sfn.JsonPath.DISCARD,
         )
 
@@ -855,7 +867,11 @@ class RagIngest(Construct):
                 "RUN_TABLE_NAME": run_table.table_name,
             },
         )
-        lock_table.grant_write_data(ingest_unlock_fn)
+        ingest_unlock_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["dynamodb:DeleteItem"], resources=[lock_table.table_arn],
+            conditions={"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": [LOCK_KEY]},
+                        "Null": {"dynamodb:LeadingKeys": "false"}},
+        ))
         run_table.grant_write_data(ingest_unlock_fn)
 
         #################################################################################
@@ -1022,6 +1038,7 @@ class RagIngest(Construct):
                 "start_time.$": "$$.Map.Item.Value.start_time",
                 "duration.$": "$$.Map.Item.Value.duration",
                 "etag.$": "$$.Map.Item.Value.etag",
+                "execution_start.$": "$.execution_start",
             },
         )
 
@@ -1407,6 +1424,7 @@ class RagIngest(Construct):
                 **{field: sfn.JsonPath.string_at(f"$$.Map.Item.Value.{field}") for field in
                    ("bucket", "key", "lambda_name", "s3_uri", "data_type", "timestamp", "etag")},
                 "execution": sfn.JsonPath.string_at("$$.Execution.Id"),
+                "execution_start": sfn.JsonPath.string_at("$$.Execution.StartTime"),
             },
             result_writer=sfn.ResultWriter(bucket=run_artifacts, prefix="results"),
             result_path=sfn.JsonPath.DISCARD,
@@ -1533,7 +1551,10 @@ class RagIngest(Construct):
         for writer in self.ingest_writers:
             writer.add_environment("SCRAPER_METADATA_BUCKET", metadata_bucket.bucket_name)
             writer.add_environment("SCRAPER_CONTENT_BUCKET", self.input_assets_bucket.bucket_name)
+            writer.add_environment("DOCUMENTS_TABLE", documents_table.table_name)
         for principal in self.ingest_writer_roles:
+            principal.add_to_policy(iam.PolicyStatement(actions=["dynamodb:GetItem", "dynamodb:ConditionCheckItem"],
+                                                        resources=[documents_table.table_arn]))
             principal.add_to_policy(iam.PolicyStatement(actions=["s3:GetObject"],
                                                         resources=[metadata_bucket.arn_for_objects(manifest_pattern)]))
         self.routing_handler.add_to_role_policy(iam.PolicyStatement(

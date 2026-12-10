@@ -26,11 +26,13 @@ from datetime import datetime, timezone
 from functools import wraps
 
 import boto3
+from boto3.dynamodb.types import TypeDeserializer
 from botocore.exceptions import ClientError
 
 from ..downloader.commit import store_keys_for_url
 from ..url_classifier import (FILE, GOOGLE_DRIVE, PANOPTO, YOUTUBE, classify_url,
                               file_extension)
+from .deletion_gate import OWNERSHIP_FIELDS, snapshot_expression
 from .writer_gate import SourceDeletionInProgress, source_writer
 
 ROOT = 'ROOT'
@@ -50,7 +52,7 @@ MESSAGE_LIMIT = 500
 INGESTION_REVISION = 'ingestion_revision'
 PUBLISHED_INDEXABLE_CONTENT = 'published_indexable_content'
 STORAGE_IDENTITY_FIELDS = ('store_key', 'ingest_identity_since_creation', 'index_journal_since_creation',
-                           'source_scope_safe', PUBLISHED_INDEXABLE_CONTENT)
+                           PUBLISHED_INDEXABLE_CONTENT)
 INGESTION_CONTENT_REVISION = 'ingestion_content_revision'
 
 
@@ -132,9 +134,13 @@ def _failed_check(exc: ClientError) -> bool:
 def source_row_write(method):
     @wraps(method)
     def update(self, url, *args, **kwargs):
+        sets = args[0] if args else kwargs.get('sets', {})
+        remove = kwargs.get('remove', ())
+        next_root = url if 'root_url' in remove else sets.get('root_url')
+        next_parent = '' if 'parent_url' in remove else sets.get('parent_url')
         try:
-            with source_writer(store_keys_for_url(url)):
-                return method(self, url, *args, **kwargs)
+            with source_writer(store_keys_for_url(url), url=url, next_root=next_root, next_parent=next_parent) as scope:
+                return method(self, url, *args, **kwargs, scope=scope)
         except SourceDeletionInProgress:
             return False  # The crawl can continue with its other sources.
     return update
@@ -154,8 +160,12 @@ class DocumentsStore:
     @source_row_write
     def _update(self, url: str, sets: dict, *, condition: str, values: dict | None = None,
                 remove: tuple[str, ...] = (), names: dict | None = None,
-                track_new: bool = False, content_changed: bool = False) -> bool:
-        """One conditional UpdateItem. False when the condition didn't hold."""
+                track_new: bool = False, content_changed: bool = False, scope=None) -> bool:
+        """Write the row and any affected root revisions atomically under the ownership fence.
+
+        Tracked rows record their ingestion coverage on creation. Return False if a write
+        condition fails so the caller can respect the current owner's state.
+        """
         names = dict(names or {})
         values = dict(values or {})
         before = None
@@ -180,13 +190,35 @@ class DocumentsStore:
                 if content_changed:
                     sets[INGESTION_CONTENT_REVISION] = revision
             condition = f'({condition})'
-            for alias, field in (('#previous_parent', 'root_url'), ('#previous_type', 'list_key')):
+            for field in OWNERSHIP_FIELDS:
+                alias = '#previous_' + field
                 names[alias] = field
                 if field in before:
                     values[f':{field}'] = before[field]
                     condition += f' AND {alias} = :{field}'
                 else:
                     condition += f' AND attribute_not_exists({alias})'
+        # Keep the path used for admission valid through a discovery or move. A writer
+        # admitted before a deletion may finish under its original coverage.
+        structural = scope is not None and any(field in sets or field in remove for field in OWNERSHIP_FIELDS)
+        decoder = TypeDeserializer()
+        if structural:
+            saved = scope.read(url)
+            if before is None:
+                before = saved
+            watch, expected = snapshot_expression(saved)
+            condition = f'({condition}) AND {watch}'
+            values.update({name: decoder.deserialize(value) for name, value in expected.items()})
+        if track_new:
+            if before is None:
+                before = self.get(url)
+            presence = 'attribute_exists(item_url)' if before else 'attribute_not_exists(item_url)'
+            condition = f'({condition}) AND {presence}'
+            if not before:
+                sets = {**sets, 'tracked_with_ingest_ids': True}
+                if os.environ.get('INDEX_WRITES_TABLE'):
+                    sets['tracked_with_index_journal'] = True
+                    sets.setdefault(PUBLISHED_INDEXABLE_CONTENT, False)
         assignments = []
         for i, (attribute, value) in enumerate(sets.items()):
             names[f'#a{i}'] = attribute
@@ -204,17 +236,32 @@ class DocumentsStore:
         try:
             request = dict(Key={'item_url': url}, UpdateExpression=expression, ConditionExpression=condition,
                            ExpressionAttributeNames=names, ExpressionAttributeValues=values)
-            if parents:
+            if parents or structural:
                 parent_update = 'SET ingestion_revision = :revision'
                 if content_changed:
                     parent_update += ', ingestion_content_revision = :revision'
-                actions = [
-                    {'Update': {'TableName': self.table.name, **request}},
-                    *[{'Update': {'TableName': self.table.name, 'Key': {'item_url': parent},
-                                  'UpdateExpression': parent_update, 'ConditionExpression': 'list_key = :root',
-                                  'ExpressionAttributeValues': {':revision': revision, ':root': ROOT}}}
-                      for parent in sorted(parents)],
-                ]
+                actions = [{'Update': {'TableName': self.table.name, **request}}]
+                for parent in sorted(parents):
+                    parent_condition = 'list_key = :root'
+                    parent_values = {':revision': revision, ':root': ROOT}
+                    if structural:
+                        watch, expected = snapshot_expression(scope.read(parent))
+                        parent_condition += ' AND ' + watch
+                        parent_values.update({name: decoder.deserialize(value) for name, value in expected.items()})
+                    actions.append({'Update': {'TableName': self.table.name, 'Key': {'item_url': parent},
+                                               'UpdateExpression': parent_update, 'ConditionExpression': parent_condition,
+                                               'ExpressionAttributeValues': parent_values}})
+                if structural:
+                    for ancestor, saved in scope.rows.items():
+                        if ancestor == url or ancestor in parents:
+                            continue
+                        watch, expected = snapshot_expression(saved)
+                        check = {'TableName': self.table.name, 'Key': {'item_url': ancestor},
+                                 'ConditionExpression': watch}
+                        if expected:
+                            check['ExpressionAttributeValues'] = {name: decoder.deserialize(value)
+                                                                  for name, value in expected.items()}
+                        actions.append({'ConditionCheck': check})
                 client = self.table.meta.client
                 for attempt in range(8):
                     try:
@@ -226,8 +273,7 @@ class DocumentsStore:
                             raise
                         time.sleep(0.02 * (attempt + 1))
             else:
-                response = self.table.update_item(**request, ReturnValues='ALL_OLD' if track_new else 'NONE')
-                before = response.get('Attributes')
+                self.table.update_item(**request)
         except ClientError as exc:
             if _failed_check(exc):
                 return False
@@ -236,13 +282,6 @@ class DocumentsStore:
             ):
                 return False
             raise
-        if track_new and not before:
-            tracking = {'tracked_with_ingest_ids': True}
-            if os.environ.get('INDEX_WRITES_TABLE'):
-                tracking['tracked_with_index_journal'] = True
-                tracking[PUBLISHED_INDEXABLE_CONTENT] = ('if_not_exists', False)
-            self._update(url, tracking, condition='run_id = :owner',
-                         values={':owner': sets['run_id']})
         return True
 
     # --- a crawl's root ------------------------------------------------------------------------
@@ -397,7 +436,7 @@ class DocumentsProgress:
         return 1
 
     @source_row_write
-    def _forget_folder(self, url):
+    def _forget_folder(self, url, *, scope=None):
         """A link the crawl stored as a file turned out to be a folder: drop the row it made."""
         try:
             self.store.table.delete_item(
@@ -443,11 +482,10 @@ class DocumentsProgress:
         if not failed and result.get('status') in STORED:
             if store_key or result.get('files') or result.get('content_sha256'):
                 sets[PUBLISHED_INDEXABLE_CONTENT] = True
-            if store_key and store_key in (keys := store_keys_for_url(url)):
+            if store_key and store_key in store_keys_for_url(url):
                 sets['store_key'] = store_key
                 sets['ingest_identity_since_creation'] = result.get('ingest_identity_since_creation') is True
                 sets['index_journal_since_creation'] = result.get('index_journal_since_creation') is True
-                sets['source_scope_safe'] = keys == (store_key,)
         if result.get('content_sha256'):           # what is stored now, and its marker (if any)
             sets['content_sha256'] = result['content_sha256']
             if result.get('source_version'):

@@ -149,10 +149,10 @@ class Context:
                  on_download: Optional[Callable[[], None]] = None,
                  budget: Optional[float] = None, reserve: float = 30.0,
                  progress: Progress = NULL_PROGRESS,
-                 source_scope: Callable[[Iterable[str]], AbstractContextManager] = nullcontext):
+                 source_scope: Callable[..., AbstractContextManager] | None = None):
         self.store = store
         self.progress = progress
-        self.source_scope = source_scope
+        self.source_scope = source_scope or (lambda *args, **kwargs: nullcontext())
         self.current_url = ''
         self.on_download = on_download
         self.options = options or Options()

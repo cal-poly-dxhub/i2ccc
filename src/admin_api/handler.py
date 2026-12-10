@@ -26,6 +26,13 @@ from aws_lambda_powertools.event_handler import (
 from aws_lambda_powertools.utilities.typing import LambdaContext
 import os
 
+try:
+    from deletion_gate import DeletionInProgress, WriteScope, admitted_transaction, snapshot_expression
+    from url_classifier import possible_storage_keys
+except ModuleNotFoundError:
+    from src.admin_api.deletion_gate import DeletionInProgress, WriteScope, admitted_transaction, snapshot_expression
+    from src.admin_api.url_classifier import possible_storage_keys
+
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
@@ -39,7 +46,6 @@ DOCUMENTS_TABLE = os.environ["DOCUMENTS_TABLE"]
 LOCK_TABLE = os.environ["LOCK_TABLE"]
 RUN_TABLE = os.environ["RUN_TABLE"]
 DELETIONS_TABLE = os.environ.get("DELETIONS_TABLE")
-SOURCE_SCOPED_DELETION = os.environ.get("SOURCE_SCOPED_DELETION") == "enabled"
 INGESTION_STATUS_TABLE = os.environ.get("INGESTION_STATUS_TABLE")
 ROOT_QUERY_GSI_NAME = os.environ["ROOT_QUERY_GSI_NAME"]
 # Children of a root, keyed on root_url and sorted by crawl_ts (docs/admin-table-design.md)
@@ -70,7 +76,6 @@ MAX_DELETE_ITEMS = 25
 DELETE_NOT_FOUND = "This crawl document was not found."
 DELETE_CHANGED = "The document changed since it was displayed. Refresh and try again."
 DELETE_STOPPED = "Deletion stopped before it could be verified. Try again."
-DELETE_QUEUE_BUSY = "An ingestion or parent deletion is in progress. Try again when it finishes."
 
 # TODO: build from the ALLOWED_ORIGINS environment variable
 cors_config = CORSConfig(allow_origin="*")
@@ -102,22 +107,11 @@ def ingest_lock_held():
         Key={"PK": {"S": LOCK_KEY}},
         ConsistentRead=True,
     ).get("Item")
-    return bool(lock and "delete_owner" not in lock)
-
-
-def deletion_lock_held():
-    if not DELETIONS_TABLE:
-        return False
-    lock = ddb.get_item(TableName=LOCK_TABLE, Key={"PK": {"S": LOCK_KEY}}, ConsistentRead=True).get("Item", {})
-    return "delete_owner" in lock and int(lock.get("expires_at", {}).get("N", "0")) > int(time())
-
+    return bool(lock)
 
 @app.post("/ingest")
 def start_ingest():
     """Starts ingestion of all pending documents."""
-    if deletion_lock_held():
-        audit("start_ingest", "deletion_running")
-        return {"message": "Document deletion is in progress. Try again when it finishes."}, 409
     if ingest_lock_held():
         audit("start_ingest", "already_running")
         return {"message": "Ingestion already running, try again later"}, 409
@@ -171,9 +165,10 @@ class RetryRequest(BaseModel):
 @app.post("/crawl")
 def start_crawl(request: Annotated[CrawlRequest, Body()]):
     url, depth = request.url, request.depth
+    requested_ms = int(time() * 1000)
     current = ddb.get_item(TableName=DOCUMENTS_TABLE, Key={"item_url": {"S": url}},
                            ConsistentRead=True).get("Item", {})
-    if deletion_lock_held() or deletion_active(current):
+    if deletion_active(current, at=requested_ms // 1000):
         audit("start_crawl", "deletion_running", url=request.url)
         return {"message": "Document deletion is in progress. Try again when it finishes."}, 409
     if current.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS:
@@ -181,22 +176,33 @@ def start_crawl(request: Annotated[CrawlRequest, Body()]):
         return {"message": "A crawl of this URL is already running"}, 409
 
     run_id = str(uuid.uuid4())
-    added = reserve_new_source(url, depth, run_id) if not current else None
-    existing_root = current.get("list_key") == {"S": "ROOT"}
-    if (not current and added is None) or (existing_root and not claim_for_run(url, run_id, current)):
-        audit("start_crawl", "already_running", url=url, depth=depth)
-        return {"message": "A crawl of this URL is already running"}, 409
+    try:
+        added = reserve_new_source(url, depth, run_id, requested_ms) if not current else None
+        existing_root = current.get("list_key") == {"S": "ROOT"}
+        if (not current and added is None) or (existing_root and not claim_for_run(url, run_id, current, requested_ms)):
+            audit("start_crawl", "already_running", url=url, depth=depth)
+            return {"message": "A crawl of this URL is already running"}, 409
+        if current and not existing_root and DELETIONS_TABLE:
+            scope = WriteScope(ddb, DOCUMENTS_TABLE)
+            scope.subject(url, possible_storage_keys(url))
+            admitted_transaction(ddb, LOCK_TABLE, scope, requested_ms, scope.documents_checks())
+    except DeletionInProgress as exc:
+        audit("start_crawl", "deletion_running", url=url)
+        return {"message": str(exc)}, 409
 
     result = {"message": "Crawl started successfully"}
     if added:
         result["source"] = added
     return launch_crawl(run_id, {"url": url, "depth": depth}, current, result,
-                        action="start_crawl", audit_details={"url": url, "depth": depth})
+                        requested_ms=requested_ms, action="start_crawl", audit_details={"url": url, "depth": depth})
 
 
 def launch_crawl(run_id: str, execution_input: dict, before: dict, result: dict, *,
-                 action: str, audit_details: dict):
+                 requested_ms: int, action: str, audit_details: dict):
     url = execution_input["url"]
+    if DELETIONS_TABLE:
+        requested_at = format_timestamp(datetime.fromtimestamp(requested_ms / 1000, UTC))
+        execution_input = {**execution_input, "requested_at": requested_at}
     try:
         response = sfn.start_execution(stateMachineArn=SCRAPER_MACHINE_ARN, name=run_id,
                                        input=json.dumps(execution_input))
@@ -221,7 +227,20 @@ def launch_crawl(run_id: str, execution_input: dict, before: dict, result: dict,
     return {"executionArn": response["executionArn"], **result}, 202
 
 
-def reserve_new_source(url: str, depth: int, run_id: str) -> dict | None:
+def update_crawl_row(url: str, requested_ms: int, **update):
+    if not DELETIONS_TABLE:
+        ddb.update_item(**update)
+        return
+    scope = WriteScope(ddb, DOCUMENTS_TABLE)
+    row = scope.subject(url, possible_storage_keys(url))
+    condition, values = snapshot_expression(row)
+    update["ConditionExpression"] = f'({update["ConditionExpression"]}) AND {condition}'
+    update["ExpressionAttributeValues"].update(values)
+    admitted_transaction(ddb, LOCK_TABLE, scope, requested_ms,
+                         [*scope.documents_checks(excluding=url), {"Update": update}])
+
+
+def reserve_new_source(url: str, depth: int, run_id: str, requested_ms: int) -> dict | None:
     now = now_iso()
     fields = {
         "list_key": {"S": "ROOT"}, "level": {"N": "0"}, "title": {"S": url},
@@ -234,7 +253,8 @@ def reserve_new_source(url: str, depth: int, run_id: str) -> dict | None:
         fields["published_indexable_content"] = {"BOOL": False}
     key = {"item_url": {"S": url}}
     try:
-        ddb.update_item(
+        update_crawl_row(
+            url, requested_ms,
             TableName=DOCUMENTS_TABLE, Key=key, ConditionExpression="attribute_not_exists(item_url)",
             UpdateExpression="SET " + ", ".join(f"#{field} = :{field}" for field in fields),
             ExpressionAttributeNames={f"#{field}": field for field in fields},
@@ -275,6 +295,7 @@ def retry_source(request: Annotated[RetryRequest, Body()]):
     Without items: if the root has failed children, retries them (up to MAX_RETRY_ITEMS; the
     response says how many are left). Otherwise re-crawls the root as deep as it was crawled.
     """
+    requested_ms = int(time() * 1000)
     root = ddb.get_item(
         TableName=DOCUMENTS_TABLE,
         Key={"item_url": {"S": request.url}},
@@ -284,7 +305,7 @@ def retry_source(request: Annotated[RetryRequest, Body()]):
     if not root or root.get("list_key", {}).get("S") != "ROOT":
         audit("retry_source", "not_found", **asked)
         return {"message": "No source with this URL"}, 404
-    if deletion_lock_held() or deletion_active(root):
+    if deletion_active(root, at=requested_ms // 1000):
         audit("retry_source", "deletion_running", **asked)
         return {"message": "Document deletion is in progress. Try again when it finishes."}, 409
     if root.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS:
@@ -313,28 +334,37 @@ def retry_source(request: Annotated[RetryRequest, Body()]):
         result = {"mode": "recrawl", "depth": depth}
 
     run_id = str(uuid.uuid4())
-    if not claim_for_run(request.url, run_id, root):
-        audit("retry_source", "already_running", **asked)
-        return {"message": "This source is already being crawled"}, 409
+    try:
+        if not claim_for_run(request.url, run_id, root, requested_ms):
+            audit("retry_source", "already_running", **asked)
+            return {"message": "This source is already being crawled"}, 409
+    except DeletionInProgress as exc:
+        audit("retry_source", "deletion_running", **asked)
+        return {"message": str(exc)}, 409
     return launch_crawl(run_id, execution_input, root, result, action="retry_source",
-                        audit_details={**asked, "result": result})
+                        requested_ms=requested_ms, audit_details={**asked, "result": result})
+
+
+def format_timestamp(moment: datetime) -> str:
+    """The scraper's timestamp format: ISO 8601 UTC with milliseconds."""
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def now_iso() -> str:
-    """The scraper's timestamp format: ISO 8601 UTC with milliseconds."""
-    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return format_timestamp(datetime.now(UTC))
 
 
-def claim_for_run(url: str, run_id: str, before: dict) -> bool:
+def claim_for_run(url: str, run_id: str, before: dict, requested_ms: int) -> bool:
     checks, names, values = snapshot_conditions(before, ("run_id", "updated_at", "item_status"))
     condition = "list_key = :root AND item_status <> :busy AND " + checks
     if DELETIONS_TABLE:
         condition += (" AND (attribute_not_exists(delete_deadline) OR delete_status = :failed OR "
                       "(delete_deadline <= :epoch AND (attribute_not_exists(delete_recovery_until) "
                       "OR delete_recovery_until <= :epoch)))")
-        values.update({":epoch": {"N": str(int(time()))}, ":failed": {"S": "delete_failed"}})
+        values.update({":epoch": {"N": str(requested_ms // 1000)}, ":failed": {"S": "delete_failed"}})
     try:
-        ddb.update_item(
+        update_crawl_row(
+            url, requested_ms,
             TableName=DOCUMENTS_TABLE,
             Key={"item_url": {"S": url}},
             UpdateExpression="SET item_status = :busy, run_id = :run, updated_at = :now",
@@ -475,8 +505,10 @@ def ingest_progress():
         Key={"PK": {"S": LOCK_KEY}},
         ConsistentRead=True,
     ).get("Item")
-    if not lock or "delete_owner" in lock:
+    if not lock:
         return {"running": False, "progress": None}
+    if "execution_arn" not in lock:
+        return {"running": True, "progress": None}
 
     row = ddb.get_item(
         TableName=RUN_TABLE,
@@ -541,10 +573,10 @@ class BranchDeleteRequest(VersionedDeleteRequest):
     request_id: uuid.UUID
 
 
-def deletion_active(row: dict) -> bool:
+def deletion_active(row: dict, *, at: int | None = None) -> bool:
     return (row.get("delete_status", {}).get("S") in DELETE_ACTIVE
             and max(int(row.get(field, {}).get("N", "0"))
-                    for field in ("delete_deadline", "delete_recovery_until")) > int(time()))
+                    for field in ("delete_deadline", "delete_recovery_until")) > (int(time()) if at is None else at))
 
 
 def operation_get(operation_id: str) -> dict:
@@ -634,28 +666,6 @@ def put_operation(operation: dict) -> dict:
                     "ConditionExpression": "attribute_not_exists(operation_id)"}}
 
 
-def source_lease_key(row: dict) -> str:
-    if SOURCE_SCOPED_DELETION and all(row.get(field) == {"BOOL": True} for field in (
-        "source_scope_safe", "tracked_with_ingest_ids", "ingest_identity_since_creation",
-    )):
-        return row.get("store_key", {}).get("S", "")
-    return ""
-
-
-def deletion_queue_condition(*, allow_ingest=False) -> dict:
-    condition = "(attribute_not_exists(branch_delete) OR expires_at <= :now)"
-    if not allow_ingest:
-        condition = "attribute_not_exists(execution_arn) AND " + condition
-    return {"ConditionCheck": {"TableName": LOCK_TABLE, "Key": {"PK": {"S": LOCK_KEY}},
-                               "ConditionExpression": condition,
-                               "ExpressionAttributeValues": {":now": {"N": str(int(time()))}}}}
-
-
-def deletion_queue_busy(exc) -> bool:
-    reasons = exc.response.get("CancellationReasons", [])
-    return bool(reasons and reasons[0].get("Code") == "ConditionalCheckFailed")
-
-
 def delete_operation(operation_id: str) -> dict:
     now = int(time())
     return {"operation_id": {"S": operation_id}, "status": {"S": "queued"},
@@ -672,26 +682,21 @@ def request_single_delete(request: DeleteRequest):
     if deletion_active(row):
         operation_id = row["delete_operation_id"]["S"]
         return {"operation_id": operation_id, "status": row["delete_status"]["S"]}, 202
-    source_scope = source_lease_key(row)
-    allow_ingest = bool(source_scope)
-    if row.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS or (not allow_ingest and ingest_lock_held()):
+    if row.get("item_status", {}).get("S") == CRAWL_IN_PROGRESS:
         audit("delete_document", "busy", url=request.url, root_url=request.root_url)
-        return {"message": "A crawl or ingestion is active. Try again when it finishes."}, 409
+        return {"message": "This document is being crawled. Try again when it finishes."}, 409
 
     operation_id = str(uuid.uuid4())
     operation = delete_operation(operation_id)
-    operation.update(url={"S": request.url}, generation={"M": delete_generation(row)}, source_scope={"S": source_scope})
+    operation.update(url={"S": request.url}, generation={"M": delete_generation(row)})
     if request.revision:
         operation["confirmed_revision"] = {"S": request.revision}
     if request.root_url is not None:
         operation["root_url"] = {"S": request.root_url}
     try:
-        ddb.transact_write_items(TransactItems=[deletion_queue_condition(allow_ingest=allow_ingest),
-                                                 reserve_document(request.url, row, operation),
+        ddb.transact_write_items(TransactItems=[reserve_document(request.url, row, operation),
                                                  put_operation(operation)])
-    except ddb.exceptions.TransactionCanceledException as exc:
-        if deletion_queue_busy(exc):
-            return {"message": DELETE_QUEUE_BUSY}, 409
+    except ddb.exceptions.TransactionCanceledException:
         latest = ddb.get_item(TableName=DOCUMENTS_TABLE, Key=key, ConsistentRead=True).get("Item", {})
         if deletion_active(latest) and delete_revision(latest) == delete_revision(row):
             return {"operation_id": latest["delete_operation_id"]["S"], "status": latest["delete_status"]["S"]}, 202
@@ -742,19 +747,17 @@ def request_branch_delete(request: BranchDeleteRequest):
 
     operation = delete_operation(operation_id)
     # Only the parent is reserved at submission. The worker discovers its descendants
-    # under the writer lock, independent of the dashboard's pagination.
+    # under the subtree lease, independent of the dashboard's pagination.
     operation.update(url={"S": request.url}, branch_generation={"M": delete_generation(row)},
                      request_hash={"S": request_hash}, confirmed_revision={"S": request.revision})
     if request.root_url is not None:
         operation["root_url"] = {"S": request.root_url}
     try:
-        ddb.transact_write_items(TransactItems=[deletion_queue_condition(), reserve_document(request.url, row, operation),
+        ddb.transact_write_items(TransactItems=[reserve_document(request.url, row, operation),
                                                  put_operation(operation)])
-    except ddb.exceptions.TransactionCanceledException as exc:
+    except ddb.exceptions.TransactionCanceledException:
         if saved := operation_get(operation_id):
             return replay_delete(saved, request_hash)
-        if deletion_queue_busy(exc):
-            return {"message": DELETE_QUEUE_BUSY}, 409
         return {"message": "The parent changed before deletion started. Refresh and try again."}, 409
     audit("delete_branch", "queued", url=request.url, root_url=request.root_url, operation_id=operation_id)
     return operation_response(operation), 202
@@ -768,8 +771,6 @@ def request_group_delete(request: GroupDeleteRequest):
 
     urls = [item.url for item in request.items]
     fields = ("item_url", *DELETE_REVISION_FIELDS, *DELETE_FIELDS)
-    if SOURCE_SCOPED_DELETION and len(urls) == 1:
-        fields += ("tracked_with_ingest_ids", "ingest_identity_since_creation", "source_scope_safe")
     projection = ", ".join(fields)
     snapshots = rows = document_items(urls, projection, consistent=True)
     operation = delete_operation(operation_id)
@@ -781,16 +782,11 @@ def request_group_delete(request: GroupDeleteRequest):
                         for url, member in zip(urls, members) if member["status"] == {"S": "queued"}]
         operation["members"] = {"L": [{"M": member} for member in members]}
         operation["status"] = {"S": "queued" if reservations else "delete_failed"}
-        source_scope = source_lease_key(rows.get(urls[0], {})) if len(urls) == 1 and reservations else ""
-        operation["source_scope"] = {"S": source_scope}
         try:
-            ddb.transact_write_items(TransactItems=[deletion_queue_condition(allow_ingest=bool(source_scope)),
-                                                     put_operation(operation), *reservations])
+            ddb.transact_write_items(TransactItems=[put_operation(operation), *reservations])
         except ddb.exceptions.TransactionCanceledException as exc:
             if saved := operation_get(operation_id):
                 return replay_delete(saved, request_hash)
-            if deletion_queue_busy(exc):
-                return {"message": DELETE_QUEUE_BUSY}, 409
             if any(reason.get("Code") not in (None, "None", "ConditionalCheckFailed", "TransactionConflict")
                    for reason in exc.response.get("CancellationReasons", [])):
                 raise
