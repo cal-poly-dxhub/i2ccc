@@ -12,7 +12,7 @@ from .plan import crawl_into_store, download_all
 from ..logs import setup_logging
 from ..store import LocalStore
 
-log = logging.getLogger('i2cc_scraper.downloader')  # one logger, as before
+log = logging.getLogger('i2cc_scraper.downloader')
 
 
 def _needs_another_run(result: DownloadResult) -> bool:

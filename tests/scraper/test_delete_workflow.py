@@ -62,6 +62,12 @@ def workflow(aws_backend, documents, split_s3_store, monkeypatch):
         }, None)
         return result['statusCode'], json.loads(result['body'])
 
+    def select(url, **fields):
+        row = ddb.get_item(TableName=documents.table.name, Key={'item_url': {'S': url}}, ConsistentRead=True)
+        return {'url': url, 'revision': api.delete_revision(row.get('Item', {})), **fields}
+
+    request.select = select
+
     documents.claim_root(ROOT, 'crawl')
     progress = documents.reporter(ROOT, 'crawl')
     progress.discovered(CHILD, 'page', parent=ROOT, depth=1)
@@ -120,8 +126,8 @@ def submit(request, url, **fields):
     return response['operation_id']
 
 
-def branch_request(url, **fields):
-    return {'url': url, 'include_descendants': True, 'request_id': str(uuid4()), **fields}
+def branch_request(request, url, **fields):
+    return request.select(url, include_descendants=True, request_id=str(uuid4()), **fields)
 
 
 def test_delete_source_includes_unloaded_documents_and_keeps_a_different_root(workflow, monkeypatch):
@@ -141,7 +147,7 @@ def test_delete_source_includes_unloaded_documents_and_keeps_a_different_root(wo
         pytest.fail('parent deletion must not depend on the eventually consistent, paginated child listing')
 
     monkeypatch.setattr(ddb, 'query', no_child_index)
-    body = branch_request(ROOT, crawl_ts=documents.get(ROOT)['crawl_ts'])
+    body = branch_request(request, ROOT)
     job = submit(request, **body)
     assert job == body['request_id']
     assert status(request, job)['include_descendants'] is True
@@ -187,7 +193,7 @@ def test_delete_nested_branch_verifies_storage_by_parent_links(workflow):
         ddb.put_item(TableName='processed', Item={'s3_uri': {'S': uris[url]}})
         search.docs[url] = {'type': 'text', 'metadata.scraper-key': key}
     sleep = worker.sleep
-    job = submit(request, **branch_request(CHILD, root_url=ROOT))
+    job = submit(request, **branch_request(request, CHILD, root_url=ROOT))
     progress = []
 
     def refresh(seconds):
@@ -256,7 +262,7 @@ def test_branch_deletion_handles_shared_drive_links(workflow, relationship, monk
 
         monkeypatch.setattr(worker, 'complete_descendant', reject_link_removal)
 
-    job = submit(request, **branch_request(target))
+    job = submit(request, **branch_request(request, target))
     worker.run(job, CTX)
     outcome = status(request, job)
     if relationship == 'link_removal_fails':
@@ -287,7 +293,7 @@ def test_branch_keeps_ancestors_if_a_descendant_cannot_be_verified(workflow):
     worker, documents, _, request = workflow
     search = Search({'legacy': {'type': 'text', 'metadata.source-url': GRANDCHILD}})
     worker.invalidator.opensearch = search
-    job = submit(request, **branch_request(ROOT))
+    job = submit(request, **branch_request(request, ROOT))
     worker.run(job, CTX)
     outcome = status(request, job)
     assert outcome['status'] == 'delete_failed' and GRANDCHILD in outcome['message']
@@ -295,7 +301,7 @@ def test_branch_keeps_ancestors_if_a_descendant_cannot_be_verified(workflow):
     assert not search.batches and 'legacy' in search.docs
 
     search.docs.clear()
-    retry = submit(request, **branch_request(ROOT))
+    retry = submit(request, **branch_request(request, ROOT))
     worker.run(retry, CTX)
     assert status(request, retry)['status'] == 'deleted'
     assert all(documents.get(url) is None for url in (ROOT, CHILD, GRANDCHILD))
@@ -304,7 +310,7 @@ def test_branch_keeps_ancestors_if_a_descendant_cannot_be_verified(workflow):
 def test_branch_leaves_existing_child_job_and_checks_the_parent_generation(workflow):
     worker, documents, _, request = workflow
     child_job = submit(request, GRANDCHILD, root_url=ROOT)
-    first = submit(request, **branch_request(ROOT))
+    first = submit(request, **branch_request(request, ROOT))
     worker.run(first, CTX)
     assert status(request, first)['status'] == 'delete_failed'
     assert 'being crawled or deleted' in status(request, first)['message']
@@ -313,7 +319,7 @@ def test_branch_leaves_existing_child_job_and_checks_the_parent_generation(workf
 
     worker.run(child_job, CTX)
     assert status(request, child_job)['status'] == 'deleted'
-    stale = submit(request, **branch_request(ROOT))
+    stale = submit(request, **branch_request(request, ROOT))
     documents.table.update_item(Key={'item_url': ROOT}, UpdateExpression='SET run_id = :new',
                                 ExpressionAttributeValues={':new': 'newer'})
     worker.run(stale, CTX)
@@ -322,11 +328,49 @@ def test_branch_leaves_existing_child_job_and_checks_the_parent_generation(workf
     assert documents.get(ROOT)['run_id'] == 'newer' and documents.get(CHILD)
 
 
+@pytest.mark.parametrize('recrawled', [False, True])
+def test_branch_can_resume_after_a_descendant_is_removed(workflow, monkeypatch, recrawled):
+    worker, documents, ddb, request = workflow
+    job = submit(request, **branch_request(request, ROOT))
+    complete = worker.complete_descendant
+
+    class Interrupted(BaseException):
+        pass
+
+    def stop_after_commit(*args):
+        complete(*args)
+        raise Interrupted()
+
+    monkeypatch.setattr(worker, 'complete_descendant', stop_after_commit)
+    with pytest.raises(Interrupted):
+        worker.run(job, CTX)
+    assert documents.get(GRANDCHILD) is None
+    assert documents.get(CHILD) and documents.get(ROOT)
+    if recrawled:
+        documents.table.update_item(Key={'item_url': CHILD}, UpdateExpression='SET run_id = :run',
+                                    ExpressionAttributeValues={':run': 'newer'})
+    saved = ddb.get_item(TableName='deletions', Key={'operation_id': {'S': job}})['Item']
+    worker.sleep(int(saved['deadline']['N']) - worker.clock() + 1)
+
+    monkeypatch.setattr(worker, 'complete_descendant', complete)
+    worker.run(job, SimpleNamespace(aws_request_id='replacement',
+                                    get_remaining_time_in_millis=CTX.get_remaining_time_in_millis))
+
+    assert documents.get(GRANDCHILD) is None
+    if recrawled:
+        assert status(request, job)['status'] == 'delete_failed'
+        assert 'changed' in status(request, job)['message']
+        assert documents.get(CHILD)['run_id'] == 'newer' and documents.get(ROOT)
+    else:
+        assert status(request, job)['status'] == 'deleted'
+        assert documents.get(CHILD) is None and documents.get(ROOT) is None
+
+
 def test_nested_branch_does_not_delete_through_a_parent_cycle(workflow):
     worker, documents, _, request = workflow
     documents.table.update_item(Key={'item_url': CHILD}, UpdateExpression='SET parent_url = :parent',
                                 ExpressionAttributeValues={':parent': GRANDCHILD})
-    job = submit(request, **branch_request(CHILD, root_url=ROOT))
+    job = submit(request, **branch_request(request, CHILD, root_url=ROOT))
     worker.run(job, CTX)
     outcome = status(request, job)
     assert outcome['status'] == 'delete_failed' and 'inconsistent parent links' in outcome['message']
@@ -542,6 +586,7 @@ def test_children_continue_past_the_first_page_with_their_saved_parent(workflow)
     code, second = request('GET', '/sources/children', params={'url': ROOT, 'page_token': first['next_token']})
     assert code == 200 and second['next_token'] is None
     assert second['items'][0]['parent_url'] == {'S': CHILD}
+    assert second['items'][0]['delete_revision'] == {'S': request.select(GRANDCHILD)['revision']}
     assert request('GET', '/sources/children', params={'url': CHILD, 'page_token': first['next_token']})[0] == 400
 
 
@@ -555,11 +600,25 @@ def test_root_response_exposes_documents_after_the_dashboard_cap(workflow):
     code, page = request('GET', '/sources')
     assert code == 200
     source, = page['items']
+    assert source['delete_revision'] == {'S': request.select(ROOT)['revision']}
     assert len(source['children']) == 200
     code, continuation = request('GET', '/sources/children', params={
         'url': ROOT, 'page_token': source['children_next_token'],
     })
     assert code == 200 and continuation['next_token'] is None and len(continuation['items']) == 3
+
+
+def test_crawl_status_preserves_the_last_run_outcome_during_a_retry(workflow):
+    _, documents, _, request = workflow
+    documents.claim_root(ROOT, 'partial')
+    documents.finish(ROOT, 'partial', failed_documents=201)
+    documents.claim_root(ROOT, 'retry', restamp=False)
+
+    code, payload = request('POST', '/sources/crawl-status', body={'urls': [ROOT, CHILD]})
+
+    assert code == 200
+    assert payload == {'items': [{'url': ROOT, 'run_id': 'retry', 'status': 'crawl_in_progress',
+                                  'last_crawl': {'run_id': 'partial', 'outcome': 'partial', 'failed_documents': 201}}]}
 
 
 def test_deleted_media_can_be_crawled_again_without_touching_same_name_neighbor(workflow, monkeypatch, tmp_path):
@@ -622,11 +681,13 @@ def test_deleted_media_can_be_crawled_again_without_touching_same_name_neighbor(
     assert documents.get(target) and store.get(key) and len(search.docs) == 4
 
 
+def group_body(request, *urls, request_id=None):
+    items = [request.select(url, **({'root_url': ROOT} if url != ROOT else {})) for url in urls]
+    return {'items': items, **({'request_id': request_id} if request_id else {})}
+
+
 def submit_group(request, *urls, request_id=None):
-    items = [{'url': url, **({'root_url': ROOT} if url != ROOT else {})} for url in urls]
-    body = {'items': items}
-    if request_id:
-        body['request_id'] = request_id
+    body = group_body(request, *urls, request_id=request_id)
     code, result = request('POST', '/sources/delete', body=body)
     assert code == 202, result
     return result
@@ -722,8 +783,10 @@ def test_failed_fetch_finishes_ahead_of_documents_that_still_need_a_refresh(work
 def test_group_keeps_per_document_results_across_failures_and_replays(workflow, monkeypatch):
     worker, documents, ddb, request = workflow
     missing = ROOT + '/missing'
-    group = submit_group(request, ROOT, CHILD, GRANDCHILD, missing,
-                         request_id='12345678-1234-4567-89ab-123456789012')
+    body = group_body(request, ROOT, CHILD, GRANDCHILD, missing,
+                      request_id='12345678-1234-4567-89ab-123456789012')
+    code, group = request('POST', '/sources/delete', body=body)
+    assert code == 202
     op = group['operation_id']
     assert [m['status'] for m in group['items']] == ['queued', 'queued', 'queued', 'delete_failed']
     assert ddb.scan(TableName='deletions', Select='COUNT')['Count'] == 1
@@ -746,7 +809,7 @@ def test_group_keeps_per_document_results_across_failures_and_replays(workflow, 
     assert documents.get(CHILD) is None and documents.get(ROOT) and documents.get(GRANDCHILD)['run_id'] == 'recrawled'
     worker.run(op, CTX)
     assert status(request, op) == actual
-    assert submit_group(request, ROOT, CHILD, GRANDCHILD, missing, request_id=op) == actual
+    assert request('POST', '/sources/delete', body=body) == (202, actual)
     retry = submit_group(request, GRANDCHILD)['operation_id']
     assert retry != op
     worker.run(retry, CTX)
@@ -823,10 +886,10 @@ def test_group_shares_fence_inventories_and_refreshes_both_late_documents(workfl
     assert search.docs == {}
 
 
-def test_stale_member_yields_until_other_member_finishes(workflow):
+def test_stale_member_yields_until_other_member_finishes(indexed_workflow):
     from test_deletion import saved
 
-    worker, documents, _, request = workflow
+    worker, documents, ddb, request = indexed_workflow
     search = Search({})
     worker.invalidator.opensearch = search
     urls = [ROOT + '/stale.pdf', ROOT + '/ready.pdf']
@@ -839,6 +902,7 @@ def test_stale_member_yields_until_other_member_finishes(workflow):
     elapsed = 0
     worker.monotonic = lambda: elapsed
     ctx = SimpleNamespace(aws_request_id='worker', get_remaining_time_in_millis=lambda: (100 - elapsed) * 1000)
+    advance = worker.sleep
 
     def sleep(interval):
         nonlocal elapsed
@@ -857,10 +921,24 @@ def test_stale_member_yields_until_other_member_finishes(workflow):
     worker.sleep = sleep
     worker.run(op, ctx)
     result = status(request, op)
-    assert result['status'] == 'delete_failed'
-    assert [m['status'] for m in result['items']] == ['delete_failed', 'deleted']
+    assert result['status'] == 'deleting'
+    assert [m['status'] for m in result['items']] == ['deleting', 'deleted']
     assert documents.get(urls[0]) and documents.get(urls[1]) is None
     assert search.docs.keys() == {urls[0]}
+
+    saved = ddb.get_item(TableName='deletions', Key={'operation_id': {'S': op}})['Item']
+    advance(int(saved['deadline']['N']) - worker.clock() + 1)
+    worker.monotonic = worker.clock
+
+    def refresh(interval):
+        advance(interval)
+        search.refresh()
+
+    worker.sleep = refresh
+    worker.resume_abandoned(CTX)
+    assert status(request, op)['status'] == 'deleted'
+    assert all(documents.get(url) is None for url in urls)
+    assert not search.docs
 
 
 @pytest.mark.parametrize('queue_remaining', [1, 3600])
@@ -987,7 +1065,7 @@ def test_scoped_deletes_run_during_ingest_and_use_independent_source_leases(enab
         search.docs[url] = {'type': 'pdf', 'metadata.scraper-key': key}
         documents.table.put_item(Item={'item_url': url, 'root_url': ROOT, 'store_key': key, 'item_type': 'pdf',
                                        'item_status': 'crawl_success', 'tracked_with_ingest_ids': True,
-                                       'ingest_identity_since_creation': True})
+                                       'ingest_identity_since_creation': True, 'source_scope_safe': True})
     first_job = submit_group(request, first_url)['operation_id']
     second_job = None
     advance_clock = worker.sleep
@@ -1027,6 +1105,20 @@ def test_scoped_deletes_run_during_ingest_and_use_independent_source_leases(enab
             pytest.fail('a queued ingestion started after its source object was deleted')
 
 
+def test_extensionless_page_needs_the_global_deletion_lock(enable_source_leases, workflow):
+    _, documents, ddb, request = workflow
+    page, _ = store_keys_for_url(CHILD)
+    progress = documents.reporter(ROOT, 'crawl')
+    progress.content(CHILD, 'stored', result={'status': 'new', 'key': page, 'ingest_identity_since_creation': True})
+    ddb.put_item(TableName='locks', Item={'PK': {'S': 'ingest-lock'}, 'execution_arn': {'S': 'ingesting'}})
+
+    code, _ = request('POST', '/sources/delete', body=group_body(request, CHILD))
+
+    assert code == 409
+    assert documents.get(CHILD)['store_key'] == page
+    assert 'delete_operation_id' not in documents.get(CHILD)
+
+
 def test_old_crawl_cannot_republish_a_deleted_source(enable_source_leases, workflow, monkeypatch):
     from i2cc_scraper.aws import writer_gate
     from test_deletion import saved
@@ -1036,7 +1128,7 @@ def test_old_crawl_cannot_republish_a_deleted_source(enable_source_leases, workf
     key, _ = saved(worker.store, url, name='Paper.pdf', marker=True)
     documents.table.put_item(Item={'item_url': url, 'root_url': ROOT, 'store_key': key, 'item_type': 'pdf',
                                    'item_status': 'crawl_success', 'tracked_with_ingest_ids': True,
-                                   'ingest_identity_since_creation': True})
+                                   'ingest_identity_since_creation': True, 'source_scope_safe': True})
     monkeypatch.setattr(writer_gate, 'time', SimpleNamespace(time=worker.clock))
     with scraper_writer(CTX, 'old-crawl', start=True):
         pass
@@ -1062,7 +1154,7 @@ def test_scoped_delete_preserves_a_source_being_written(enable_source_leases, wo
     key, _ = saved(worker.store, url, name='Paper.pdf', marker=True)
     documents.table.put_item(Item={'item_url': url, 'root_url': ROOT, 'store_key': key, 'item_type': 'pdf',
                                    'item_status': 'crawl_success', 'tracked_with_ingest_ids': True,
-                                   'ingest_identity_since_creation': True})
+                                   'ingest_identity_since_creation': True, 'source_scope_safe': True})
     ddb.put_item(TableName='locks', Item={'PK': {'S': 'writer#ingest#busy'}, 'scope_safe': {'BOOL': True},
                                          'source_keys': {'SS': [key]}, 'expires_at': {'N': str(int(worker.clock()) + 60)}})
     job = submit(request, url, root_url=ROOT)

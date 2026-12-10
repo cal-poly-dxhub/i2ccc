@@ -73,7 +73,7 @@ export default function DeleteModal({ target, count, onClose, onSubmit }: Props)
             )}
             <p id="delete-description" className="mt-3 text-sm text-[var(--color-text-secondary)]">
               {withDocuments
-                ? 'This removes the selected item and all its documents from storage and search, including documents outside the current page. Shared content stays available through other dashboard entries. A later crawl can add these items again.'
+                ? 'This removes the selected item and the documents it owns when deletion starts, including documents on other pages. Shared content stays available through other dashboard entries. A later crawl can add these items again.'
                 : target ? `This deletes the selected ${kind}’s stored content and search entries. A later crawl can add it again.` :
                 'This deletes stored content and search entries for only the selected documents. A later crawl can add them again.'}
             </p>

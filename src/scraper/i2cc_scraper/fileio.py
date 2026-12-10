@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import Iterable, Optional
 
-log = logging.getLogger('i2cc_scraper.downloader')  # one logger, as before
+log = logging.getLogger('i2cc_scraper.downloader')
 
 CHUNK_SIZE = 1 << 20  # 1 MiB: how much of a download is read and written at a time
 WORK_DIR_PREFIX = 'i2cc-'  # the name every download's temporary directory starts with

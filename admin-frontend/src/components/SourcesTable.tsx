@@ -66,12 +66,12 @@ function documentToggleText(count: number, open: boolean) {
   return `${open ? 'Hide' : 'Show'} ${count} document${count === 1 ? '' : 's'}`;
 }
 
-function targetFor({ title, url, addedAt }: Source | Child, rootUrl?: string): DeleteTarget {
-  return { title, url, addedAt, rootUrl };
+function targetFor({ title, url, addedAt, deleteRevision }: Source | Child, rootUrl?: string): DeleteTarget {
+  return { title, url, addedAt, rootUrl, revision: deleteRevision };
 }
 
-function selectionKey({ url, rootUrl, addedAt }: DeleteTarget) {
-  return JSON.stringify([rootUrl, url, addedAt]);
+function selectionKey({ url, rootUrl, revision }: DeleteTarget) {
+  return JSON.stringify([rootUrl, url, revision]);
 }
 
 function visibleChildren(tree: ReturnType<typeof groupChildren>, parentId: string, expanded: Set<string>): Child[] {
@@ -171,7 +171,7 @@ export default function SourcesTable({
     const bySource = new Map<string, string[]>();
     for (const { source, hasChildren, locked, deletionBusy, tree } of views) {
       if (locked || deletionPending(source.deletion)) continue;
-      if (!hasChildren && !deletionBusy) {
+      if (!hasChildren && !deletionBusy && source.deleteRevision) {
         const target = targetFor(source);
         targets.set(selectionKey(target), target);
       }
@@ -180,7 +180,7 @@ export default function SourcesTable({
       const visible = [source.id, ...tree.depthGroups.map(([, id]) => id).filter((id) => expanded.has(id))];
       for (const id of visible) {
         for (const child of visibleChildren(tree, id, expanded)) {
-          if (child.status === 'crawl_in_progress' || deletionPending(child.deletion)) continue;
+          if (!child.deleteRevision || child.status === 'crawl_in_progress' || deletionPending(child.deletion)) continue;
           const target = targetFor(child, source.url);
           const key = selectionKey(target);
           targets.set(key, target);
@@ -375,7 +375,7 @@ export default function SourcesTable({
                               onClick={() => send(key, source, { items: [child.url] })}
                             />
                             <DeleteButton title={child.title} deletion={child.deletion} withDocuments={withDocuments}
-                              disabled={locked || parentDeleting || child.status === 'crawl_in_progress' || childDeleting}
+                              disabled={!childTarget.revision || locked || parentDeleting || child.status === 'crawl_in_progress' || childDeleting}
                               onClick={() => deleteOne(childTarget, withDocuments)} />
                           </div>}
                         />
@@ -490,7 +490,7 @@ export default function SourcesTable({
                                 holdLabel={`Re-crawl everything under ${source.title}`}
                               />
                               <DeleteButton title={source.title} deletion={source.deletion} withDocuments={hasChildren}
-                                disabled={locked || deletionBusy} onClick={() => deleteOne(rootTarget, hasChildren)} />
+                                disabled={!rootTarget.revision || locked || deletionBusy} onClick={() => deleteOne(rootTarget, hasChildren)} />
                             </div>
                           )}
                         </div>

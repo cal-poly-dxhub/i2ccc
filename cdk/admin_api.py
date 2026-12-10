@@ -180,6 +180,7 @@ class AdminApi(Construct):
         sources = api.root.add_resource("sources")
         sources.add_method("GET", integration, **auth)
         sources.add_resource("retry").add_method("POST", integration, **auth)
+        sources.add_resource("crawl-status").add_method("POST", integration, **auth)
         sources.add_resource("children").add_method("GET", integration, **auth)
         deletion = sources.add_resource("delete")
         deletion.add_method("POST", integration, **auth)

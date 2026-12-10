@@ -113,7 +113,7 @@ def test_running_it_again_changes_nothing(env, forum):
 
 
 def test_a_second_crawl_skips_a_download_whose_change_marker_matches(env, site, fake_yt_dlp):
-    from conftest import etag_route
+    from scraper_test_helpers import etag_route
     seen = []
     site.routes['/files/a.pdf'] = etag_route('"v1"', b'%PDF a', seen)
     site.page('/forum/', '<a href="/files/a.pdf">A</a>')
@@ -171,6 +171,7 @@ def test_an_item_whose_retries_ran_out_is_reported(env, forum):
     assert {f['reason'] for f in summary['failed']} == {'unavailable'}
     root, children = rows(env, forum.url('/forum/'))
     assert root['item_status'] == 'crawl_complete'
+    assert root['last_crawl'] == {'run_id': 'r', 'outcome': 'partial', 'failed_documents': 2}
     assert {c['item_status'] for c in children.values()} == {'crawl_failed'}
     assert {c['error_reason'] for c in children.values()} == {'unavailable'}
 

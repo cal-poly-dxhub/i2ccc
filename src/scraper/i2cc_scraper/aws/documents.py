@@ -268,7 +268,7 @@ class DocumentsStore:
         return self.get(url)
 
     def finish(self, root_url: str, run_id: str, *, failed: bool = False,
-               reason: str = '', error: str = '') -> None:
+               reason: str = '', error: str = '', failed_documents: int = 0) -> None:
         """Close this run: anything it left in progress failed, then the root completes (or fails,
         if the run did or the root's own page did). Safe to repeat, and harmless for a run that
         no longer owns the root."""
@@ -285,8 +285,11 @@ class DocumentsStore:
         if root is None or root.get('run_id') != run_id:
             return
         own_failure = bool(root.get('error_reason'))
-        sets = {'item_status': ROOT_FAILED if failed or own_failure else ROOT_COMPLETE,
-                'finished_at': now, 'updated_at': now}
+        root_failed = failed or own_failure
+        outcome = 'failed' if root_failed else 'partial' if failed_documents else 'completed'
+        sets = {'item_status': ROOT_FAILED if root_failed else ROOT_COMPLETE,
+                'finished_at': now, 'updated_at': now,
+                'last_crawl': {'run_id': run_id, 'outcome': outcome, 'failed_documents': failed_documents}}
         if failed and not own_failure:
             sets.update(error_reason=reason, error_message=message)
         self._update(root_url, sets, condition='run_id = :run AND item_status = :busy',
@@ -431,9 +434,10 @@ class DocumentsProgress:
             sets['item_type'] = item_type(result.get('type', ''), url, result.get('files'))
         store_key = result.get('key')
         if (not failed and result.get('status') in STORED and store_key
-                and store_key in store_keys_for_url(url)):
+                and store_key in (keys := store_keys_for_url(url))):
             sets['store_key'] = store_key
             sets['ingest_identity_since_creation'] = result.get('ingest_identity_since_creation') is True
+            sets['source_scope_safe'] = keys == (store_key,)
         if result.get('content_sha256'):           # what is stored now, and its marker (if any)
             sets['content_sha256'] = result['content_sha256']
             if result.get('source_version'):
@@ -461,7 +465,7 @@ class DocumentsProgress:
         if failed or result.get('status') in CHANGED:
             self._foreign(url, sets, remove=tuple(remove), content_changed=result.get('status') in CHANGED)
         elif 'store_key' in sets:
-            self.store._update(url, {k: sets[k] for k in ('store_key', 'ingest_identity_since_creation')},
+            self.store._update(url, {k: sets[k] for k in ('store_key', 'ingest_identity_since_creation', 'source_scope_safe')},
                                condition='attribute_exists(item_url) AND attribute_not_exists(store_key) '
                                          'AND item_status <> :busy', values={':busy': IN_PROGRESS})
 
@@ -476,7 +480,7 @@ class DocumentsProgress:
         """Status, hash and change marker only, and never while its own crawl is running. A root's
         status has its own vocabulary, so a root found by another crawl gets its hash updated only."""
         keep = {k: v for k, v in sets.items() if k in (
-            'item_status', 'store_key', 'ingest_identity_since_creation', 'content_sha256', 'source_version',
+            'item_status', 'store_key', 'ingest_identity_since_creation', 'source_scope_safe', 'content_sha256', 'source_version',
             'error_reason', 'error_message',
             'updated_at')}
         if self.store._update(url, keep, remove=remove,
@@ -484,7 +488,7 @@ class DocumentsProgress:
                                         'AND item_status <> :busy',
                               values={':busy': IN_PROGRESS}, content_changed=content_changed):
             return
-        hashes = {k: v for k, v in keep.items() if k in ('store_key', 'ingest_identity_since_creation',
+        hashes = {k: v for k, v in keep.items() if k in ('store_key', 'ingest_identity_since_creation', 'source_scope_safe',
                                                        'content_sha256', 'source_version', 'updated_at')}
         self.store._update(url, hashes, condition='list_key = :root_list AND item_status <> :busy',
                            values={':root_list': ROOT, ':busy': IN_PROGRESS}, content_changed=content_changed)

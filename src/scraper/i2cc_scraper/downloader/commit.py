@@ -17,7 +17,7 @@ from ..scraper import PAGE, PAGE_TEXT, url_key
 from ..store import KEY_PATTERN, ConflictError, Content, Record, Staged, sha256_of
 from ..url_classifier import FILE, GOOGLE_DRIVE, asset_id, classify_url
 
-log = logging.getLogger('i2cc_scraper.downloader')  # one logger, as before
+log = logging.getLogger('i2cc_scraper.downloader')
 
 
 def _log_result(result: DownloadResult) -> None:
@@ -120,9 +120,7 @@ def _commit(ctx: Context, source: Source, kind: str, key: str, files: list[tuple
                               kind=kind, content_type=content_type, links=links)
         found_on = _merge_found_on(prev, source)
         folder_path = source.folder_path or (prev.folder_path if prev else '')
-        # Extract parent folder name from the folder path (last component, e.g. "Day 2" from "Slides 2026 / Day 2")
         parent_folder_name = folder_path.split(' / ')[-1] if folder_path else ''
-        # For Drive items, the folder URL is in found_on; for others, extract from found_on if it's a Drive folder
         parent_folder_url = ''
         if found_on:
             for url in found_on:
@@ -141,7 +139,7 @@ def _commit(ctx: Context, source: Source, kind: str, key: str, files: list[tuple
             is_subscriber_content=False,  # For now, all content is non-subscriber
             parent_folder_name=parent_folder_name,
             parent_folder_url=parent_folder_url,
-            relative_start_time=None)  # Video chunks not yet implemented
+            relative_start_time=None)
         record = ctx.store.put(record, files, expected=prev)  # refused if someone wrote since
         return DownloadResult(url=source.url, type=kind, status=UPDATED if prev else NEW,
                               key=key, files=record.files, title=title,

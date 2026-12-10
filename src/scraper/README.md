@@ -153,7 +153,7 @@ failed, `note` (why a success stored nothing, e.g. `no_text`), `updated_at`, and
 `finished_at`.
 
 * **One crawl per root.** The Crawl step claims the root and fails with `CrawlInProgress` while
-  another crawl of it is running. A refused start URL is rejected before it gets a row.
+  another crawl of it is running. The dashboard reserves new roots before starting the workflow, so rejected starts can leave a failed row.
 * **Unchanged content is skipped.** A download is skipped when its source's change marker
   (HTTP ETag/Last-Modified, Drive `modifiedTime`) matches the stored one. A page, or a file whose
   source has no marker, is fetched and its SHA-256 compared: if it matches, nothing is stored

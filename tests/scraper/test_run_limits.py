@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 import requests
 
-from conftest import TEST_CONFIG, run_cli
+from scraper_test_helpers import TEST_CONFIG, run_cli
 from i2cc_scraper import scraper
 from i2cc_scraper.downloader import (DEFERRED, FAILED, NEW, UNCHANGED, UPDATED, Context,
                                      DeadlineExceeded, DiskFullError, TransientError, api, commit,

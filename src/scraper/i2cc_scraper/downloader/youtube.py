@@ -14,7 +14,7 @@ from .errors import DownloadError, Reason, TransientError
 from .models import Context, DownloadResult, Source
 from ..url_classifier import YOUTUBE
 
-log = logging.getLogger('i2cc_scraper.downloader')  # one logger, as before
+log = logging.getLogger('i2cc_scraper.downloader')
 
 
 def fetch_youtube(source: Source, ctx: Context) -> DownloadResult:

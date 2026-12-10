@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from conftest import FIXTURES, etag_route, run_cli
+from scraper_test_helpers import FIXTURES, etag_route, run_cli
 from i2cc_scraper import downloader
 from i2cc_scraper.downloader import (FAILED, NEW, UNCHANGED, UPDATED, Context, Options,
                                      TransientError)
@@ -1456,14 +1456,13 @@ def test_a_record_that_keeps_changing_under_us_is_a_temporary_failure(store, mon
 
 
 def test_record_includes_rag_metadata_fields(store):
-    """New metadata fields for the RAG system are populated and stored."""
+    import json
     from i2cc_scraper.downloader import Source, _commit
     with Context(store) as ctx:
         with ctx.work_dir() as work:
             test_file = work / 'test.pdf'
             test_file.write_bytes(b'test content')
 
-            # A Drive file in a folder
             source = Source(
                 url='https://drive.google.com/file/d/file123/view',
                 type='google_drive',
@@ -1475,23 +1474,14 @@ def test_record_includes_rag_metadata_fields(store):
             _commit(ctx, source, 'google_drive', 'google_drive/file123',
                     [('.pdf', test_file)], 'Keynote Slides', 'application/pdf', 'v1', None)
     
-    record = store.get('google_drive/file123')
-    assert record.is_subscriber_content is False
-    assert record.parent_folder_name == 'Keynotes'
-    assert record.parent_folder_url == 'https://drive.google.com/drive/folders/folder456'
-    assert record.relative_start_time is None
-    
-    # Verify it survives a JSON round trip
-    import json
-    data = json.loads(record.to_json())
-    assert data['is_subscriber_content'] is False
-    assert data['parent_folder_name'] == 'Keynotes'
-    assert data['parent_folder_url'] == 'https://drive.google.com/drive/folders/folder456'
-    assert data['relative_start_time'] is None
+    record = json.loads(store.path('google_drive/file123.metadata.json').read_text())
+    assert record['is_subscriber_content'] is False
+    assert record['parent_folder_name'] == 'Keynotes'
+    assert record['parent_folder_url'] == 'https://drive.google.com/drive/folders/folder456'
+    assert record['relative_start_time'] is None
 
 
 def test_page_records_have_empty_folder_metadata(store):
-    """Pages don't have folder information, so parent folder fields are empty."""
     with Context(store) as ctx:
         result = downloader.save_page(page(), ctx)
     

@@ -25,6 +25,10 @@ function key({ url, rootUrl }: Pick<DeleteTarget, 'url' | 'rootUrl'>) {
   return JSON.stringify([rootUrl, url]);
 }
 
+function generation(target?: DeleteTarget) {
+  return target?.revision ?? target?.addedAt;
+}
+
 function restoreJobs(): Map<string, Job> {
   try {
     const stored = JSON.parse(sessionStorage.getItem(PENDING_KEY) ?? '[]');
@@ -96,7 +100,7 @@ function outcomeNotice(results: readonly Pick<Deletion, 'status' | 'message'>[],
 
 function applyDeletion<T extends Source | Child>(row: T, jobs: Map<string, Job>, rootUrl?: string): T | null {
   const job = jobs.get(key({ url: row.url, rootUrl }));
-  if (!job || job.target.addedAt !== row.addedAt ||
+  if (!job || generation(job.target) !== (row.deleteRevision ?? row.addedAt) ||
       (row.deletion && row.deletion.id !== job.id && deletionPending(row.deletion))) return row;
   if (job.status === 'deleted') return null;
   if (row.deletion?.id === job.id && row.deletion.status === 'delete_failed' && deletionPending(job)) return row;
@@ -147,15 +151,15 @@ export function useDeletion(
     const next = new Map(latest.current);
     let changed = false;
     const discover = (row: Source | Child, rootUrl?: string) => {
-      const target = { url: row.url, title: row.title, addedAt: row.addedAt, rootUrl };
+      const target = { url: row.url, title: row.title, addedAt: row.addedAt, rootUrl, revision: row.deleteRevision };
       const slot = key(target);
       const found = next.get(slot);
-      if (found && found.target.addedAt !== target.addedAt && !deletionPending(found)) {
+      if (found && generation(found.target) !== generation(target) && !deletionPending(found)) {
         next.delete(slot);
         changed = true;
       }
       if (!row.deletion || !deletionPending(row.deletion)) return;
-      if (found?.id === row.deletion.id && found.target.addedAt === target.addedAt && !found.unconfirmed) return;
+      if (found?.id === row.deletion.id && generation(found.target) === generation(target) && !found.unconfirmed) return;
       next.set(slot, { ...row.deletion, target });
       changed = true;
     };
@@ -204,7 +208,7 @@ export function useDeletion(
       for (const job of members) {
         const slot = key(job.target);
         const current = next.get(slot);
-        if (current?.id !== id || current.target.addedAt !== job.target.addedAt || !deletionPending(current)) continue;
+        if (current?.id !== id || generation(current.target) !== generation(job.target) || !deletionPending(current)) continue;
         const member = operation && (operation.items || members.length === 1)
           ? deletionResult(operation, job.target) : undefined;
         if (missing && (!job.unconfirmed || current.unconfirmed)) {
@@ -274,7 +278,7 @@ export function useDeletion(
     for (let start = 0; start < targets.length; start += api.MAX_DELETE_ITEMS) {
       const chunk = targets.slice(start, start + api.MAX_DELETE_ITEMS);
       const fingerprint = JSON.stringify(chunk.map((target) =>
-        branch ? [target.rootUrl, target.url, target.addedAt, true] : [target.rootUrl, target.url, target.addedAt]));
+        [target.rootUrl, target.url, target.revision, Boolean(branch)]));
       const id = requests.get(fingerprint)?.id ?? window.crypto.randomUUID();
       chunks.push({ chunk, fingerprint, id });
     }
@@ -284,10 +288,10 @@ export function useDeletion(
       for (; nextChunk < chunks.length; nextChunk++) {
         const { chunk, fingerprint, id } = chunks[nextChunk];
         const seenGenerations = new Map(chunk.map((target) => [
-          key(target), latest.current.get(key(target))?.target.addedAt,
+          key(target), generation(latest.current.get(key(target))?.target),
         ]));
         const changedGeneration = (target: DeleteTarget, current?: Job) =>
-          current && current.target.addedAt !== target.addedAt && current.target.addedAt !== seenGenerations.get(key(target));
+          current && generation(current.target) !== generation(target) && generation(current.target) !== seenGenerations.get(key(target));
         requests.set(fingerprint, { id, targets: chunk });
         saveRequests(requests);
         sending.current.add(id);
@@ -333,7 +337,7 @@ export function useDeletion(
               const slot = key(target);
               const prior = next.get(slot);
               if (changedGeneration(target, prior) ||
-                  (prior && prior.target.addedAt === target.addedAt && deletionPending(prior))) continue;
+                  (prior && generation(prior.target) === generation(target) && deletionPending(prior))) continue;
               next.set(slot, unconfirmedJob(id, target));
             }
             update(next);
@@ -348,7 +352,7 @@ export function useDeletion(
       const outcome = outcomes.length > 0 ? outcomeNotice(outcomes, title) : undefined;
       const pending = targets.flatMap((target) => {
         const job = latest.current.get(key(target));
-        return job?.target.addedAt === target.addedAt && !job.unconfirmed && deletionPending(job) ? [job] : [];
+        return job && generation(job.target) === generation(target) && !job.unconfirmed && deletionPending(job) ? [job] : [];
       });
       if (pending.length > 0) {
         const label = pending.length === 1 ? 'Deletion' : `${pending.length} deletions`;

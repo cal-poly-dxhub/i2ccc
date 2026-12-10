@@ -1,7 +1,7 @@
 """A Store in an S3 bucket, laid out for the i2ccc ingestion pipeline:
 
     <prefix><key>.metadata.json               the Record (in metadata_bucket, if given)
-    <prefix><key>/<hash>/<Title><suffix>      its content files
+    <prefix><key>/<hash>-<generation>/<Title><suffix>  its content files
     <prefix>.staging/<uuid>                   downloads in progress (stage())
 
 With a metadata_bucket, Records live there and only content (and staging) is in `bucket`, so the
@@ -9,19 +9,16 @@ ingestion bucket holds nothing but what is ingested.
 
 i2ccc ingests every .txt/.vtt/.pdf/.mp4 in the bucket, reads the S3 object metadata that its own
 uploader writes (source-url, member-content, parent-folder-name/url, relative-start-time), and
-shows the file name as the citation title -- hence the title as the file name. <hash> is the
-first 12 hex digits of the main file's SHA-256: new content always gets new object names, so
-two writers racing on one key never overwrite each other's files, and unchanged content keeps
-its names. Records and staging objects have extensions ingestion ignores.
+shows the file name as the citation title. Each publication gives replaced files unique object
+names, even when restoring content with an earlier hash.
 
 Each content object also carries scraper-key and scraper-file-id metadata, which ingestion copies
 into every vector it makes from the file. When a file is replaced or removed, the Invalidator
 (if given) deletes those vectors and the file's processed-files entry, so the next ingestion run
 picks up the new version.
 
-Records are written with S3 conditional writes (If-Match / If-None-Match on the ETag), which is
-what makes `expected=` work across Lambdas. Unlike LocalStore, a put() refused by a conflict may
-already have placed its new objects; it removes the ones the winning Record doesn't list.
+Conditional manifest writes ensure that a generation can only retain objects from the manifest
+it replaces. An earlier writer can therefore clean up retired objects after publication.
 """
 import hashlib
 import json
@@ -117,9 +114,8 @@ class S3Store:
 
     # -- names -----------------------------------------------------------------------------
 
-    def file_name(self, record: Record, suffix: str) -> str:
-        """The store name (as in Record.files) of record's file with this suffix."""
-        return (f'{record.key}/{record.content_sha256[:12]}/'
+    def file_name(self, record: Record, suffix: str, generation: str) -> str:
+        return (f'{record.key}/{record.content_sha256[:12]}-{generation}/'
                 f'{file_title(record.title, record.key)}{check_suffix(suffix)}')
 
     def suffix_of(self, key: str, name: str) -> str:
@@ -154,8 +150,8 @@ class S3Store:
 
     def read(self, name: str) -> bytes:
         """A stored file's content (from Record.files)."""
-        return self.client.get_object(Bucket=self.bucket,
-                                      Key=self.object_key(name))['Body'].read()
+        with self.client.get_object(Bucket=self.bucket, Key=self.object_key(name))['Body'] as body:
+            return body.read()
 
     def stage(self, chunks: Iterable[bytes]) -> Staged:
         key = f'{self.prefix}{STAGING_DIR}/{uuid.uuid4().hex}'
@@ -204,41 +200,48 @@ class S3Store:
             keep_other_files: bool = False, expected: object = UNCHECKED) -> Record:
         check_key(record.key)
         current = self.get(record.key)
-        check_expected(record.key, current, expected)   # before anything is placed
+        check_expected(record.key, current, expected)
         record.ingest_identity_since_creation = (current.ingest_identity_since_creation
                                                  if current else expected is None)
-        names = [self.file_name(record, suffix) for suffix, _ in files]
-        old = list(current.files) if current else []
-        listed = old + [n for n in names if n not in old] if keep_other_files else names
-        dropped = [n for n in old if n not in listed]
-        if any(n.lower().endswith(VIDEO_SUFFIXES) for n in dropped):
-            candidates = (obj['Key'][len(self.prefix):] for obj in self._objects_under(record.key))
-            dropped.extend(sorted(split_video_parts(candidates, dropped) - set(listed)))
-        # Same name means same content for the main file (its hash is in the name), not for
-        # the others (e.g. captions fetched again).
-        rewritten = [n for i, n in enumerate(names)
-                     if n in old and (i > 0 or keep_other_files)]
-        self._invalidate(dropped + rewritten, strict=True)
+        generation = uuid.uuid4().hex
+        names = [self.file_name(record, suffix, generation) for suffix, _ in files]
+        old = current.files if current else []
+        reuse_main = False
+        if keep_other_files:
+            replaced = {suffix for suffix, _ in files}
+            kept = [name for name in old if self.suffix_of(record.key, name) not in replaced]
+            record.files = kept + names
+        else:
+            if names and old and record.content_sha256 and record.content_sha256 == current.content_sha256:
+                main_key = self.object_key(old[0])
+                reuse_main = (PurePosixPath(names[0]).name == PurePosixPath(old[0]).name
+                              and record.content_type == current.content_type
+                              and object_metadata(record, main_key) == object_metadata(current, main_key))
+                if reuse_main:
+                    names[0] = old[0]
+            record.files = names
+        dropped, leftovers = self._cleanup_candidates(record, set(old) - set(record.files))
+        self._invalidate(dropped, strict=True)
 
         placed = []
         try:
             for i, (name, (_, content)) in enumerate(zip(names, files)):
+                if i == 0 and reuse_main:
+                    continue
                 main = i == 0 and not keep_other_files
                 self._place(name, content, record, record.content_type if main else '')
                 placed.append(name)
-            record.files = listed
-            self._write_record(record, expected)
+            self._write_record(record, current)
         except ConflictError:
             winner = self.get(record.key)
-            keep = set(old) | set(winner.files if winner else [])
+            keep = set(winner.files if winner else [])
             self._delete([n for n in placed if n not in keep])
             raise
-        self._delete(dropped)
+        self._delete(dropped + leftovers)
         for _, content in files:
             if isinstance(content, Staged):
                 self.discard(content)
-        self._remove_leftovers(record)
-        self._invalidate(dropped + rewritten, strict=False)  # in case ingestion ran meanwhile
+        self._invalidate(dropped + leftovers, strict=False)
         return record
 
     @source_mutation
@@ -246,37 +249,47 @@ class S3Store:
         check_key(record.key)
         current = self.get(record.key)
         check_expected(record.key, current, expected)
+        if record.files != (current.files if current else []):
+            raise ConflictError(f'{record.key}: metadata updates must retain the current files')
         record.ingest_identity_since_creation = bool(current and current.ingest_identity_since_creation)
-        self._write_record(record, expected)
-        if current is not None and current.files == record.files:
+        _, leftovers = self._cleanup_candidates(record, set())
+        self._write_record(record, current)
+        if current is not None:
             self._refresh_metadata(current, record)
-        self._remove_leftovers(record)
+        self._delete(leftovers)
+        self._invalidate(leftovers, strict=False)
 
     @source_mutation
     def delete(self, key: str) -> None:
-        """The Record goes first, so a crash in between leaves unlisted objects (removed by the
-        next write to the key), never a Record listing missing files."""
         current = self.get(key)
-        if current is not None:
-            self._invalidate(current.files, strict=True)
-        self.client.delete_object(Bucket=self.metadata_bucket, Key=self._record_key(key))
-        self._delete([obj['Key'][len(self.prefix):] for obj in self._objects_under(key)])
+        if current is None:
+            return
+        names = set(current.files)
+        if any(name.lower().endswith(VIDEO_SUFFIXES) for name in names):
+            objects = (obj['Key'][len(self.prefix):] for obj in self._objects_under(key))
+            names.update(split_video_parts(objects, names))
+        self._invalidate(sorted(names), strict=True)
+        try:
+            self.client.delete_object(Bucket=self.metadata_bucket, Key=self._record_key(key),
+                                      IfMatch=current.etag)
+        except ClientError as exc:
+            if exc.response['Error']['Code'] in _CONFLICT_CODES:
+                raise ConflictError(f'{key} changed before it could be deleted') from exc
+            raise
+        self._delete(sorted(names))
 
     # -- internals -------------------------------------------------------------------------
 
-    def _write_record(self, record: Record, expected: object) -> None:
-        condition = {}
-        if expected is None:
-            condition['IfNoneMatch'] = '*'
-        elif isinstance(expected, Record):
-            condition['IfMatch'] = expected.etag
+    def _write_record(self, record: Record, current: Optional[Record]) -> None:
+        condition = {'IfMatch': current.etag} if current else {'IfNoneMatch': '*'}
         try:
             response = self.client.put_object(
                 Bucket=self.metadata_bucket, Key=self._record_key(record.key),
-                Body=record.to_json().encode('utf-8'), ContentType='application/json',
+                Body=record.to_json(manifest_revision=uuid.uuid4().hex).encode('utf-8'),
+                ContentType='application/json',
                 **condition)
         except ClientError as exc:
-            if condition and exc.response['Error']['Code'] in _CONFLICT_CODES:
+            if exc.response['Error']['Code'] in _CONFLICT_CODES:
                 raise ConflictError(f'{record.key} was changed by someone else since it was '
                                     'read') from exc
             raise
@@ -336,17 +349,14 @@ class S3Store:
             objects += page.get('Contents', [])
         return objects
 
-    def _remove_leftovers(self, record: Record) -> None:
-        """Delete objects under the key that the Record doesn't list and that are too old to be
-        another writer's work in progress: what a write killed partway leaves behind."""
+    def _cleanup_candidates(self, record: Record, dropped: set[str]) -> tuple[list[str], list[str]]:
+        # Inventory before the conditional write so an overlapping publication invalidates this snapshot.
         cutoff = datetime.now(timezone.utc) - LEFTOVER_AGE
         listed = set(record.files)
-        aged = {obj['Key'][len(self.prefix):] for obj in self._objects_under(record.key)
-                if obj['LastModified'] < cutoff}
-        stale = sorted(aged - listed - split_video_parts(aged, listed))
-        if stale:
-            self._invalidate(stale, strict=False)
-            self._delete(stale)
+        objects = {obj['Key'][len(self.prefix):]: obj for obj in self._objects_under(record.key)}
+        dropped = (dropped | split_video_parts(objects, dropped)) - listed
+        aged = {name for name, obj in objects.items() if obj['LastModified'] < cutoff}
+        return sorted(dropped), sorted(aged - listed - dropped - split_video_parts(aged, listed))
 
     def _delete(self, names: list[str]) -> None:
         for name in names:
