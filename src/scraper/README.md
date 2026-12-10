@@ -157,6 +157,12 @@ coverage for the current publications. Recrawls preserve the source's history fl
    ingestion. Completion deletes the previous index and records coverage on the new index.
    You can retry completion with the same arguments after an interrupted response.
 
+For a split video whose original is absent, coverage requires every numbered part and an
+expected part count recorded on each one. For a legacy or incomplete set, restore the verified
+source video at the original object key in its scraper Record. Check the bytes against the
+recorded `content_sha256` and use the publication's original S3 object metadata.
+Run full ingestion again to process the original and regenerate counted parts where needed.
+
 The retirement schedule resumes eligible cleanup after completion. Retry dashboard deletions
 that need repair. Use another fresh index for later rebuilds, including after a cutover that
 has already removed the previous index.

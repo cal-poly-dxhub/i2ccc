@@ -78,6 +78,15 @@ def file_id(key):
     return hashlib.sha1(key.encode()).hexdigest()[:20]
 
 
+def has_complete_video_parts(original, parts):
+    stem, dot, suffix = original.rpartition(".")
+    if not parts or suffix.lower() not in ("mp4", "webm"):
+        return False
+    count = len(parts)
+    expected = {f"{stem}_chunk_{number:03d}{dot}{suffix}" for number in range(1, count + 1)}
+    return parts.keys() == expected and all(part_count == str(count) for _, part_count in parts.values())
+
+
 def read_manifest(s3, bucket, key):
     try:
         response = s3.get_object(Bucket=bucket, Key=key)
@@ -117,6 +126,7 @@ def resolve_files(s3, bucket, scraper_prefix, metadata_bucket, store_key):
     prefix = f"{scraper_prefix}{store_key}/"
     present, quarantined, parts = {}, set(), defaultdict(dict)
     missing = False
+    unverified_parts = False
     for obj in chain(list_objects(s3, bucket, prefix), list_objects(s3, bucket, "quarantine/" + prefix)):
         key = obj["Key"]
         if extension(key) not in PROCESSORS:
@@ -145,15 +155,18 @@ def resolve_files(s3, bucket, scraper_prefix, metadata_bucket, store_key):
                 parts[parent][original] = (None if is_quarantined else obj, metadata.get("scraper-parent-parts"))
     for key in known - present.keys():
         generated = parts[file_id(key)]
-        expected = {int(count) for _, count in generated.values() if count}
-        if key in quarantined or not generated or (expected and expected != {len(generated)}):
+        if key in quarantined or not generated:
             missing = True
+        if generated and not has_complete_video_parts(key, generated):
+            unverified_parts = True
         for part, _ in generated.values():
             if part:
                 present[part["Key"]] = part
             else:
                 missing = True
     error = "One or more stored documents are missing or quarantined." if missing else None
+    if unverified_parts:
+        error = "The split video parts could not be verified. Restore the original video and rerun ingestion."
     return Publication(content_hash, present, error)
 
 
