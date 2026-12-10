@@ -206,6 +206,7 @@ class RagChatbotStack(Stack):
             state_machine_name=scraper_state_machine_name,
             key_prefix=scraper_prefix,
         )
+        ingest_stack.configure_source_status(admin_api.documents_table, self.scraper.metadata_bucket, scraper_prefix)
 
         # Weekly Excel export of conversations, emailed as a download link so
         # non-engineers can review questions and feedback without AWS access

@@ -198,6 +198,7 @@ def lambda_handler(event, context):
             }
             if parent_file_id:
                 chunk_metadata["scraper-parent-file-id"] = parent_file_id
+                chunk_metadata["scraper-parent-parts"] = str(len(chunks_info))
                 # S3Store identifies each physical file by the hash of its S3 key.
                 chunk_metadata["scraper-file-id"] = hashlib.sha1(chunk_key.encode()).hexdigest()[:20]
             s3_client.upload_file(

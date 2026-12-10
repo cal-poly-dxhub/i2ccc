@@ -40,6 +40,7 @@ import re
 from collections import Counter
 from copy import copy
 from dataclasses import asdict
+from time import time
 from typing import Optional
 
 from .. import config as config_module
@@ -53,7 +54,7 @@ from ..logs import setup_logging
 from ..netguard import validate_start_url
 from ..progress import NULL_PROGRESS
 from ..url_classifier import classify_url
-from .documents import IN_PROGRESS, CrawlInProgress, DocumentsStore
+from .documents import IN_PROGRESS, CrawlInProgress, DocumentsStore, timestamp
 from .invalidate import IngestInvalidator, opensearch_client
 from .s3store import S3Store, read_json, write_json
 from .writer_gate import scraper_run_finished, scraper_writer, source_writer
@@ -67,6 +68,7 @@ MAX_RETRY = 100
 MAX_URL_LENGTH = 2048
 MARGIN = 15.0     # seconds kept back from the invocation's time, to write the result and return
 RUN_ID = re.compile(r'[A-Za-z0-9_-]{1,80}')
+START_VISIBILITY_GRACE_SECONDS = 60
 
 
 @functools.cache
@@ -217,8 +219,8 @@ def crawl(event: dict, lambda_context) -> dict:
     url, depth, retry = _request(event.get('input') or {})
     run_id = _run_id(event)
     config = _setup()[1]
-    if classify_url(url) is None:              # a page: refuse a URL we may not crawl, before
-        validate_start_url(url, config)        # it gets a row on the dashboard
+    if classify_url(url) is None:
+        validate_start_url(url, config)
     documents = _documents()
     # The depth the root was crawled to, so a retried page is crawled as far as it was then
     root_depth = (documents.get(url) or {}).get('crawl_depth') if retry and documents else None
@@ -416,6 +418,7 @@ def _execution_status(event: dict) -> None:
             scraper_run_finished(detail['name'])
         return
     machine = os.environ['SCRAPER_STATE_MACHINE_ARN']
+    start_cutoff = timestamp(time() - START_VISIBILITY_GRACE_SECONDS)
     for root in list(documents.roots(status=IN_PROGRESS)):
         row = documents.get(root['item_url'])
         if not row or row.get('item_status') != IN_PROGRESS or not row.get('run_id'):
@@ -424,6 +427,9 @@ def _execution_status(event: dict) -> None:
         try:
             state = client.describe_execution(executionArn=arn)
         except client.exceptions.ExecutionDoesNotExist:
+            # The API can reserve the row before the execution is visible to DescribeExecution.
+            if row.get('updated_at', '') > start_cutoff:
+                continue
             documents.finish(row['item_url'], row['run_id'], failed=True, reason='not_found',
                              error='The crawl\'s execution no longer exists.')
             scraper_run_finished(row['run_id'])

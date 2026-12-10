@@ -159,6 +159,7 @@ def test_split_video_preserves_original_and_part_ids_and_offsets(s3, video, vect
             **source_metadata,
             "scraper-file-id": file_id(part["key"]),
             "scraper-parent-file-id": file_id(original_key),
+            "scraper-parent-parts": "2",
             "relative-start-time": str(10.5 + part["start_time"]),
         }
     assert len({file_id(original_key), file_id(first["key"]), file_id(second["key"])}) == 3
