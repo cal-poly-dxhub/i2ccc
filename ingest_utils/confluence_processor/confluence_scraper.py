@@ -1,13 +1,12 @@
 import os
-from typing import Dict, List, Optional
 from urllib.parse import urljoin, urlparse
 
-import requests #type:ignore
-from bs4 import BeautifulSoup #type: ignore
+import requests  # type:ignore
+from bs4 import BeautifulSoup  # type: ignore
 
 
 class ConfluenceScraper:
-    def __init__(self, base_url: str, api_token: Optional[str] = None):
+    def __init__(self, base_url: str, api_token: str | None = None):
         self.base_url = base_url
         # Use browser user-agent to bypass bot protection
         self.headers = {
@@ -25,7 +24,7 @@ class ConfluenceScraper:
         _, ext = os.path.splitext(path)
         return ext.lstrip(".").lower()
 
-    def scrape_assets(self) -> List[Dict]:
+    def scrape_assets(self) -> list[dict]:
         """
         Scrapes the Confluence page for assets, applying the MP4 file rule
         Returns a list of dictionaries, each containing asset info
@@ -90,7 +89,6 @@ class ConfluenceScraper:
 
                 elif tag.name == "img":
                     link_url = urljoin(self.base_url, tag["src"])
-                print("HEY:", link_url)
 
                 if not link_url:  # Skip if no valid URL found
                     continue
