@@ -1,11 +1,10 @@
 import os
 import re
-from typing import Optional
 
-import pandas as pd #type: ignore
-import requests #type: ignore
-from dotenv import load_dotenv
+import pandas as pd  # type: ignore
+import requests  # type: ignore
 from confluence_scraper import ConfluenceScraper
+from dotenv import load_dotenv
 from s3_uploader import S3Uploader
 from stack_config import load_config
 
@@ -15,7 +14,15 @@ ASSET_LINKS_CSV = "confluence_asset_links.csv"
 # Must match the lambda_mappings keys in src/ingest/routing/routing_lambda.py -
 # anything else lands in S3 but is skipped by the ingest pipeline
 PIPELINE_SUPPORTED_EXTENSIONS = {
-    "mp4", "webm", "pdf", "mp3", "wav", "flac", "m4a", "txt", "vtt",
+    "mp4",
+    "webm",
+    "pdf",
+    "mp3",
+    "wav",
+    "flac",
+    "m4a",
+    "txt",
+    "vtt",
 }
 
 
@@ -57,7 +64,7 @@ def _derive_file_name(url: str, file_type: str) -> str:
     return f"{base}{ext}"
 
 
-def download_file(url: str, output_path: str) -> Optional[str]:
+def download_file(url: str, output_path: str) -> str | None:
     """
     Downloads a file from a given URL to the specified output path.
     Returns the path if successful, None otherwise.
@@ -71,8 +78,7 @@ def download_file(url: str, output_path: str) -> Optional[str]:
         response.raise_for_status()  # Raise an HTTPError for bad responses (4xx or 5xx)
 
         with open(output_path, "wb") as f:
-            for chunk in response.iter_content(chunk_size=8192):
-                f.write(chunk)
+            f.writelines(response.iter_content(chunk_size=8192))
         print(f"Downloaded: {url} -> {output_path}")
         return output_path
     except requests.exceptions.RequestException as e:
@@ -105,7 +111,9 @@ def main() -> dict:
 
     confluence_api_token = os.getenv("CONFLUENCE_API")
     if not confluence_api_token:
-        print("WARNING: CONFLUENCE_API token not found in environment. Authentication may fail.")
+        print(
+            "WARNING: CONFLUENCE_API token not found in environment. Authentication may fail."
+        )
         print(f"Please set CONFLUENCE_API in your {env_file} file.")
 
     confluence_urls = config.get("confluence_urls", [])
@@ -137,7 +145,9 @@ def main() -> dict:
     all_assets = []
     for confluence_url in confluence_urls:
         print(f"\nScraping assets from: {confluence_url}")
-        scraper = ConfluenceScraper(base_url=confluence_url, api_token=confluence_api_token)
+        scraper = ConfluenceScraper(
+            base_url=confluence_url, api_token=confluence_api_token
+        )
         assets = scraper.scrape_assets()
 
         if assets:
@@ -180,7 +190,9 @@ def main() -> dict:
         # Only download files the ingest pipeline can actually process
         extension = os.path.splitext(file_name)[1].lstrip(".").lower()
         if extension not in PIPELINE_SUPPORTED_EXTENSIONS:
-            print(f"Skipping (unsupported by ingest pipeline, ext='{extension}'): {url}")
+            print(
+                f"Skipping (unsupported by ingest pipeline, ext='{extension}'): {url}"
+            )
             summary["unsupported_skipped"] += 1
             continue
 
@@ -204,7 +216,10 @@ def main() -> dict:
 
         if downloaded_file_path:
             upload_success = uploader.upload_file(
-                downloaded_file_path, s3_object_key, is_subscriber_content, skip_if_exists=skip_existing
+                downloaded_file_path,
+                s3_object_key,
+                is_subscriber_content,
+                skip_if_exists=skip_existing,
             )
             summary["uploaded" if upload_success else "failed"] += 1
             if upload_success:
