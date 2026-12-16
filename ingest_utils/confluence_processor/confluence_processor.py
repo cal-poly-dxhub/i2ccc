@@ -1,5 +1,4 @@
 import os
-from urllib.parse import urlsplit
 
 import pandas as pd  # type: ignore
 import requests  # type: ignore
@@ -120,7 +119,7 @@ def main() -> dict:
         url = asset["url"]
         source = asset["source"]
 
-        if source and source.kind == "google_drive" and source.subtype == "folder":
+        if source and source.is_drive_folder_candidate:
             summary["drive_folders_deferred"] += 1
             continue
 
@@ -130,7 +129,7 @@ def main() -> dict:
             continue
 
         # shortcut: Identical filenames share a key until scraper-engine manages storage.
-        file_name = urlsplit(url).path.rsplit("/", 1)[-1]
+        file_name = asset["filename"]
         output_path = os.path.join(DOWNLOAD_DIR, file_name)
         s3_object_key = f"{s3_subfolder.rstrip('/')}/{file_name}" if s3_subfolder else file_name
 

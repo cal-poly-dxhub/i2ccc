@@ -116,6 +116,7 @@ def test_collector_only_downloads_matched_files(tmp_path, monkeypatch, s3):
         '<a href="/slides.pptx">presentation</a>'
         f'<a href="{captions}#part">captions</a><a href="/talk.m4a">audio</a>',
         '<a href="https://drive.google.com:443/drive/folders/F1/">folder</a>',
+        '<a href="https://drive.google.com/open?id=F2">shared</a>',
     )
     with responses.RequestsMock() as http:
         http.get(PAGE, body=page)
@@ -124,7 +125,8 @@ def test_collector_only_downloads_matched_files(tmp_path, monkeypatch, s3):
         result = cp.main()
         assert len(http.calls) == 3
     assert result["uploaded_files"] == ["docs/talk.vtt", "docs/talk.m4a"]
-    assert result["drive_folders_deferred"] == 1
+    assert result["drive_folders_deferred"] == 2
+    assert result["unsupported_skipped"] == 4
     assert "https://drive.google.com/drive/folders/F1" in pd.read_csv(cp.ASSET_LINKS_CSV).url.values
 
 

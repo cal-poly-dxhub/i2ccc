@@ -3,7 +3,7 @@ from urllib.parse import urljoin
 import requests  # type:ignore
 from bs4 import BeautifulSoup  # type: ignore
 
-from url_processor.source_url import file_extension, match_source
+from url_processor.source_url import parse_source
 
 
 class ConfluenceScraper:
@@ -57,14 +57,14 @@ class ConfluenceScraper:
             has_mp4 = False
             for tag in cell.select("a[href]") + cell.select("img[src]"):
                 url = urljoin(self.base_url, tag["href" if tag.name == "a" else "src"])
-                source = match_source(url)
+                source, filename, ext = parse_source(url)
                 if not url or (not source and url.endswith("/")) or "download/thumbnails" in url:
                     continue
-                ext = file_extension(url)
                 if tag.name == "a" and ext == "mp4" and source and source.kind == "file":
                     has_mp4 = True
                 block.append({
                     "url": source.url if source else url,
+                    "filename": filename,
                     "file_type": ext,
                     "is_subscriber_content": subscribers,
                     "source": source,

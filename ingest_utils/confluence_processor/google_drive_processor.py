@@ -12,7 +12,7 @@ from stack_config import load_config
 
 from google_drive.client import GoogleDriveClient
 from ingest.routing.processors import PROCESSORS
-from url_processor.source_url import match_drive_url, sanitize_drive_url
+from url_processor.source_url import match_source, sanitize_drive_url
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -91,12 +91,11 @@ def create_processing_list(assets_df):
     folders = []
     for row in assets_df.itertuples(index=False):
         url = str(row.url).strip()
-        drive = match_drive_url(url)
-        # /open links can point to folders even though the URL doesn't say so.
-        if drive and drive.subtype in ("folder", "unknown"):
+        source = match_source(url)
+        if source and source.is_drive_folder_candidate:
             folders.append({
                 "url": url,
-                "folder_id": drive.id,
+                "folder_id": source.id,
                 "is_subscriber": str(row.is_subscriber_content).strip().lower() == "true",
             })
     return folders

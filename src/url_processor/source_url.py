@@ -4,8 +4,8 @@ import re
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
-from posixpath import splitext
-from urllib.parse import parse_qs, urlsplit
+from posixpath import basename, splitext
+from urllib.parse import SplitResult, parse_qs, urlsplit
 
 _HOST = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*")
 
@@ -16,6 +16,11 @@ class SourceMatch:
     id: str | None
     subtype: str | None
     url: str
+
+    @property
+    def is_drive_folder_candidate(self) -> bool:
+        # Drive /open links can point to either a file or a folder.
+        return self.kind == "google_drive" and self.subtype in ("folder", "unknown")
 
 
 @dataclass(frozen=True)
@@ -122,21 +127,32 @@ def load_rules(filename: Path) -> tuple[tuple[_Rule, ...], dict[str, str]]:
 SOURCE_RULES, FILE_TYPES = load_rules(Path(__file__).resolve().parents[2] / "sources.json")
 
 
-def file_extension(url: str) -> str:
+def file_extension(url: str | SplitResult) -> str:
     """Return the raw suffix for the collector, including unrecognized types."""
-    return splitext(urlsplit(url).path)[1].lstrip(".").lower()
+    parts = urlsplit(url) if isinstance(url, str) else url
+    return splitext(parts.path)[1].lstrip(".").lower()
 
 
 def match_source(url: str | None) -> SourceMatch | None:
+    return parse_source(url)[0]
+
+
+def parse_source(url: str | None) -> tuple[SourceMatch | None, str, str]:
+    """Return the match, original filename and lowercase extension in one pass."""
     if not url:
-        return None
+        return None, "", ""
     try:
         url = url.strip()
         parts = urlsplit(url)
         if not parts.scheme and not parts.netloc:
             parts = urlsplit("//" + url)
     except ValueError:
-        return None
+        return None, "", ""
+    ext = file_extension(parts)
+    return _match_source(url, parts, ext), basename(parts.path), ext
+
+
+def _match_source(url: str, parts: SplitResult, ext: str) -> SourceMatch | None:
     host = parts.netloc.lower().removeprefix("www.")
     if parts.scheme == "https":
         host = host.removesuffix(":443")
@@ -147,8 +163,8 @@ def match_source(url: str | None) -> SourceMatch | None:
     if ("." + host).endswith((".youtube.com", ".youtube-nocookie.com", ".youtu.be")):
         return None
     rules = [rule for rule in SOURCE_RULES if any(fnmatchcase(host, h) for h in rule.hosts)]
-    if not rules and parts.path:
-        category = FILE_TYPES.get(file_extension(url))
+    if not rules:
+        category = FILE_TYPES.get(ext)
         return SourceMatch("file", None, category, url) if category else None
     for rule in rules:
         if not (match := rule.path.search(parts.path)):
