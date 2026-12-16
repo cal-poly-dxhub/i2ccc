@@ -1,5 +1,5 @@
 """
-Tests for GoogleDriveURL.sanitize (src/url_processor/process_url.py).
+Tests for GoogleDriveURL.sanitize (src/url_processor/source_url.py).
 
 Mirrors every case of confluence_processor._sanitize_drive_file_url
 (tests/ingest_utils/test_confluence_units.py) and adds the cases that the
@@ -13,11 +13,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
-from url_processor.process_url import GoogleDriveURL
+from url_processor.source_url import GoogleDriveURL
 
 
 def sanitize(url):
-    return GoogleDriveURL().sanitize(url)
+    return GoogleDriveURL(url).sanitize(url)
 
 
 @pytest.mark.parametrize(
