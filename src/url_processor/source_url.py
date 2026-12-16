@@ -134,6 +134,10 @@ def match_source(url: str | None) -> SourceMatch | None:
     except ValueError:
         return None
     host = parts.netloc.lower().removeprefix("www.")
+    if parts.scheme == "https":
+        host = host.removesuffix(":443")
+    elif parts.scheme == "http":
+        host = host.removesuffix(":80")
     if parts.scheme not in ("", "http", "https") or not _HOST.fullmatch(host):
         return None
     if ("." + host).endswith((".youtube.com", ".youtube-nocookie.com", ".youtu.be")):

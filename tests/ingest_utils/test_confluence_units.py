@@ -41,33 +41,6 @@ def test_drive_processing_list_only_includes_folders_and_ambiguous_open_links():
     ]
 
 
-# ---------- _derive_file_name ----------
-
-
-@pytest.mark.parametrize(
-    "url, file_type, expected",
-    [
-        ("https://example.org/a/slides.pdf?v=2", "pdf", "slides.pdf"),
-        ("https://example.org//slides.pdf?token=a/b#page=2", "pdf", "slides.pdf"),
-        ("https://drive.google.com/open?id=FILE-1_x", "pdf", "FILE-1_x.pdf"),
-        ("https://drive.google.com/file/d/FILE2", "mp4", "FILE2.mp4"),
-        ("https://drive.google.com/open?id=FILE3", "", "FILE3"),
-        ("https://drive.google.com/drive/u/1/folders/F1", "", None),
-        ("https://drive.google.com/folderview?id=F2", "", None),
-        ("https://example.org/download?id=ID_1", "pdf", "ID_1.pdf"),
-        ("https://example.org/d/ID-2", "pdf", "ID-2.pdf"),
-        ("https://example.org/a/b/", "txt", "example_org_a_b.txt"),
-    ],
-)
-def test_derive_file_name(url, file_type, expected):
-    assert cp._derive_file_name(url, file_type) == expected
-
-
-def test_derive_file_name_truncates_long_fallback():
-    name = cp._derive_file_name("https://example.org/" + "x" * 200 + "/", "txt")
-    assert name == "example_org_" + "x" * 68 + ".txt"
-
-
 # ---------- download_file ----------
 
 
@@ -123,6 +96,36 @@ def _scrape(html, status=200):
     with responses.RequestsMock() as rsps:
         rsps.add(responses.GET, PAGE, body=html, status=status)
         return ConfluenceScraper(PAGE).scrape_assets()
+
+
+def test_scrape_keeps_drive_folders_with_trailing_slashes():
+    url = "https://drive.google.com/drive/u/1/folders/AbC"
+    assets = _scrape(_page(f'<a href="{url}/">folder</a>'))
+    assert [asset["url"] for asset in assets] == [url]
+
+
+def test_collector_only_downloads_matched_files(tmp_path, monkeypatch, s3):
+    monkeypatch.chdir(tmp_path)
+    config = {"confluence_urls": [PAGE], "s3_bucket_name": "bkt", "aws_region": "us-east-1"}
+    monkeypatch.setattr(cp, "load_config", lambda **kwargs: config)
+    captions = "https://files.example.org//talk.vtt?token=a/b"
+    page = _page(
+        '<a href="https://school.panopto.com/invalid.mp4">video</a>'
+        '<a href="https://drive.google.com/file/d/AbC/preview.mp4">preview</a>'
+        '<a href="https://docs.google.com/other.pdf">slides</a>'
+        '<a href="/slides.pptx">presentation</a>'
+        f'<a href="{captions}#part">captions</a><a href="/talk.m4a">audio</a>',
+        '<a href="https://drive.google.com:443/drive/folders/F1/">folder</a>',
+    )
+    with responses.RequestsMock() as http:
+        http.get(PAGE, body=page)
+        http.get(captions, body=b"captions")
+        http.get("https://wiki.example.org/talk.m4a", body=b"audio")
+        result = cp.main()
+        assert len(http.calls) == 3
+    assert result["uploaded_files"] == ["talk.vtt", "talk.m4a"]
+    assert result["drive_folders_deferred"] == 1
+    assert "https://drive.google.com/drive/folders/F1" in pd.read_csv(cp.ASSET_LINKS_CSV).url.values
 
 
 def test_scrape_mp4_suppresses_vtt_and_m4a_in_same_cell():

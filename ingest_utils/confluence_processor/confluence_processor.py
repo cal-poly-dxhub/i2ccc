@@ -1,5 +1,4 @@
 import os
-import re
 from urllib.parse import urlsplit
 
 import pandas as pd  # type: ignore
@@ -9,26 +8,9 @@ from dotenv import load_dotenv
 from ingest.routing.processors import PROCESSORS
 from s3_uploader import S3Uploader
 from stack_config import load_config
-from url_processor.source_url import match_drive_url, sanitize_drive_url
 
 DOWNLOAD_DIR = "confluence_downloads"
 ASSET_LINKS_CSV = "confluence_asset_links.csv"
-
-
-def _derive_file_name(url: str, file_type: str) -> str | None:
-    """Return the local/S3 name, or None for a folder handled by the Drive API."""
-    if drive := match_drive_url(url):
-        if drive.subtype == "folder":
-            return None
-        base = drive.id
-    else:
-        file_name = urlsplit(url).path.rsplit("/", 1)[-1]
-        if "." in file_name:
-            return file_name
-        # Preserve existing S3 keys for other providers' ID-based downloads.
-        match = re.search(r"[?&]id=([\w-]+)", url) or re.search(r"/d/([\w-]+)", url)
-        base = match[1] if match else re.sub(r"\W+", "_", url.split("//")[-1]).strip("_")[:80]
-    return f"{base}.{file_type}" if file_type else base
 
 
 def download_file(url: str, output_path: str) -> str | None:
@@ -127,14 +109,9 @@ def main() -> dict:
         print("\nNo assets found from any Confluence URL. Exiting.")
         return summary
 
-    # Sanitize all Google Drive links before saving to CSV
-    for asset in all_assets:
-        if "url" in asset:
-            asset["url"] = sanitize_drive_url(asset["url"])
-
     # Save all extracted links to a CSV file
     print(f"\nSaving extracted asset links to {ASSET_LINKS_CSV}")
-    df_links = pd.DataFrame(all_assets)
+    df_links = pd.DataFrame(all_assets, columns=["url", "file_type", "is_subscriber_content"])
     df_links.to_csv(ASSET_LINKS_CSV, index=False)
     print(f"Total assets found from all Confluence URLs: {len(all_assets)}")
     summary["total_assets"] = len(all_assets)
@@ -142,23 +119,20 @@ def main() -> dict:
     # Process and upload files based on rules
     for asset in all_assets:
         url = asset["url"]
-        file_type = asset["file_type"]
+        source = asset["source"]
+        extension = asset["file_type"]
         is_subscriber_content = asset["is_subscriber_content"]
 
-        file_name = _derive_file_name(url, file_type)
-        if file_name is None:
+        if source and source.kind == "google_drive" and source.subtype == "folder":
             summary["drive_folders_deferred"] += 1
             continue
 
-        # Only download files the ingest pipeline can actually process
-        extension = os.path.splitext(file_name)[1].lstrip(".").lower()
-        if extension not in PROCESSORS:
-            print(
-                f"Skipping (unsupported by ingest pipeline, ext='{extension}'): {url}"
-            )
+        if not source or source.kind != "file" or extension not in PROCESSORS:
+            print(f"Skipping unsupported link: {url}")
             summary["unsupported_skipped"] += 1
             continue
 
+        file_name = urlsplit(url).path.rsplit("/", 1)[-1]
         output_path = os.path.join(DOWNLOAD_DIR, file_name)
 
         # Prepend the s3_subfolder to the S3 object key if provided

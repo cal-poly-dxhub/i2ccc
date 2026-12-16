@@ -3,7 +3,7 @@ from urllib.parse import urljoin
 import requests  # type:ignore
 from bs4 import BeautifulSoup  # type: ignore
 
-from url_processor.source_url import file_extension
+from url_processor.source_url import file_extension, match_source
 
 
 class ConfluenceScraper:
@@ -57,13 +57,18 @@ class ConfluenceScraper:
             has_mp4 = False
             for tag in cell.select("a[href]") + cell.select("img[src]"):
                 url = urljoin(self.base_url, tag["href" if tag.name == "a" else "src"])
-                ext = file_extension(url)
-                if ext == "mp4":
-                    if tag.name == "a":
-                        has_mp4 = True
-                elif not url or url.endswith("/") or "download/thumbnails" in url:
+                source = match_source(url)
+                if not url or (not source and url.endswith("/")) or "download/thumbnails" in url:
                     continue
-                block.append({"url": url, "file_type": ext, "is_subscriber_content": subscribers})
+                ext = file_extension(url)
+                if tag.name == "a" and ext == "mp4" and source and source.kind == "file":
+                    has_mp4 = True
+                block.append({
+                    "url": source.url if source else url,
+                    "file_type": ext,
+                    "is_subscriber_content": subscribers,
+                    "source": source,
+                })
 
             # A linked recording supersedes captions and audio in the same cell.
             assets_data.extend(

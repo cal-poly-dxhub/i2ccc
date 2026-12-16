@@ -10,6 +10,8 @@ from url_processor.source_url import SourceMatch, file_extension, match_drive_ur
     "url, subtype, identity",
     [
         ("https://drive.google.com/drive/folders/FOLD1", "folder", "FOLD1"),
+        ("https://drive.google.com:443/drive/folders/FOLD1", "folder", "FOLD1"),
+        ("http://drive.google.com:80/open?id=AbC", "unknown", "AbC"),
         ("https://drive.google.com/drive/folders/FOLD1?usp=sharing", "folder", "FOLD1"),
         ("https://drive.google.com/drive/u/0/folders/A-b_9/", "folder", "A-b_9"),
         ("  http://WWW.Drive.Google.com/drive/folders/AbC#x  ", "folder", "AbC"),
@@ -43,6 +45,10 @@ def test_match_drive_url(url, subtype, identity):
         "https://drive.google.com.evil.com/file/d/ABC",
         "https://drive.google.com@evil.com/drive/folders/ABC",
         "https://user:pw@drive.google.com/file/d/x",
+        "https://user@drive.google.com:443/file/d/x",
+        "https://drive.google.com:80/file/d/x",
+        "http://drive.google.com:443/file/d/x",
+        "https://drive.google.com:invalid/file/d/x",
         "https://docs.google.com/forms/d/e/X/viewform",
         "https://docs.google.com/drive/folders/ABC",
         "https://drive.google.com/document/d/ABC",
@@ -82,6 +88,7 @@ def test_direct_files_preserve_the_download_url(ext, category):
 @pytest.mark.parametrize("url", [
     "https://docs.google.com/other.pdf", "drive.google.com/file/d/bad.pdf",
     "school.panopto.com/invalid.mp4", "https://m.youtube.com/watch.mp4",
+    "https://example.org:8443/movie.mp4", "https://user@example.org:443/movie.mp4",
     "https://example.org/page?file=x.pdf", "https://example.org/a/", "example.pdf",
 ])
 def test_provider_mismatches_and_pages_are_not_direct_files(url):
