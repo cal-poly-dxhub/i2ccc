@@ -8,7 +8,6 @@ from dotenv import load_dotenv
 from ingest.routing.processors import PROCESSORS
 from s3_uploader import S3Uploader
 from stack_config import load_config
-from url_processor.source_url import file_url_id
 
 DOWNLOAD_DIR = "confluence_downloads"
 ASSET_LINKS_CSV = "confluence_asset_links.csv"
@@ -130,10 +129,9 @@ def main() -> dict:
             summary["unsupported_skipped"] += 1
             continue
 
-        local_name = urlsplit(url).path.rsplit("/", 1)[-1]
-        output_path = os.path.join(DOWNLOAD_DIR, local_name)
-        stem, ext = os.path.splitext(local_name)
-        file_name = f"{stem}-{file_url_id(url)}{ext}"
+        # shortcut: Identical filenames share a key until scraper-engine manages storage.
+        file_name = urlsplit(url).path.rsplit("/", 1)[-1]
+        output_path = os.path.join(DOWNLOAD_DIR, file_name)
         s3_object_key = f"{s3_subfolder.rstrip('/')}/{file_name}" if s3_subfolder else file_name
 
         print(f"Processing asset: {url}")

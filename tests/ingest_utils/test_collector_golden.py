@@ -68,7 +68,7 @@ MISSING_FILES = ["https://files.example.edu/missing/gone.pdf"]
 
 # Objects already in the bucket for the skip-existing scenario
 PRESEEDED_KEYS = [
-    "direct-webinar-63d88b4f492ab875.mp4",  # Confluence direct asset
+    "direct-webinar.mp4",                  # Confluence direct asset
     "Example_Webinar__Direct_Media.txt",   # event description
     "Town Hall Transcript.pdf",            # Drive Doc, predicted converted name
     "Long Session_chunk_001.mp4",          # Drive video, predicted chunk name

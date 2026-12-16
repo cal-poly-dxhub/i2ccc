@@ -3,10 +3,9 @@ import json
 import re
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from hashlib import sha1
 from pathlib import Path
 from posixpath import splitext
-from urllib.parse import parse_qs, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit
 
 _HOST = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*")
 
@@ -128,35 +127,21 @@ def file_extension(url: str) -> str:
     return splitext(urlsplit(url).path)[1].lstrip(".").lower()
 
 
-def _split_url(url: str):
-    parts = urlsplit(url)
-    if not parts.scheme and not parts.netloc:
-        parts = urlsplit("//" + url)
-    host = parts.netloc.lower().removeprefix("www.")
-    if parts.scheme == "https":
-        host = host.removesuffix(":443")
-    elif parts.scheme == "http":
-        host = host.removesuffix(":80")
-    return parts, host
-
-
-def file_url_id(url: str) -> str:
-    """Use scraper-engine's file ID for a direct download, excluding rotating signatures."""
-    parts, host = _split_url(url)
-    signing = ("token=", "sig=", "signature=", "expires=", "policy=", "key-pair-id=", "x-amz-", "x-goog-")
-    query = "&".join(p for p in parts.query.split("&") if not p.lower().startswith(signing))
-    key = urlunsplit((parts.scheme or "https", host, parts.path, query, ""))
-    return sha1(key.encode(), usedforsecurity=False).hexdigest()[:16]
-
-
 def match_source(url: str | None) -> SourceMatch | None:
     if not url:
         return None
     try:
         url = url.strip()
-        parts, host = _split_url(url)
+        parts = urlsplit(url)
+        if not parts.scheme and not parts.netloc:
+            parts = urlsplit("//" + url)
     except ValueError:
         return None
+    host = parts.netloc.lower().removeprefix("www.")
+    if parts.scheme == "https":
+        host = host.removesuffix(":443")
+    elif parts.scheme == "http":
+        host = host.removesuffix(":80")
     if parts.scheme not in ("", "http", "https") or not _HOST.fullmatch(host):
         return None
     if ("." + host).endswith((".youtube.com", ".youtube-nocookie.com", ".youtu.be")):

@@ -126,8 +126,6 @@ aws s3 cp ./documents/ s3://<bucket>/files-to-process/ --recursive
 
 Use this when source material lives in a Confluence space with linked Google Drive folders.
 
-Direct downloads use S3 names like `slides-87fade9c82611c2b.pdf`. The ID comes from the normalized URL and ignores fragments and common signing parameters. Earlier objects keep their original keys, so the first sync after upgrading can ingest those files again.
-
 1. **Atlassian API token** — create one at <https://id.atlassian.com/manage-profile/security/api-tokens>.
 2. **Google service account** — in the Google Cloud Console, enable the Google Drive API, create a service account, download a JSON key. Share the target Drive folders with the service account email (Viewer access).
 3. **LibreOffice** — required for converting Office files during ingestion:
