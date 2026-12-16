@@ -81,11 +81,7 @@
       "id_query_param": "id"
     },
     "google_drive": {
-      "hosts": [
-        "docs.google.com",
-        "drive.google.com"
-      ],
-      "item_path_pattern": "^/(presentation|document|spreadsheets|file)/d/([\\w-]+)",
+      "item_path_pattern": "^/([a-z]+)/d/([\\w-]+)(?=/|$)",
       "item_kinds_by_host": {
         "docs.google.com": [
           "presentation",
@@ -97,17 +93,15 @@
           "file"
         ]
       },
-      "folder_path_pattern": "^/drive/(?:u/\\d+/)?folders/([\\w-]+)",
-      "query_file_paths": [
-        "/open",
-        "/uc"
-      ],
-      "query_folder_paths": [
-        "/folderview",
-        "/embeddedfolderview"
-      ],
+      "folder_path_pattern": "^/drive/(?:u/\\d+/)?folders/([\\w-]+)(?=/|$)",
       "id_query_param": "id",
-      "id_pattern": "^[\\w-]+$"
+      "id_pattern": "^[\\w-]+$",
+      "query_subtypes": {
+        "/open": "unknown",
+        "/uc": "file",
+        "/folderview": "folder",
+        "/embeddedfolderview": "folder"
+      }
     },
     "file": {
       "extensions": [

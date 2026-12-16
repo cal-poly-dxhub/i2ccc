@@ -5,6 +5,7 @@ from bs4 import BeautifulSoup
 import boto3 #type: ignore
 from dotenv import load_dotenv
 from stack_config import load_config
+from url_processor.source_url import sanitize_drive_url
 
 # Load config and get env file path
 config = load_config(needs=("s3_bucket_name",))
@@ -78,25 +79,6 @@ def format_event_txt(date, title, description, who, when, where):
     return "\n".join([line for line in lines if line is not None])
 
 
-# sanitize Google Drive/Docs/Sheets/Slides URLs
-def sanitize_drive_file_url(url):
-    if not url:
-        return url
-    match = re.match(r"(https://drive\.google\.com/file/d/[^/]+)", url)
-    if match:
-        return match.group(1)
-    match = re.match(
-        r"(https://docs\.google\.com/(?:document|spreadsheets|presentation)/d/[^/]+)",
-        url,
-    )
-    if match:
-        return match.group(1)
-    match = re.match(r"(https://drive\.google\.com/drive/folders/[^/?]+)", url)
-    if match:
-        return match.group(1)
-    return url
-
-
 def main() -> dict:
     """
     Scrapes event tables from the configured Confluence pages and uploads one
@@ -152,8 +134,7 @@ def main() -> dict:
                         meeting_link = a_tag["href"]
                     who = speaker or "N/A"
                     when = date
-                    where = sanitize_drive_file_url(meeting_link)
-                    sanitized_where = sanitize_drive_file_url(where)
+                    where = sanitize_drive_url(meeting_link)
                     txt_content = format_event_txt(date, title, description, who, when, where)
                     safe_title = (
                         sanitize_filename(title)
@@ -180,8 +161,8 @@ def main() -> dict:
                     metadata = {
                         "member-content": to_ascii("False"),
                         "parent-folder-name": to_ascii(title),
-                        "parent-folder-url": to_ascii(sanitized_where),
-                        "source-url": to_ascii(sanitized_where),
+                        "parent-folder-url": to_ascii(where),
+                        "source-url": to_ascii(where),
                     }
                     # Remove empty metadata
                     metadata = {k: v for k, v in metadata.items() if v}

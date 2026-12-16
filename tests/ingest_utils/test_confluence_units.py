@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import boto3
+import pandas as pd
 import pytest
 import requests
 import responses
@@ -23,39 +24,21 @@ from s3_uploader import S3Uploader
 PAGE = "https://wiki.example.org/calendar"
 
 
-# ---------- _sanitize_drive_file_url ----------
+def test_drive_processing_list_only_includes_folders_and_ambiguous_open_links():
+    import google_drive_processor as drive
 
-
-@pytest.mark.parametrize(
-    "url, expected",
-    [
-        (None, None),
-        ("", ""),
-        (
-            "https://drive.google.com/file/d/ABC123/view?usp=sharing",
-            "https://drive.google.com/file/d/ABC123",
-        ),
-        (
-            "https://docs.google.com/document/d/DOC1/edit#heading=h.x",
-            "https://docs.google.com/document/d/DOC1",
-        ),
-        (
-            "https://docs.google.com/spreadsheets/d/SHEET1/edit",
-            "https://docs.google.com/spreadsheets/d/SHEET1",
-        ),
-        (
-            "https://docs.google.com/presentation/d/SLIDE1/edit",
-            "https://docs.google.com/presentation/d/SLIDE1",
-        ),
-        (
-            "https://drive.google.com/drive/folders/FOLD1?usp=sharing",
-            "https://drive.google.com/drive/folders/FOLD1",
-        ),
-        ("https://example.org/file.pdf?x=1", "https://example.org/file.pdf?x=1"),
-    ],
-)
-def test_sanitize_drive_file_url(url, expected):
-    assert cp._sanitize_drive_file_url(url) == expected
+    urls = [
+        "https://drive.google.com/drive/u/1/folders/AbC?usp=sharing",
+        "https://drive.google.com/open?id=F2",
+        "https://drive.google.com/uc?id=FILE",
+        "https://drive.google.com/file/d/FILE/view",
+        "https://example.org/?next=drive.google.com/drive/folders/BAD",
+    ]
+    assets = pd.DataFrame({"url": urls, "is_subscriber_content": [True, False, False, False, False]})
+    assert drive.create_processing_list(assets) == [
+        {"url": urls[0], "folder_id": "AbC", "is_subscriber": True},
+        {"url": urls[1], "folder_id": "F2", "is_subscriber": False},
+    ]
 
 
 # ---------- _derive_file_name ----------
@@ -68,6 +51,10 @@ def test_sanitize_drive_file_url(url, expected):
         ("https://drive.google.com/open?id=FILE-1_x", "pdf", "FILE-1_x.pdf"),
         ("https://drive.google.com/file/d/FILE2", "mp4", "FILE2.mp4"),
         ("https://drive.google.com/open?id=FILE3", "", "FILE3"),
+        ("https://drive.google.com/drive/u/1/folders/F1", "", None),
+        ("https://drive.google.com/folderview?id=F2", "", None),
+        ("https://example.org/download?id=ID_1", "pdf", "ID_1.pdf"),
+        ("https://example.org/d/ID-2", "pdf", "ID-2.pdf"),
         ("https://example.org/a/b/", "txt", "example_org_a_b.txt"),
     ],
 )

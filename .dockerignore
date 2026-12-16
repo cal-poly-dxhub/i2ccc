@@ -1,6 +1,9 @@
 # Exclude everything, then re-include only what the collector image needs
 *
 !config.yaml
+!shared/source_urls.json
+!src/google_drive/*.py
+!src/url_processor/*.py
 !ingest_utils
 ingest_utils/confluence_processor/confluence_downloads
 ingest_utils/confluence_processor/google_drive_downloads

@@ -1,89 +1,50 @@
+"""Google Drive URL matching shared by the collector and scraper."""
 import json
-import logging
 import re
-from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import parse_qs, urlsplit
 
-logger = logging.getLogger(__name__)
-
-# shared/source_urls.json, with the keys "sources" and "classifier"
-SOURCE_URLS: dict = json.loads(
-    (Path(__file__).resolve().parents[2] / "shared" / "source_urls.json").read_text(
-        encoding="utf-8"
-    )
-)
-
-print(json.dumps(SOURCE_URLS, indent=2))
-
-_DRIVE_URL_RE = re.compile(
-    r"(https://(?:"
-    r"drive\.google\.com/(?:file/d|drive/folders)"
-    r"|docs\.google\.com/(?:document|spreadsheets|presentation)/d"
-    r")/[\w-]+)"
-)
+_RULES = Path(__file__).resolve().parents[2] / "shared" / "source_urls.json"
+_DRIVE = json.loads(_RULES.read_text(encoding="utf-8"))["classifier"]["google_drive"]
 
 
-class SourceURL(ABC):
-    def __init__(self, url: str, is_subscriber_content: bool = False):
-        self.url = url
-        self.is_subscriber_content = is_subscriber_content
-
-    @abstractmethod
-    def extract_id(self) -> int:
-        pass
-
-    def normalize(url: str) -> str:
-        parts = urlparse(url.strip())
-        host = parts.netloc.lower().removeprefix("www.")
-        return urlunparse(("https", host, parts.path, "", "", ""))
+@dataclass(frozen=True)
+class DriveURL:
+    subtype: str
+    id: str
+    url: str
 
 
-class GoogleDriveURL(SourceURL):
-    def extract_id(self) -> int:
-        pass
+def match_drive_url(url: str | None) -> DriveURL | None:
+    """Match a Drive link, keeping case-sensitive IDs and ambiguous /open links."""
+    if not url:
+        return None
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return None
+    host = parts.netloc.lower().removeprefix("www.")
+    kinds = _DRIVE["item_kinds_by_host"].get(host)
+    if parts.scheme not in ("http", "https") or not kinds:
+        return None
 
-    def sanitize(self, url) -> str:
-        if not url:
-            return url
-        match = _DRIVE_URL_RE.match(url)
-        return match.group(1) if match else url
+    item = re.match(_DRIVE["item_path_pattern"], parts.path, re.ASCII)
+    if item and item[1] in kinds:
+        return DriveURL(item[1], item[2], f"https://{host}{item[0]}")
+    if host != "drive.google.com":
+        return None
+    if folder := re.match(_DRIVE["folder_path_pattern"], parts.path, re.ASCII):
+        return DriveURL("folder", folder[1], f"https://{host}{folder[0]}")
 
-
-class GoogleDriveFolderURL(GoogleDriveURL):
-    def extract_id(self):
-        """Extract folder ID from a Google Drive folder URL."""
-        if not (match := _FOLDER_ID_RE.search(url)):
-            raise ValueError(f"Could not extract folder ID from URL: {url}")
-        return match.group(1)
-
-    def sanitize(self):
-        pass
-
-
-class GoogleDriveFileURL(GoogleDriveURL):
-    pass
-
-
-# class PanaptoURL:
-#     def __init__(self, url: str):
-#         self.url = url
-
-# TODO
-CLASS_REGISTRY = [
-    (GoogleDriveFolderURL, r"https://drive\.google\.com/drive/.*folders/.+"),
-    (
-        GoogleDriveFileURL,
-        r"https://(?:drive\.google\.com/file/d"
-        r"|docs\.google\.com/(?:document|spreadsheets|presentation)/d)/.+",
-    ),
-]
-
-
-def from_url(url: str, is_subscriber_content: bool = False) -> SourceURL:
-    url = SourceURL.normalize(url)
-    for cls, pattern in CLASS_REGISTRY:
-        if re.match(pattern, url):
-            return cls(url, is_subscriber_content)
-    logger.warning("Unsupported URL, skipping: %s", url)
+    if subtype := _DRIVE["query_subtypes"].get(parts.path):
+        identity = parse_qs(parts.query).get(_DRIVE["id_query_param"], [""])[0]
+        if re.fullmatch(_DRIVE["id_pattern"], identity, re.ASCII):
+            return DriveURL(subtype, identity, url)
     return None
+
+
+def sanitize_drive_url(url: str | None) -> str | None:
+    """Strip editor suffixes and tracking parameters without losing query-based IDs."""
+    match = match_drive_url(url)
+    return match.url if match else url

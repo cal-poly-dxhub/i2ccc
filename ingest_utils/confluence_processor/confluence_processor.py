@@ -7,6 +7,7 @@ from confluence_scraper import ConfluenceScraper
 from dotenv import load_dotenv
 from s3_uploader import S3Uploader
 from stack_config import load_config
+from url_processor.source_url import match_drive_url, sanitize_drive_url
 
 DOWNLOAD_DIR = "confluence_downloads"
 ASSET_LINKS_CSV = "confluence_asset_links.csv"
@@ -26,42 +27,20 @@ PIPELINE_SUPPORTED_EXTENSIONS = {
 }
 
 
-def _sanitize_drive_file_url(url):
-    if not url:
-        return url
-    match = re.match(r"(https://drive\.google\.com/file/d/[^/]+)", url)
-    if match:
-        return match.group(1)
-    match = re.match(
-        r"(https://docs\.google\.com/(?:document|spreadsheets|presentation)/d/[^/]+)",
-        url,
-    )
-    if match:
-        return match.group(1)
-    match = re.match(r"(https://drive\.google\.com/drive/folders/[^/?]+)", url)
-    if match:
-        return match.group(1)
-    return url
-
-
-def _derive_file_name(url: str, file_type: str) -> str:
-    """
-    Derives a unique local/S3 file name from an asset URL. URLs without a clear
-    filename (e.g. drive.google.com/open?id=...) fall back to an identifier
-    extracted from the URL so distinct assets never collapse to the same name.
-    """
-    file_name = url.split("/")[-1].split("?")[0]  # Get filename and remove params
-    if file_name and "." in file_name:
-        return file_name
-
-    # No usable filename in the URL - build one from the Drive file ID or the URL itself
-    match = re.search(r"[?&]id=([\w-]+)", url) or re.search(r"/d/([\w-]+)", url)
-    if match:
-        base = match.group(1)
+def _derive_file_name(url: str, file_type: str) -> str | None:
+    """Return the local/S3 name, or None for a folder handled by the Drive API."""
+    if drive := match_drive_url(url):
+        if drive.subtype == "folder":
+            return None
+        base = drive.id
     else:
-        base = re.sub(r"\W+", "_", url.split("//")[-1]).strip("_")[:80]
-    ext = f".{file_type}" if file_type else ""
-    return f"{base}{ext}"
+        file_name = url.split("/")[-1].split("?")[0]
+        if "." in file_name:
+            return file_name
+        # Preserve existing S3 keys for other providers' ID-based downloads.
+        match = re.search(r"[?&]id=([\w-]+)", url) or re.search(r"/d/([\w-]+)", url)
+        base = match[1] if match else re.sub(r"\W+", "_", url.split("//")[-1]).strip("_")[:80]
+    return f"{base}.{file_type}" if file_type else base
 
 
 def download_file(url: str, output_path: str) -> str | None:
@@ -163,7 +142,7 @@ def main() -> dict:
     # Sanitize all Google Drive links before saving to CSV
     for asset in all_assets:
         if "url" in asset:
-            asset["url"] = _sanitize_drive_file_url(asset["url"])
+            asset["url"] = sanitize_drive_url(asset["url"])
 
     # Save all extracted links to a CSV file
     print(f"\nSaving extracted asset links to {ASSET_LINKS_CSV}")
@@ -178,14 +157,10 @@ def main() -> dict:
         file_type = asset["file_type"]
         is_subscriber_content = asset["is_subscriber_content"]
 
-        # Google Drive folders are handled by google_drive_processor.py via the
-        # Drive API; downloading the folder URL here only yields an HTML page
-        if "drive.google.com/drive/folders/" in url:
-            print(f"Skipping (handled by google_drive_processor): {url}")
+        file_name = _derive_file_name(url, file_type)
+        if file_name is None:
             summary["drive_folders_deferred"] += 1
             continue
-
-        file_name = _derive_file_name(url, file_type)
 
         # Only download files the ingest pipeline can actually process
         extension = os.path.splitext(file_name)[1].lstrip(".").lower()

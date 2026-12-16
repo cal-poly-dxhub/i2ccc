@@ -1,23 +1,6 @@
-"""
-Tests for GoogleDriveURL.sanitize (src/url_processor/source_url.py).
-
-Mirrors every case of confluence_processor._sanitize_drive_file_url
-(tests/ingest_utils/test_confluence_units.py) and adds the cases that the
-single combined regex is meant to handle.
-"""
-
-import sys
-from pathlib import Path
-
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-
-from url_processor.source_url import GoogleDriveURL
-
-
-def sanitize(url):
-    return GoogleDriveURL(url).sanitize(url)
+from url_processor.source_url import sanitize_drive_url
 
 
 @pytest.mark.parametrize(
@@ -56,6 +39,10 @@ def sanitize(url):
             "https://docs.google.com/presentation/d/SLIDE1/edit",
             "https://docs.google.com/presentation/d/SLIDE1",
         ),
+        (
+            "  http://WWW.Drive.Google.com/file/d/AbC/view?usp=sharing#x  ",
+            "https://drive.google.com/file/d/AbC",
+        ),
         # folder
         (
             "https://drive.google.com/drive/folders/FOLD1?usp=sharing",
@@ -83,4 +70,4 @@ def sanitize(url):
     ],
 )
 def test_sanitize(url, expected):
-    assert sanitize(url) == expected
+    assert sanitize_drive_url(url) == expected

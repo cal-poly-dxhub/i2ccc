@@ -19,6 +19,10 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 
 # Scripts resolve config.yaml two directories above their own location
 COPY config.yaml /app/config.yaml
+COPY shared/source_urls.json /app/shared/source_urls.json
+COPY src/google_drive/*.py /app/src/google_drive/
+COPY src/url_processor/*.py /app/src/url_processor/
+ENV PYTHONPATH=/app/src
 COPY ingest_utils/confluence_processor/*.py /app/ingest_utils/confluence_processor/
 
 WORKDIR /app/ingest_utils/confluence_processor
