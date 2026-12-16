@@ -33,11 +33,17 @@ REPO_ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 UTILS_DIR = os.path.join(REPO_ROOT, "ingest_utils")
 COLLECTOR_DIR = os.path.join(UTILS_DIR, "confluence_processor")
 sys.path.insert(0, COLLECTOR_DIR)
+sys.path.insert(0, os.path.join(REPO_ROOT, "src"))  # google_drive package
 
-from s3_uploader import S3Uploader  # noqa: E402
-import stack_config  # noqa: E402
+import stack_config
+from s3_uploader import S3Uploader
 
-STACK_KEYS = ("s3_bucket_name", "step_function_arn", "processed_files_table", "opensearch_endpoint")
+STACK_KEYS = (
+    "s3_bucket_name",
+    "step_function_arn",
+    "processed_files_table",
+    "opensearch_endpoint",
+)
 PREFIX = "e2e-confluence-test/"
 FIXTURE = os.path.join(HERE, "fixtures", "calendar_rows.html")
 GOLDEN = os.path.join(HERE, "golden", "confluence_e2e.json")
@@ -56,9 +62,24 @@ _RD = "April 24 - NET+ AWS Town Hall - Research and Engineering Studio and HPC o
 # (Drive file id, folder id, file name, md5). The md5 pins the exact bytes the
 # golden was recorded from; the test refuses to run if Drive has changed them.
 DRIVE_FILES = [
-    ("1Fph-gwvwx-CWzYsK3fPkWE9Q5BrKxBP7", RD_STUDIO_FOLDER, f"{_RD}_recording.mp4", "2d16f084253444161fb9c22f136354c2"),  # 94.6 MB
-    ("1QH_O36h16YYtyRnyaeKpxqqBrruBkkxG", RD_STUDIO_FOLDER, f"{_RD}_chat.txt", "00845b7e125e41c9471dc44ba12d933e"),
-    ("1qbRKOHY-7FoDTLMmxG3_X-L3AtxRaulp", NIH_FOLDER, "What is Internet2 NET+ AWS.pdf", "c0fde7607dd79e13452c99a3c0d0754e"),
+    (
+        "1Fph-gwvwx-CWzYsK3fPkWE9Q5BrKxBP7",
+        RD_STUDIO_FOLDER,
+        f"{_RD}_recording.mp4",
+        "2d16f084253444161fb9c22f136354c2",
+    ),  # 94.6 MB
+    (
+        "1QH_O36h16YYtyRnyaeKpxqqBrruBkkxG",
+        RD_STUDIO_FOLDER,
+        f"{_RD}_chat.txt",
+        "00845b7e125e41c9471dc44ba12d933e",
+    ),
+    (
+        "1qbRKOHY-7FoDTLMmxG3_X-L3AtxRaulp",
+        NIH_FOLDER,
+        "What is Internet2 NET+ AWS.pdf",
+        "c0fde7607dd79e13452c99a3c0d0754e",
+    ),
 ]
 
 # Passages from these input types involve no transcription or LLM, so their
@@ -81,7 +102,9 @@ class E2EError(Exception):
 class PrefixedUploader(S3Uploader):
     """The collector's real uploader, with every key placed under PREFIX."""
 
-    def upload_file(self, file_path, s3_object_name_relative_to_subfolder, *args, **kwargs):
+    def upload_file(
+        self, file_path, s3_object_name_relative_to_subfolder, *args, **kwargs
+    ):
         return super().upload_file(
             file_path, PREFIX + s3_object_name_relative_to_subfolder, *args, **kwargs
         )
@@ -112,7 +135,9 @@ class Stack:
         )
         self.os = _opensearch_client(self.config["opensearch_endpoint"], self.region)
         self.execution_arn = None
-        account = boto3.client("sts", region_name=self.region).get_caller_identity()["Account"]
+        account = boto3.client("sts", region_name=self.region).get_caller_identity()[
+            "Account"
+        ]
         print(f"Account {account} | region {self.region}")
         print(f"State machine {self.state_machine}")
         print(f"Bucket {self.bucket} | index {self.index}\n")
@@ -133,13 +158,14 @@ def _opensearch_client(host, region):
 
 # ---------------------------------------------------------------- naming
 
+
 def stem_of(key):
     base = key.rsplit("/", 1)[-1]
     return base.rsplit(".", 1)[0] if "." in base else base
 
 
 def relative(key):
-    return key[len(PREFIX):] if key.startswith(PREFIX) else key
+    return key.removeprefix(PREFIX)
 
 
 def expected_input_keys(ced):
@@ -150,9 +176,13 @@ def expected_input_keys(ced):
         soup = BeautifulSoup(f.read(), "html.parser")
     rows = [r for r in soup.find("tbody").find_all("tr") if len(r.find_all("td")) >= 5]
     descriptions = [
-        f"{PREFIX}{ced.sanitize_filename(r.find_all('td')[1].get_text(strip=True))}.txt" for r in rows
+        f"{PREFIX}{ced.sanitize_filename(r.find_all('td')[1].get_text(strip=True))}.txt"
+        for r in rows
     ]
-    drive = [PREFIX + name.replace("/", "_").replace("\\", "_") for _, _, name, _ in DRIVE_FILES]
+    drive = [
+        PREFIX + name.replace("/", "_").replace("\\", "_")
+        for _, _, name, _ in DRIVE_FILES
+    ]
     return sorted(descriptions + drive)
 
 
@@ -167,6 +197,7 @@ def attribute(doc_id, inputs):
 
 
 # ---------------------------------------------------------------- lookups
+
 
 def find_s3_keys(stack, stems):
     """Every object that is a test input or was derived from one."""
@@ -193,7 +224,9 @@ def find_table_rows(stack, stems):
 
 
 def _wildcard(text):
-    return "*" + text.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?") + "*"
+    return (
+        "*" + text.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?") + "*"
+    )
 
 
 def find_docs(stack, stems, with_embedding=False):
@@ -203,7 +236,10 @@ def find_docs(stack, stems, with_embedding=False):
         "size": 10000,
         "query": {
             "bool": {
-                "should": [{"wildcard": {"metadata.doc_id.keyword": {"value": _wildcard(s)}}} for s in stems],
+                "should": [
+                    {"wildcard": {"metadata.doc_id.keyword": {"value": _wildcard(s)}}}
+                    for s in stems
+                ],
                 "minimum_should_match": 1,
             }
         },
@@ -219,20 +255,32 @@ def all_doc_ids(stack):
         return {}
     result = stack.os.search(
         index=stack.index,
-        body={"size": 10000, "track_total_hits": True, "_source": ["metadata.doc_id"], "query": {"match_all": {}}},
+        body={
+            "size": 10000,
+            "track_total_hits": True,
+            "_source": ["metadata.doc_id"],
+            "query": {"match_all": {}},
+        },
     )
     if result["hits"]["total"]["value"] > 10000:
         return None
-    return {h["_id"]: (h["_source"].get("metadata") or {}).get("doc_id") for h in result["hits"]["hits"]}
+    return {
+        h["_id"]: (h["_source"].get("metadata") or {}).get("doc_id")
+        for h in result["hits"]["hits"]
+    }
 
 
 # ---------------------------------------------------------------- steps
+
 
 def preflight(stack, stems):
     leftovers = {
         "S3 objects": find_s3_keys(stack, stems),
         "processed-table rows": find_table_rows(stack, stems),
-        "OpenSearch docs": [h["_source"].get("metadata", {}).get("doc_id") for h in find_docs(stack, stems)],
+        "OpenSearch docs": [
+            h["_source"].get("metadata", {}).get("doc_id")
+            for h in find_docs(stack, stems)
+        ],
     }
     found = {k: v for k, v in leftovers.items() if v}
     if found:
@@ -250,28 +298,39 @@ def service_account_json(env):
         return content
     path = os.getenv("GOOGLE_DRIVE_CREDENTIALS") or env.get("GOOGLE_DRIVE_CREDENTIALS")
     if not path:
-        raise E2EError("no Drive credentials: set GOOGLE_DRIVE_CREDENTIALS in names.env (or --env-file)")
+        raise E2EError(
+            "no Drive credentials: set GOOGLE_DRIVE_CREDENTIALS in names.env (or --env-file)"
+        )
     with open(path) as f:
         return json.dumps(json.load(f))
 
 
-def pinned_drive_files(env):
-    """Drive metadata for the pinned files, as the folder walk would list them."""
+def drive_client(env):
+    """GoogleDriveClient built from the same credentials the collector uses."""
     from google.oauth2 import service_account
-    from googleapiclient.discovery import build
+
+    from google_drive.client import SCOPES, GoogleDriveClient
 
     creds = service_account.Credentials.from_service_account_info(
-        json.loads(service_account_json(env)),
-        scopes=["https://www.googleapis.com/auth/drive.readonly"],
+        json.loads(service_account_json(env)), scopes=SCOPES
     )
-    drive = build("drive", "v3", credentials=creds)
+    return GoogleDriveClient(creds, SCOPES)
+
+
+def pinned_drive_files(client):
+    """Drive metadata for the pinned files, as the folder walk would list them."""
+    drive = client.service
     files = []
     for file_id, folder_id, name, md5 in DRIVE_FILES:
-        f = drive.files().get(
-            fileId=file_id,
-            fields="id, name, mimeType, webViewLink, webContentLink, md5Checksum",
-            supportsAllDrives=True,
-        ).execute()
+        f = (
+            drive.files()
+            .get(
+                fileId=file_id,
+                fields="id, name, mimeType, webViewLink, webContentLink, md5Checksum",
+                supportsAllDrives=True,
+            )
+            .execute()
+        )
         if f["name"] != name or f.get("md5Checksum") != md5:
             raise E2EError(
                 f"Drive file {file_id} changed (now {f['name']!r}, md5 {f.get('md5Checksum')}); "
@@ -282,33 +341,41 @@ def pinned_drive_files(env):
     return files
 
 
-def upload_inputs(stack, ced, env, drive_files):
+def upload_inputs(stack, ced, client, drive_files):
     import google_drive_processor as gdp
 
     keys = []
     with tempfile.TemporaryDirectory() as tmp:
         print("Uploading event descriptions from the calendar fixture")
         with open(FIXTURE, "rb") as f:
-            page = types.SimpleNamespace(content=f.read(), raise_for_status=lambda: None)
-        with mock.patch.object(ced.requests, "get", return_value=page), mock.patch.multiple(
-            ced,
-            confluence_urls=[PAGE_URL],
-            S3_SUBFOLDER=PREFIX.rstrip("/"),
-            SKIP_EXISTING=False,
-            DOWNLOAD_DIR=tmp,
+            page = types.SimpleNamespace(
+                content=f.read(), raise_for_status=lambda: None
+            )
+        with (
+            mock.patch.object(ced.requests, "get", return_value=page),
+            mock.patch.multiple(
+                ced,
+                confluence_urls=[PAGE_URL],
+                S3_SUBFOLDER=PREFIX.rstrip("/"),
+                SKIP_EXISTING=False,
+                DOWNLOAD_DIR=tmp,
+            ),
         ):
             keys += ced.main()["uploaded_files"]
 
         print("\nUploading pinned Drive files")
         uploader = PrefixedUploader(bucket_name=stack.bucket, region_name=stack.region)
-        processor = gdp.GoogleDriveProcessor(service_account_json(env), uploader, tmp, skip_existing=False)
+        gdp.output_dir = tmp  # module-level download dir
         for f, folder_id in drive_files:
-            uploaded = processor._download_and_upload_file(
+            uploaded = gdp._download_and_upload_file(
+                client,
+                uploader,
                 f,
                 False,
                 source_url=f.get("webViewLink") or f.get("webContentLink"),
-                parent_folder_name=processor._get_folder_name(folder_id),
+                parent_folder_name=gdp.get_folder_name(client, folder_id),
                 parent_folder_url=f"https://drive.google.com/drive/folders/{folder_id}",
+                skip_existing=False,
             )
             if not uploaded:
                 raise E2EError(f"Drive upload failed for {f['name']}")
@@ -317,7 +384,7 @@ def upload_inputs(stack, ced, env, drive_files):
 
 
 def run_state_machine(stack, timeout_minutes):
-    name = "e2e-confluence-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    name = "e2e-confluence-" + dt.datetime.now(dt.UTC).strftime("%Y%m%d-%H%M%S")
     stack.execution_arn = stack.sfn.start_execution(
         stateMachineArn=stack.state_machine,
         name=name,
@@ -330,7 +397,9 @@ def run_state_machine(stack, timeout_minutes):
     )
     started = time.time()
     while True:
-        status = stack.sfn.describe_execution(executionArn=stack.execution_arn)["status"]
+        status = stack.sfn.describe_execution(executionArn=stack.execution_arn)[
+            "status"
+        ]
         if status != "RUNNING":
             print(f"  {status} after {(time.time() - started) / 60:.0f} min")
             return status
@@ -343,9 +412,14 @@ def run_state_machine(stack, timeout_minutes):
 def stop_execution_if_running(stack):
     if not stack.execution_arn:
         return
-    if stack.sfn.describe_execution(executionArn=stack.execution_arn)["status"] == "RUNNING":
+    if (
+        stack.sfn.describe_execution(executionArn=stack.execution_arn)["status"]
+        == "RUNNING"
+    ):
         print(f"Stopping {stack.execution_arn}")
-        stack.sfn.stop_execution(executionArn=stack.execution_arn, cause="e2e test cleanup")
+        stack.sfn.stop_execution(
+            executionArn=stack.execution_arn, cause="e2e test cleanup"
+        )
 
 
 def wait_for_index(stack, inputs):
@@ -354,7 +428,10 @@ def wait_for_index(stack, inputs):
     print("\nWaiting for OpenSearch counts to settle")
     last, steady, deadline = None, 0, time.time() + OS_SETTLE_TIMEOUT
     while time.time() < deadline:
-        counts = Counter(attribute(h["_source"].get("metadata", {}).get("doc_id"), inputs) for h in find_docs(stack, stems))
+        counts = Counter(
+            attribute(h["_source"].get("metadata", {}).get("doc_id"), inputs)
+            for h in find_docs(stack, stems)
+        )
         current = {relative(k): counts.get(k, 0) for k in inputs}
         steady = steady + 1 if current == last and all(current.values()) else 0
         print(f"  {sum(current.values())} docs: {current}", flush=True)
@@ -380,16 +457,25 @@ def snapshot(stack, inputs, status, ids_before):
 
     for key in inputs:
         entry = {"location": "missing"}
-        for location, candidate in (("input", key), ("quarantine", f"quarantine/{key}")):
+        for location, candidate in (
+            ("input", key),
+            ("quarantine", f"quarantine/{key}"),
+        ):
             try:
                 head = stack.s3.head_object(Bucket=stack.bucket, Key=candidate)
             except stack.s3.exceptions.ClientError:
                 continue
-            entry = {"location": location, "size": head["ContentLength"], "metadata": head.get("Metadata", {})}
+            entry = {
+                "location": location,
+                "size": head["ContentLength"],
+                "metadata": head.get("Metadata", {}),
+            }
             break
         snap["inputs"][relative(key)] = entry
 
-        item = stack.table.get_item(Key={"s3_uri": f"s3://{stack.bucket}/{key}"}).get("Item")
+        item = stack.table.get_item(Key={"s3_uri": f"s3://{stack.bucket}/{key}"}).get(
+            "Item"
+        )
         if item is not None:
             item = {k: v for k, v in item.items() if k not in IGNORED_TABLE_FIELDS}
             item = json.loads(json.dumps(item, default=str))
@@ -400,7 +486,7 @@ def snapshot(stack, inputs, status, ids_before):
         if key.startswith(PREFIX):
             snap["prefix_keys"].append(relative(key))
         elif key.startswith(f"quarantine/{PREFIX}"):
-            snap["quarantined"].append(relative(key[len("quarantine/"):]))
+            snap["quarantined"].append(relative(key[len("quarantine/") :]))
         else:
             derived[key.split("/", 1)[0] if "/" in key else "(bucket root)"] += 1
     snap["derived_s3_objects"] = dict(sorted(derived.items()))
@@ -415,7 +501,8 @@ def snapshot(stack, inputs, status, ids_before):
     if ids_before is not None:
         ids_now = all_doc_ids(stack) or {}
         snap["unattributed_new_docs"] = sorted(
-            str(doc_id) for _id, doc_id in ids_now.items()
+            str(doc_id)
+            for _id, doc_id in ids_now.items()
             if _id not in ids_before and attribute(doc_id, inputs) is None
         )
     return snap
@@ -427,10 +514,14 @@ def summarize_docs(key, docs):
         for name, value in (doc.get("metadata") or {}).items():
             if name == "doc_id" or name in IGNORED_METADATA_KEYS:
                 continue
-            metadata.setdefault(name, set()).add(json.dumps(value, sort_keys=True, default=str))
+            metadata.setdefault(name, set()).add(
+                json.dumps(value, sort_keys=True, default=str)
+            )
     summary = {
         "doc_count": len(docs),
-        "doc_ids": sorted(relative(str((d.get("metadata") or {}).get("doc_id"))) for d in docs),
+        "doc_ids": sorted(
+            relative(str((d.get("metadata") or {}).get("doc_id"))) for d in docs
+        ),
         "types": dict(sorted(Counter(str(d.get("type")) for d in docs).items())),
         "fields": sorted({field for d in docs for field in d}),
         "embedding_dims": sorted({len(d.get("embedding") or []) for d in docs}),
@@ -446,7 +537,9 @@ def cleanup(stack, stems, confirm=False):
     keys = find_s3_keys(stack, stems)
     uris = find_table_rows(stack, stems)
     docs = find_docs(stack, stems)
-    print(f"\nCleanup: {len(keys)} S3 objects, {len(uris)} processed-table rows, {len(docs)} OpenSearch docs")
+    print(
+        f"\nCleanup: {len(keys)} S3 objects, {len(uris)} processed-table rows, {len(docs)} OpenSearch docs"
+    )
     if not (keys or uris or docs):
         return
     if confirm:
@@ -462,7 +555,8 @@ def cleanup(stack, stems, confirm=False):
 
     for i in range(0, len(keys), 1000):
         stack.s3.delete_objects(
-            Bucket=stack.bucket, Delete={"Objects": [{"Key": k} for k in keys[i:i + 1000]], "Quiet": True}
+            Bucket=stack.bucket,
+            Delete={"Objects": [{"Key": k} for k in keys[i : i + 1000]], "Quiet": True},
         )
     with stack.table.batch_writer() as batch:
         for uri in uris:
@@ -473,7 +567,10 @@ def cleanup(stack, stems, confirm=False):
     # body, so the AOSS ids (e.g. "1:0:Vi8F...") aren't URL-encoded.
     deleted, errors = bulk(
         stack.os,
-        [{"_op_type": "delete", "_index": stack.index, "_id": doc["_id"]} for doc in docs],
+        [
+            {"_op_type": "delete", "_index": stack.index, "_id": doc["_id"]}
+            for doc in docs
+        ],
         raise_on_error=False,
     )
     failed = [e for e in errors if e.get("delete", {}).get("status") != 404]
@@ -485,12 +582,15 @@ def cleanup(stack, stems, confirm=False):
     while (remaining := len(find_docs(stack, stems))) and time.time() < deadline:
         time.sleep(10)
     if remaining:
-        print(f"  {remaining} docs still visible after {OS_DELETE_TIMEOUT // 60} min; rerun --cleanup later")
+        print(
+            f"  {remaining} docs still visible after {OS_DELETE_TIMEOUT // 60} min; rerun --cleanup later"
+        )
     else:
         print("  done")
 
 
 # ---------------------------------------------------------------- comparison
+
 
 def _short(value):
     text = json.dumps(value, default=str)
@@ -514,7 +614,9 @@ def diff(expected, actual, path="snapshot"):
             a = Counter(json.dumps(x, sort_keys=True, default=str) for x in actual)
             removed = [json.loads(x) for x in (e - a).elements()]
             added = [json.loads(x) for x in (a - e).elements()]
-            out.append(f"{path}: {len(expected)} -> {len(actual)} items; missing {_short(removed)}; extra {_short(added)}")
+            out.append(
+                f"{path}: {len(expected)} -> {len(actual)} items; missing {_short(removed)}; extra {_short(added)}"
+            )
     elif expected != actual:
         out.append(f"{path}: expected {_short(expected)}, got {_short(actual)}")
     return out
@@ -524,23 +626,49 @@ def golden_problems(snap):
     problems = []
     if snap["execution_status"] != "SUCCEEDED":
         problems.append(f"execution {snap['execution_status']}")
-    problems += [f"{k} produced no docs" for k, v in snap["opensearch"].items() if not v["doc_count"]]
+    problems += [
+        f"{k} produced no docs"
+        for k, v in snap["opensearch"].items()
+        if not v["doc_count"]
+    ]
     problems += [f"{k} was quarantined" for k in snap["quarantined"]]
     return problems
 
 
 # ---------------------------------------------------------------- main
 
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--record-golden", action="store_true", help="save this run's output as the expected output")
-    mode.add_argument("--cleanup", action="store_true", help="only remove leftovers from an earlier run")
-    parser.add_argument("--keep", action="store_true", help="leave inputs, outputs and docs in place")
-    parser.add_argument("--timeout-minutes", type=int, default=180, help="state machine timeout (default 180)")
-    parser.add_argument("--env-file", default=DEFAULT_ENV_FILE, help="dotenv file with GOOGLE_DRIVE_CREDENTIALS")
+    mode.add_argument(
+        "--record-golden",
+        action="store_true",
+        help="save this run's output as the expected output",
+    )
+    mode.add_argument(
+        "--cleanup",
+        action="store_true",
+        help="only remove leftovers from an earlier run",
+    )
+    parser.add_argument(
+        "--keep", action="store_true", help="leave inputs, outputs and docs in place"
+    )
+    parser.add_argument(
+        "--timeout-minutes",
+        type=int,
+        default=180,
+        help="state machine timeout (default 180)",
+    )
+    parser.add_argument(
+        "--env-file",
+        default=DEFAULT_ENV_FILE,
+        help="dotenv file with GOOGLE_DRIVE_CREDENTIALS",
+    )
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(
+        level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
+    )
     # The client logs every request at INFO; only show problems
     logging.getLogger("opensearch").setLevel(logging.WARNING)
 
@@ -554,26 +682,35 @@ def main():
             cleanup(stack, stems, confirm=True)
             return 0
         if not args.record_golden and not os.path.exists(GOLDEN):
-            raise E2EError(f"no golden at {GOLDEN}; record one with --record-golden while the original code is deployed")
+            raise E2EError(
+                f"no golden at {GOLDEN}; record one with --record-golden while the original code is deployed"
+            )
 
         preflight(stack, stems)
         env = dotenv_values(args.env_file) if os.path.exists(args.env_file) else {}
-        drive_files = pinned_drive_files(env)
+        client = drive_client(env)
+        drive_files = pinned_drive_files(client)
 
-        subprocess.run([sys.executable, "os_index_creator.py"], cwd=UTILS_DIR, check=True)
+        subprocess.run(
+            [sys.executable, "os_index_creator.py"], cwd=UTILS_DIR, check=True
+        )
 
         ids_before = all_doc_ids(stack)
         try:
-            inputs = upload_inputs(stack, ced, env, drive_files)
+            inputs = upload_inputs(stack, ced, client, drive_files)
             if inputs != expected:
-                raise E2EError(f"uploaded {[relative(k) for k in inputs]}, expected {[relative(k) for k in expected]}")
+                raise E2EError(
+                    f"uploaded {[relative(k) for k in inputs]}, expected {[relative(k) for k in expected]}"
+                )
             status = run_state_machine(stack, args.timeout_minutes)
             wait_for_index(stack, inputs)
             snap = snapshot(stack, inputs, status, ids_before)
         finally:
             if args.keep:
                 stop_execution_if_running(stack)
-                print("\n--keep: left everything in place; remove it later with --cleanup")
+                print(
+                    "\n--keep: left everything in place; remove it later with --cleanup"
+                )
             else:
                 cleanup(stack, stems)
 
@@ -584,7 +721,9 @@ def main():
         if args.record_golden:
             problems = golden_problems(snap)
             if problems:
-                raise E2EError("not recording a golden from a broken run: " + "; ".join(problems))
+                raise E2EError(
+                    "not recording a golden from a broken run: " + "; ".join(problems)
+                )
             os.makedirs(os.path.dirname(GOLDEN), exist_ok=True)
             with open(GOLDEN, "w") as f:
                 json.dump(snap, f, indent=2, sort_keys=True)
