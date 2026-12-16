@@ -1,6 +1,6 @@
-// The URLs an admin may add. The list is shared with the backend (shared/source_urls.yaml),
+// The URLs an admin may add. The list is shared with the backend (shared/source_urls.json),
 // which applies the same rules in src/admin_api/url_check.py; keep the two in step.
-import patterns from '../../shared/source_urls.yaml';
+import patterns from '../../shared/source_urls.json';
 import type { SourceType } from './types';
 
 interface SourcePattern {

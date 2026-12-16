@@ -21,7 +21,7 @@ ADMIN_PREFIXES = ("web/", "quarantine/web/")
 
 CLEANUP_WORKER_TIMEOUT = Duration.minutes(15)
 
-URL_FILE_NAME = "source_urls.yaml"
+URL_FILE_NAME = "source_urls.json"
 SHARED_DIRECTORY = PROJECT_ROOT / "shared"
 ADMIN_API_PATH = PROJECT_ROOT / "src" / "admin_api"
 
