@@ -93,6 +93,14 @@ def test_direct_files_preserve_the_download_url(ext, category):
     assert file_extension(url) == ext.lower()
 
 
+def test_file_ids_match_scraper_engine_across_refreshed_signatures():
+    # IDs from scraper-engine's possible_storage_keys for the unsigned URLs.
+    url = "https://WWW.Files.Example.org:443/slides.pdf?id=1"
+    assert source_url.file_url_id(url) == "87fade9c82611c2b"
+    assert source_url.file_url_id(url + "&X-Amz-Signature=abc#page=2") == "87fade9c82611c2b"
+    assert source_url.file_url_id("files.example.org/slides.pdf?id=2") == "b57ed428cf17be37"
+
+
 @pytest.mark.parametrize("url", [
     "https://docs.google.com/other.pdf", "drive.google.com/file/d/bad.pdf",
     "school.panopto.com/invalid.mp4", "https://m.youtube.com/watch.mp4",

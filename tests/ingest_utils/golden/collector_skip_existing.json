@@ -209,7 +209,7 @@
       "sha256": "b6268940983a84b1"
     },
     {
-      "key": "audio-only.m4a",
+      "key": "audio-only-970498c4c303a3a9.m4a",
       "metadata": {
         "member-content": "false"
       },
@@ -217,7 +217,7 @@
       "sha256": "dcce9ff770d8b2d7"
     },
     {
-      "key": "direct-webinar.mp4",
+      "key": "direct-webinar-63d88b4f492ab875.mp4",
       "metadata": {},
       "preexisting": true,
       "sha256": "b015c857d208c537"
@@ -229,7 +229,7 @@
       "sha256": "b015c857d208c537"
     },
     {
-      "key": "strategy-slides.pdf",
+      "key": "strategy-slides-a77525cf12776acb.pdf",
       "metadata": {
         "member-content": "true"
       },
@@ -249,8 +249,8 @@
           "unsupported_skipped": 7,
           "uploaded": 2,
           "uploaded_files": [
-            "audio-only.m4a",
-            "strategy-slides.pdf"
+            "audio-only-970498c4c303a3a9.m4a",
+            "strategy-slides-a77525cf12776acb.pdf"
           ]
         },
         "error": null,

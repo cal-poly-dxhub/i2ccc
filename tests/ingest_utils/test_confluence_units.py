@@ -128,7 +128,7 @@ def test_collector_only_downloads_matched_files(collector_config):
         http.get("https://wiki.example.org/talk.m4a", body=b"audio")
         result = cp.main()
         assert len(http.calls) == 3
-    assert result["uploaded_files"] == ["talk.vtt", "talk.m4a"]
+    assert result["uploaded_files"] == ["talk-aec3cea7c3332b78.vtt", "talk-88d9d7249c7f63a3.m4a"]
     assert result["drive_folders_deferred"] == 1
     assert "https://drive.google.com/drive/folders/F1" in pd.read_csv(cp.ASSET_LINKS_CSV).url.values
 
@@ -148,10 +148,13 @@ def test_same_filename_keeps_distinct_files_across_runs(collector_config, s3, sk
             assert len(http.calls) == 1 + result["uploaded"]
         return result["uploaded_files"]
 
-    keys = collect(origins, "first")
+    keys = []
+    for origin in origins:
+        keys.extend(collect([origin], "first"))
     assert len(set(keys)) == len(origins)
     assert all(k.startswith("docs/") and k.endswith(".pdf") and "first" not in k for k in keys)
     assert collect(reversed(origins), "rotated") == ([] if skip else keys[::-1])
+    assert collect(origins[:1], "again") == ([] if skip else keys[:1])
     for key, origin in zip(keys, origins):
         assert s3.get_object(Bucket="bkt", Key=key)["Body"].read() == origin.encode()
 

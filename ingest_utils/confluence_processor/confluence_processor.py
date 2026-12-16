@@ -1,6 +1,4 @@
 import os
-from collections import defaultdict
-from hashlib import sha256
 from urllib.parse import urlsplit
 
 import pandas as pd  # type: ignore
@@ -10,6 +8,7 @@ from dotenv import load_dotenv
 from ingest.routing.processors import PROCESSORS
 from s3_uploader import S3Uploader
 from stack_config import load_config
+from url_processor.source_url import file_url_id
 
 DOWNLOAD_DIR = "confluence_downloads"
 ASSET_LINKS_CSV = "confluence_asset_links.csv"
@@ -118,9 +117,6 @@ def main() -> dict:
     print(f"Total assets found from all Confluence URLs: {len(all_assets)}")
     summary["total_assets"] = len(all_assets)
 
-    # Resolve collisions across all pages before checking which keys already exist.
-    origins = defaultdict(set)
-    downloads = []
     for asset in all_assets:
         url = asset["url"]
         source = asset["source"]
@@ -134,17 +130,10 @@ def main() -> dict:
             summary["unsupported_skipped"] += 1
             continue
 
-        parts = urlsplit(url)
-        file_name = parts.path.rsplit("/", 1)[-1]
-        origin = parts.hostname + parts.path
-        origins[file_name].add(origin)
-        downloads.append((file_name, origin, url, asset["is_subscriber_content"]))
-
-    for file_name, origin, url, is_subscriber_content in downloads:
-        output_path = os.path.join(DOWNLOAD_DIR, file_name)
-        if len(origins[file_name]) > 1:
-            stem, ext = os.path.splitext(file_name)
-            file_name = f"{stem}-{sha256(origin.encode()).hexdigest()[:16]}{ext}"
+        local_name = urlsplit(url).path.rsplit("/", 1)[-1]
+        output_path = os.path.join(DOWNLOAD_DIR, local_name)
+        stem, ext = os.path.splitext(local_name)
+        file_name = f"{stem}-{file_url_id(url)}{ext}"
         s3_object_key = f"{s3_subfolder.rstrip('/')}/{file_name}" if s3_subfolder else file_name
 
         print(f"Processing asset: {url}")
@@ -161,7 +150,7 @@ def main() -> dict:
             upload_success = uploader.upload_file(
                 downloaded_file_path,
                 s3_object_key,
-                is_subscriber_content,
+                asset["is_subscriber_content"],
                 skip_if_exists=skip_existing,
             )
             summary["uploaded" if upload_success else "failed"] += 1
