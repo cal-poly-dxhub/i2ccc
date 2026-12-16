@@ -11,6 +11,7 @@ from s3_uploader import S3Uploader
 from stack_config import load_config
 
 from google_drive.client import GoogleDriveClient
+from ingest.routing.processors import PROCESSORS
 from url_processor.source_url import match_drive_url, sanitize_drive_url
 
 logger = logging.getLogger()
@@ -64,18 +65,6 @@ blob_types = {
     "audio/wav",
     "text/vtt",
     "audio/mp4",
-}
-
-PIPELINE_SUPPORTED_EXTENSIONS = {
-    "mp4",
-    "webm",
-    "pdf",
-    "mp3",
-    "wav",
-    "flac",
-    "m4a",
-    "txt",
-    "vtt",
 }
 
 
@@ -602,7 +591,7 @@ def _download_and_upload_file(
     # Skip files the ingest pipeline can't process (routing lambda would
     # ignore them anyway), so we never download them
     final_ext = os.path.splitext(predicted_keys[0])[1].lstrip(".").lower()
-    if final_ext not in PIPELINE_SUPPORTED_EXTENSIONS:
+    if final_ext not in PROCESSORS:
         logger.info(
             f"Skipping {name} - final type '{final_ext or mime_type}' is unsupported by the ingest pipeline"
         )

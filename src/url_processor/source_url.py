@@ -1,9 +1,10 @@
-"""Match provider links using the ordered rules in sources.json."""
+"""Match provider links and direct files using sources.json."""
 import json
 import re
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
+from posixpath import splitext
 from urllib.parse import parse_qs, urlsplit
 
 _HOST = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*")
@@ -12,7 +13,7 @@ _HOST = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*")
 @dataclass(frozen=True)
 class SourceMatch:
     kind: str
-    id: str
+    id: str | None
     subtype: str | None
     url: str
 
@@ -86,23 +87,40 @@ def _unique_fields(pairs):
     return result
 
 
-def load_rules(filename: Path) -> tuple[_Rule, ...]:
+def load_rules(filename: Path) -> tuple[tuple[_Rule, ...], dict[str, str]]:
     config = json.loads(filename.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
-    if not isinstance(config, dict):
-        raise ValueError(f"{filename}: expected an object keyed by provider")
+    if not isinstance(config, dict) or config.keys() != {"providers", "extensions"} or not all(
+        isinstance(section, dict) for section in config.values()
+    ):
+        raise ValueError(f"{filename}: expected providers and extensions objects")
     rules = []
-    for kind, entries in config.items():
-        if not re.fullmatch("[a-z_]+", kind) or not isinstance(entries, list) or not entries:
+    for kind, entries in config["providers"].items():
+        if not re.fullmatch("[a-z_]+", kind) or kind == "file":
+            raise ValueError(f"{filename}: invalid or reserved provider {kind!r}")
+        if not isinstance(entries, list) or not entries:
             raise ValueError(f"{filename}: expected a nonempty list of rules for {kind!r}")
         for index, entry in enumerate(entries):
             try:
                 rules.append(_compile_rule(kind, entry))
             except (KeyError, TypeError, ValueError, re.error) as exc:
                 raise ValueError(f"{filename}: {kind}[{index}]: {exc}") from exc
-    return tuple(rules)
+    types = {}
+    for category, extensions in config["extensions"].items():
+        if not re.fullmatch("[a-z_]+", category) or not isinstance(extensions, list) or not extensions:
+            raise ValueError(f"{filename}: expected a nonempty list of extensions for {category!r}")
+        for ext in extensions:
+            if not isinstance(ext, str) or not re.fullmatch("[a-z0-9]+", ext) or ext in types:
+                raise ValueError(f"{filename}: invalid or duplicate extension {ext!r}")
+            types[ext] = category
+    return tuple(rules), types
 
 
-SOURCE_RULES = load_rules(Path(__file__).resolve().parents[2] / "sources.json")
+SOURCE_RULES, FILE_TYPES = load_rules(Path(__file__).resolve().parents[2] / "sources.json")
+
+
+def file_extension(url: str) -> str:
+    """Return the raw suffix for the collector, including unrecognized types."""
+    return splitext(urlsplit(url).path)[1].lstrip(".").lower()
 
 
 def match_source(url: str | None) -> SourceMatch | None:
@@ -118,9 +136,13 @@ def match_source(url: str | None) -> SourceMatch | None:
     host = parts.netloc.lower().removeprefix("www.")
     if parts.scheme not in ("", "http", "https") or not _HOST.fullmatch(host):
         return None
-    for rule in SOURCE_RULES:
-        if not any(fnmatchcase(host, h) for h in rule.hosts):
-            continue
+    if ("." + host).endswith((".youtube.com", ".youtube-nocookie.com", ".youtu.be")):
+        return None
+    rules = [rule for rule in SOURCE_RULES if any(fnmatchcase(host, h) for h in rule.hosts)]
+    if not rules and parts.path:
+        category = FILE_TYPES.get(file_extension(url))
+        return SourceMatch("file", None, category, url) if category else None
+    for rule in rules:
         if not (match := rule.path.search(parts.path)):
             continue
         identity = parse_qs(parts.query).get(rule.query, [""])[0] if rule.query else match["id"]

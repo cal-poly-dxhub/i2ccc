@@ -3,7 +3,7 @@ import json
 import pytest
 
 from url_processor import source_url
-from url_processor.source_url import match_drive_url, match_source
+from url_processor.source_url import SourceMatch, file_extension, match_drive_url, match_source
 
 
 @pytest.mark.parametrize(
@@ -69,13 +69,41 @@ def test_panopto_matches_subdomains_and_normalizes_ids_only_when_configured():
     assert match_source(url.replace(".aspx", "Xaspx")) is None
 
 
+@pytest.mark.parametrize("ext, category", [
+    ("PDF", "document"), ("pptx", "presentation"), ("ods", "spreadsheet"),
+    ("mov", "video"), ("flac", "audio"), ("vtt", "text"),
+])
+def test_direct_files_preserve_the_download_url(ext, category):
+    url = f"https://example.org//a.{ext}?token=a/b#page=2"
+    assert match_source(url) == SourceMatch("file", None, category, url)
+    assert file_extension(url) == ext.lower()
+
+
+@pytest.mark.parametrize("url", [
+    "https://docs.google.com/other.pdf", "drive.google.com/file/d/bad.pdf",
+    "school.panopto.com/invalid.mp4", "https://m.youtube.com/watch.mp4",
+    "https://example.org/page?file=x.pdf", "https://example.org/a/", "example.pdf",
+])
+def test_provider_mismatches_and_pages_are_not_direct_files(url):
+    assert match_source(url) is None
+
+
+@pytest.mark.parametrize("path, ext", [("view.CFM?download=slides.pdf", "cfm"), ("folder/", ""), ("noext", "")])
+def test_raw_extension_is_available_even_without_a_match(path, ext):
+    url = "https://example.org/" + path
+    assert file_extension(url) == ext
+    assert match_source(url) is None
+
+
 def test_new_source_needs_only_rules(tmp_path, monkeypatch):
     path = tmp_path / "sources.json"
-    path.write_text(json.dumps({"talks": [
+    providers = {"talks": [
         {"url": "media.example.org/v1.0/{id}", "subtype": "recording"},
         {"url": "media.example.org/play?video={id}"},
-    ]}))
-    monkeypatch.setattr(source_url, "SOURCE_RULES", source_url.load_rules(path))
+    ]}
+    path.write_text(json.dumps({"providers": providers, "extensions": {}}))
+    rules, _ = source_url.load_rules(path)
+    monkeypatch.setattr(source_url, "SOURCE_RULES", rules)
     match = match_source("https://media.example.org/v1.0/AbC/view")
     assert (match.kind, match.id, match.subtype) == ("talks", "AbC", "recording")
     assert match_source("https://media.example.org/play?t=1&video=AbC").id == "AbC"
@@ -85,6 +113,15 @@ def test_new_source_needs_only_rules(tmp_path, monkeypatch):
 @pytest.mark.parametrize("template", ["no-id", "{id}?q={id}", "{typo}/{id}", "{subtype}/{id}"])
 def test_invalid_template_identifies_rule(tmp_path, template):
     path = tmp_path / "sources.json"
-    path.write_text(json.dumps({"talks": [{"url": f"host.test/{template}"}]}))
+    providers = {"talks": [{"url": f"host.test/{template}"}]}
+    path.write_text(json.dumps({"providers": providers, "extensions": {}}))
     with pytest.raises(ValueError, match=r"talks\[0\]"):
+        source_url.load_rules(path)
+
+
+@pytest.mark.parametrize("extensions", [{"a": ["abc"], "b": ["abc"]}, {"a": [".abc"]}, {"a": "abc"}])
+def test_invalid_extensions(tmp_path, extensions):
+    path = tmp_path / "sources.json"
+    path.write_text(json.dumps({"providers": {}, "extensions": extensions}))
+    with pytest.raises(ValueError, match="extension"):
         source_url.load_rules(path)

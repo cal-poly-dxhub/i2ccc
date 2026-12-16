@@ -3,6 +3,7 @@
 !config.yaml
 !sources.json
 !src/google_drive/*.py
+!src/ingest/routing/processors.py
 !src/url_processor/*.py
 !ingest_utils
 ingest_utils/confluence_processor/confluence_downloads

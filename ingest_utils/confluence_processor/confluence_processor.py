@@ -1,30 +1,18 @@
 import os
 import re
+from urllib.parse import urlsplit
 
 import pandas as pd  # type: ignore
 import requests  # type: ignore
 from confluence_scraper import ConfluenceScraper
 from dotenv import load_dotenv
+from ingest.routing.processors import PROCESSORS
 from s3_uploader import S3Uploader
 from stack_config import load_config
 from url_processor.source_url import match_drive_url, sanitize_drive_url
 
 DOWNLOAD_DIR = "confluence_downloads"
 ASSET_LINKS_CSV = "confluence_asset_links.csv"
-
-# Must match the lambda_mappings keys in src/ingest/routing/routing_lambda.py -
-# anything else lands in S3 but is skipped by the ingest pipeline
-PIPELINE_SUPPORTED_EXTENSIONS = {
-    "mp4",
-    "webm",
-    "pdf",
-    "mp3",
-    "wav",
-    "flac",
-    "m4a",
-    "txt",
-    "vtt",
-}
 
 
 def _derive_file_name(url: str, file_type: str) -> str | None:
@@ -34,7 +22,7 @@ def _derive_file_name(url: str, file_type: str) -> str | None:
             return None
         base = drive.id
     else:
-        file_name = url.split("/")[-1].split("?")[0]
+        file_name = urlsplit(url).path.rsplit("/", 1)[-1]
         if "." in file_name:
             return file_name
         # Preserve existing S3 keys for other providers' ID-based downloads.
@@ -164,7 +152,7 @@ def main() -> dict:
 
         # Only download files the ingest pipeline can actually process
         extension = os.path.splitext(file_name)[1].lstrip(".").lower()
-        if extension not in PIPELINE_SUPPORTED_EXTENSIONS:
+        if extension not in PROCESSORS:
             print(
                 f"Skipping (unsupported by ingest pipeline, ext='{extension}'): {url}"
             )

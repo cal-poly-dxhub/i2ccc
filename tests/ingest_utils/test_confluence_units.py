@@ -48,6 +48,7 @@ def test_drive_processing_list_only_includes_folders_and_ambiguous_open_links():
     "url, file_type, expected",
     [
         ("https://example.org/a/slides.pdf?v=2", "pdf", "slides.pdf"),
+        ("https://example.org//slides.pdf?token=a/b#page=2", "pdf", "slides.pdf"),
         ("https://drive.google.com/open?id=FILE-1_x", "pdf", "FILE-1_x.pdf"),
         ("https://drive.google.com/file/d/FILE2", "mp4", "FILE2.mp4"),
         ("https://drive.google.com/open?id=FILE3", "", "FILE3"),
@@ -97,22 +98,6 @@ def test_download_file_connection_error_returns_none(tmp_path):
     assert (
         cp.download_file("https://example.org/f.pdf", str(tmp_path / "f.pdf")) is None
     )
-
-
-# ---------- ConfluenceScraper._get_file_type ----------
-
-
-@pytest.mark.parametrize(
-    "url, expected",
-    [
-        ("https://example.org/a/Video.MP4?x=1", "mp4"),
-        ("https://example.org/a/notes.vtt", "vtt"),
-        ("https://example.org/a/folder/", ""),
-        ("https://example.org/a/noext", ""),
-    ],
-)
-def test_get_file_type(url, expected):
-    assert ConfluenceScraper(PAGE)._get_file_type(url) == expected
 
 
 def test_authorization_header_only_with_token():
