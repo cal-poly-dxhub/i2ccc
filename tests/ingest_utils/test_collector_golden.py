@@ -49,7 +49,9 @@ COLLECTOR_MODULES = [
     "confluence_event_descriptions_to_s3",
     "google_drive_processor",
     "s3_uploader",
-    "stack_config"
+    "stack_config",
+    "google_drive",
+    "google_drive.client",
 ]
 
 # Direct downloads linked from confluence_page.html
