@@ -1,0 +1,26 @@
+{
+  "google_drive": [
+    { "url": "drive.google.com/file/d/{id}", "subtype": "file" },
+    { "url": "drive.google.com/uc?id={id}", "subtype": "file" },
+    { "url": "drive.google.com/open?id={id}", "subtype": "unknown" },
+
+    { "url": "drive.google.com/drive/folders/{id}", "subtype": "folder" },
+    { "url": "drive.google.com/drive/u/{number}/folders/{id}", "subtype": "folder" },
+    { "url": "drive.google.com/folderview?id={id}", "subtype": "folder" },
+    { "url": "drive.google.com/embeddedfolderview?id={id}", "subtype": "folder" },
+
+    {
+      "url": "docs.google.com/{subtype}/d/{id}",
+      "subtypes": ["document", "presentation", "spreadsheets", "file"]
+    }
+  ],
+  "panopto": [
+    {
+      "hosts": ["*.panopto.com", "*.panopto.eu"],
+      "pathRegex": "/Pages/(Viewer|Embed)[.]aspx$",
+      "idQuery": "id",
+      "ignoreCase": true,
+      "lowercaseId": true
+    }
+  ]
+}
