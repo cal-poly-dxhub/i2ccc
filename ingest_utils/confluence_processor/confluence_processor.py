@@ -1,4 +1,6 @@
 import os
+from collections import defaultdict
+from hashlib import sha256
 from urllib.parse import urlsplit
 
 import pandas as pd  # type: ignore
@@ -116,30 +118,34 @@ def main() -> dict:
     print(f"Total assets found from all Confluence URLs: {len(all_assets)}")
     summary["total_assets"] = len(all_assets)
 
-    # Process and upload files based on rules
+    # Resolve collisions across all pages before checking which keys already exist.
+    origins = defaultdict(set)
+    downloads = []
     for asset in all_assets:
         url = asset["url"]
         source = asset["source"]
-        extension = asset["file_type"]
-        is_subscriber_content = asset["is_subscriber_content"]
 
         if source and source.kind == "google_drive" and source.subtype == "folder":
             summary["drive_folders_deferred"] += 1
             continue
 
-        if not source or source.kind != "file" or extension not in PROCESSORS:
+        if not source or source.kind != "file" or asset["file_type"] not in PROCESSORS:
             print(f"Skipping unsupported link: {url}")
             summary["unsupported_skipped"] += 1
             continue
 
-        file_name = urlsplit(url).path.rsplit("/", 1)[-1]
-        output_path = os.path.join(DOWNLOAD_DIR, file_name)
+        parts = urlsplit(url)
+        file_name = parts.path.rsplit("/", 1)[-1]
+        origin = parts.hostname + parts.path
+        origins[file_name].add(origin)
+        downloads.append((file_name, origin, url, asset["is_subscriber_content"]))
 
-        # Prepend the s3_subfolder to the S3 object key if provided
-        if s3_subfolder:
-            s3_object_key = f"{s3_subfolder.rstrip('/')}/{file_name}"
-        else:
-            s3_object_key = file_name
+    for file_name, origin, url, is_subscriber_content in downloads:
+        output_path = os.path.join(DOWNLOAD_DIR, file_name)
+        if len(origins[file_name]) > 1:
+            stem, ext = os.path.splitext(file_name)
+            file_name = f"{stem}-{sha256(origin.encode()).hexdigest()[:16]}{ext}"
+        s3_object_key = f"{s3_subfolder.rstrip('/')}/{file_name}" if s3_subfolder else file_name
 
         print(f"Processing asset: {url}")
 

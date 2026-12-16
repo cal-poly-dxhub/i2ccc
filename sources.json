@@ -4,9 +4,13 @@
       { "url": "drive.google.com/file/d/{id}", "subtype": "file" },
       { "url": "drive.google.com/uc?id={id}", "subtype": "file" },
       { "url": "drive.google.com/open?id={id}", "subtype": "unknown" },
+      { "url": "drive.google.com/open/?id={id}", "subtype": "unknown" },
+      { "url": "drive.google.com/drive/u/{number}/open?id={id}", "subtype": "unknown" },
 
       { "url": "drive.google.com/drive/folders/{id}", "subtype": "folder" },
       { "url": "drive.google.com/drive/u/{number}/folders/{id}", "subtype": "folder" },
+      { "url": "drive.google.com/drive/mobile/folders/{id}", "subtype": "folder" },
+      { "url": "drive.google.com/a/{domain}/drive/folders/{id}", "subtype": "folder" },
       { "url": "drive.google.com/folderview?id={id}", "subtype": "folder" },
       { "url": "drive.google.com/embeddedfolderview?id={id}", "subtype": "folder" },
 

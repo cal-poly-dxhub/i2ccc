@@ -104,10 +104,15 @@ def test_scrape_keeps_drive_folders_with_trailing_slashes():
     assert [asset["url"] for asset in assets] == [url]
 
 
-def test_collector_only_downloads_matched_files(tmp_path, monkeypatch, s3):
+@pytest.fixture
+def collector_config(tmp_path, monkeypatch, s3):
     monkeypatch.chdir(tmp_path)
     config = {"confluence_urls": [PAGE], "s3_bucket_name": "bkt", "aws_region": "us-east-1"}
     monkeypatch.setattr(cp, "load_config", lambda **kwargs: config)
+    return config
+
+
+def test_collector_only_downloads_matched_files(collector_config):
     captions = "https://files.example.org//talk.vtt?token=a/b"
     page = _page(
         '<a href="https://school.panopto.com/invalid.mp4">video</a>'
@@ -126,6 +131,29 @@ def test_collector_only_downloads_matched_files(tmp_path, monkeypatch, s3):
     assert result["uploaded_files"] == ["talk.vtt", "talk.m4a"]
     assert result["drive_folders_deferred"] == 1
     assert "https://drive.google.com/drive/folders/F1" in pd.read_csv(cp.ASSET_LINKS_CSV).url.values
+
+
+@pytest.mark.parametrize("skip", [True, False])
+def test_same_filename_keeps_distinct_files_across_runs(collector_config, s3, skip):
+    collector_config.update(skip_existing_s3_files=skip, s3_subfolder="docs/")
+    origins = ["files.example.org/a", "files.example.org/b", "other.example.org/b"]
+
+    def collect(sources, token):
+        links = {f"https://{origin}/slides.pdf?token={token}/part": origin for origin in sources}
+        with responses.RequestsMock(assert_all_requests_are_fired=False) as http:
+            http.get(PAGE, body=_page(*(f'<a href="{url}">slides</a>' for url in links)))
+            for url, origin in links.items():
+                http.get(url, body=origin)
+            result = cp.main()
+            assert len(http.calls) == 1 + result["uploaded"]
+        return result["uploaded_files"]
+
+    keys = collect(origins, "first")
+    assert len(set(keys)) == len(origins)
+    assert all(k.startswith("docs/") and k.endswith(".pdf") and "first" not in k for k in keys)
+    assert collect(reversed(origins), "rotated") == ([] if skip else keys[::-1])
+    for key, origin in zip(keys, origins):
+        assert s3.get_object(Bucket="bkt", Key=key)["Body"].read() == origin.encode()
 
 
 def test_scrape_mp4_suppresses_vtt_and_m4a_in_same_cell():

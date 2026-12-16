@@ -34,7 +34,11 @@ def _template(url, subtypes):
         raise ValueError("expected host/path with an optional ?key={id}")
     host, path, query = template.groups()
     segments = path.split("/")
-    tokens = {"{id}": r"(?P<id>[\w-]+)", "{number}": r"\d+"}
+    tokens = {
+        "{id}": r"(?P<id>[\w-]+)",
+        "{number}": r"\d+",
+        "{domain}": rf"(?i:{_HOST.pattern})",
+    }
     if subtypes is not None:
         if "{subtype}" not in segments or not isinstance(subtypes, list) or not subtypes or not all(
             isinstance(s, str) and s and "/" not in s for s in subtypes
