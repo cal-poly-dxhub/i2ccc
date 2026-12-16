@@ -1,0 +1,306 @@
+"""
+Unit tests for confluence_processor (URL helpers, download_file), ConfluenceScraper, S3Uploader.
+"""
+
+import sys
+from pathlib import Path
+
+import boto3
+import pytest
+import requests
+import responses
+from moto import mock_aws
+
+COLLECTOR_SRC = (
+    Path(__file__).resolve().parents[2] / "ingest_utils" / "confluence_processor"
+)
+sys.path.insert(0, str(COLLECTOR_SRC))
+
+import confluence_processor as cp
+from confluence_scraper import ConfluenceScraper
+from s3_uploader import S3Uploader
+
+PAGE = "https://wiki.example.org/calendar"
+
+
+# ---------- _sanitize_drive_file_url ----------
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        (None, None),
+        ("", ""),
+        (
+            "https://drive.google.com/file/d/ABC123/view?usp=sharing",
+            "https://drive.google.com/file/d/ABC123",
+        ),
+        (
+            "https://docs.google.com/document/d/DOC1/edit#heading=h.x",
+            "https://docs.google.com/document/d/DOC1",
+        ),
+        (
+            "https://docs.google.com/spreadsheets/d/SHEET1/edit",
+            "https://docs.google.com/spreadsheets/d/SHEET1",
+        ),
+        (
+            "https://docs.google.com/presentation/d/SLIDE1/edit",
+            "https://docs.google.com/presentation/d/SLIDE1",
+        ),
+        (
+            "https://drive.google.com/drive/folders/FOLD1?usp=sharing",
+            "https://drive.google.com/drive/folders/FOLD1",
+        ),
+        ("https://example.org/file.pdf?x=1", "https://example.org/file.pdf?x=1"),
+    ],
+)
+def test_sanitize_drive_file_url(url, expected):
+    assert cp._sanitize_drive_file_url(url) == expected
+
+
+# ---------- _derive_file_name ----------
+
+
+@pytest.mark.parametrize(
+    "url, file_type, expected",
+    [
+        ("https://example.org/a/slides.pdf?v=2", "pdf", "slides.pdf"),
+        ("https://drive.google.com/open?id=FILE-1_x", "pdf", "FILE-1_x.pdf"),
+        ("https://drive.google.com/file/d/FILE2", "mp4", "FILE2.mp4"),
+        ("https://drive.google.com/open?id=FILE3", "", "FILE3"),
+        ("https://example.org/a/b/", "txt", "example_org_a_b.txt"),
+    ],
+)
+def test_derive_file_name(url, file_type, expected):
+    assert cp._derive_file_name(url, file_type) == expected
+
+
+def test_derive_file_name_truncates_long_fallback():
+    name = cp._derive_file_name("https://example.org/" + "x" * 200 + "/", "txt")
+    assert name == "example_org_" + "x" * 68 + ".txt"
+
+
+# ---------- download_file ----------
+
+
+@responses.activate
+def test_download_file_writes_body_and_sends_browser_user_agent(tmp_path):
+    responses.add(responses.GET, "https://example.org/f.pdf", body=b"pdf-bytes")
+    out = tmp_path / "f.pdf"
+    assert cp.download_file("https://example.org/f.pdf", str(out)) == str(out)
+    assert out.read_bytes() == b"pdf-bytes"
+    assert "Mozilla" in responses.calls[0].request.headers["User-Agent"]
+
+
+@responses.activate
+def test_download_file_http_error_returns_none_and_writes_nothing(tmp_path):
+    responses.add(responses.GET, "https://example.org/f.pdf", status=404)
+    out = tmp_path / "f.pdf"
+    assert cp.download_file("https://example.org/f.pdf", str(out)) is None
+    assert not out.exists()
+
+
+@responses.activate
+def test_download_file_connection_error_returns_none(tmp_path):
+    responses.add(
+        responses.GET,
+        "https://example.org/f.pdf",
+        body=requests.ConnectionError("down"),
+    )
+    assert (
+        cp.download_file("https://example.org/f.pdf", str(tmp_path / "f.pdf")) is None
+    )
+
+
+# ---------- ConfluenceScraper._get_file_type ----------
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("https://example.org/a/Video.MP4?x=1", "mp4"),
+        ("https://example.org/a/notes.vtt", "vtt"),
+        ("https://example.org/a/folder/", ""),
+        ("https://example.org/a/noext", ""),
+    ],
+)
+def test_get_file_type(url, expected):
+    assert ConfluenceScraper(PAGE)._get_file_type(url) == expected
+
+
+def test_authorization_header_only_with_token():
+    assert "Authorization" not in ConfluenceScraper(PAGE).headers
+    assert ConfluenceScraper(PAGE, "tok").headers["Authorization"] == "Bearer tok"
+
+
+# ---------- ConfluenceScraper.scrape_assets ----------
+
+
+def _page(*asset_cells, header="Assets"):
+    rows = "".join(
+        f"<tr><td>d</td><td>t</td><td>w</td><td>x</td><td>{cell}</td></tr>"
+        for cell in asset_cells
+    )
+    return (
+        f"<table><thead><tr><th>Date</th><th>{header}</th></tr></thead>"
+        f"<tbody>{rows}</tbody></table>"
+    )
+
+
+def _scrape(html, status=200):
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PAGE, body=html, status=status)
+        return ConfluenceScraper(PAGE).scrape_assets()
+
+
+def test_scrape_mp4_suppresses_vtt_and_m4a_in_same_cell():
+    assets = _scrape(
+        _page(
+            '<a href="/d/rec.mp4">v</a><a href="/d/rec.vtt">c</a><a href="/d/rec.m4a">a</a>'
+            '<a href="/d/slides.pdf">s</a>'
+        )
+    )
+    assert [(a["url"], a["file_type"]) for a in assets] == [
+        ("https://wiki.example.org/d/rec.mp4", "mp4"),
+        ("https://wiki.example.org/d/slides.pdf", "pdf"),
+    ]
+
+
+def test_scrape_keeps_vtt_when_no_mp4_in_cell():
+    assets = _scrape(_page('<a href="/d/rec.vtt">c</a>'))
+    assert [a["file_type"] for a in assets] == ["vtt"]
+
+
+def test_scrape_skips_folder_links_and_thumbnails_but_keeps_other_images():
+    assets = _scrape(
+        _page(
+            '<a href="/folder/">f</a><img src="/download/thumbnails/1/x.png">'
+            '<img src="/images/pic.png">'
+        )
+    )
+    assert [a["url"] for a in assets] == ["https://wiki.example.org/images/pic.png"]
+
+
+def test_scrape_links_come_before_images_and_urls_are_absolute():
+    assets = _scrape(
+        _page('<img src="/i/pic.png"><a href="https://other.example.org/a.pdf">a</a>')
+    )
+    assert [a["url"] for a in assets] == [
+        "https://other.example.org/a.pdf",
+        "https://wiki.example.org/i/pic.png",
+    ]
+
+
+def test_scrape_subscriber_marker_applies_to_whole_cell_case_insensitive():
+    assets = _scrape(
+        _page(
+            '<a href="/a.pdf">a</a><a href="/b.mp4">b</a> (Subscribers)',
+            '<a href="/c.pdf">c</a>',
+        )
+    )
+    assert [a["is_subscriber_content"] for a in assets] == [True, True, False]
+
+
+def test_scrape_ignores_rows_with_fewer_than_five_cells():
+    html = (
+        "<table><thead><tr><th>Assets</th></tr></thead><tbody>"
+        '<tr><td colspan="5"><a href="/a.pdf">a</a></td></tr></tbody></table>'
+    )
+    assert _scrape(html) == []
+
+
+def test_scrape_accepts_meeting_assets_header():
+    assert len(_scrape(_page('<a href="/a.pdf">a</a>', header="Meeting Assets"))) == 1
+
+
+def test_scrape_picks_first_table_with_assets_header():
+    other = "<table><thead><tr><th>Other</th></tr></thead><tbody></tbody></table>"
+    assert len(_scrape(other + _page('<a href="/a.pdf">a</a>'))) == 1
+
+
+def test_scrape_no_matching_table_returns_empty():
+    assert _scrape(_page('<a href="/a.pdf">a</a>', header="Other")) == []
+
+
+def test_scrape_http_error_returns_empty():
+    assert _scrape("", status=403) == []
+
+
+def test_scrape_sends_bearer_token():
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, PAGE, body=_page('<a href="/a.pdf">a</a>'))
+        ConfluenceScraper(PAGE, "tok").scrape_assets()
+        assert rsps.calls[0].request.headers["Authorization"] == "Bearer tok"
+
+
+# ---------- S3Uploader ----------
+
+
+@pytest.fixture
+def s3():
+    with mock_aws():
+        client = boto3.client("s3", region_name="us-east-1")
+        client.create_bucket(Bucket="bkt")
+        yield client
+
+
+@pytest.fixture
+def src(tmp_path):
+    p = tmp_path / "f.txt"
+    p.write_text("hello")
+    return str(p)
+
+
+def test_upload_sets_member_content_and_optional_metadata(s3, src):
+    up = S3Uploader("bkt", "us-east-1")
+    assert up.upload_file(
+        src,
+        "sub\\f.txt",
+        True,
+        source_url="u",
+        parent_folder_name="n",
+        parent_folder_url="pu",
+        relative_start_time=0,
+    )
+    meta = s3.head_object(Bucket="bkt", Key="sub/f.txt")["Metadata"]
+    assert meta == {
+        "member-content": "true",
+        "source-url": "u",
+        "parent-folder-name": "n",
+        "parent-folder-url": "pu",
+        "relative-start-time": "0",
+    }
+
+
+def test_upload_minimal_metadata(s3, src):
+    S3Uploader("bkt", "us-east-1").upload_file(src, "f.txt", False)
+    assert s3.head_object(Bucket="bkt", Key="f.txt")["Metadata"] == {
+        "member-content": "false"
+    }
+
+
+def test_upload_failure_returns_false(s3, src):
+    assert S3Uploader("nope", "us-east-1").upload_file(src, "f.txt", False) is False
+
+
+def test_file_exists_checks_key_and_quarantine_prefix(s3):
+    s3.put_object(Bucket="bkt", Key="a.txt", Body=b"x")
+    s3.put_object(Bucket="bkt", Key="quarantine/b.txt", Body=b"x")
+    up = S3Uploader("bkt", "us-east-1")
+    assert up.file_exists("a.txt")
+    assert up.file_exists("b.txt")
+    assert not up.file_exists("c.txt")
+
+
+def test_skip_if_exists_does_not_overwrite(s3, src):
+    s3.put_object(Bucket="bkt", Key="f.txt", Body=b"old")
+    up = S3Uploader("bkt", "us-east-1")
+    assert up.upload_file(src, "f.txt", False, skip_if_exists=True) is True
+    assert s3.get_object(Bucket="bkt", Key="f.txt")["Body"].read() == b"old"
+
+
+def test_existing_keys_listed_once_and_updated_after_upload(s3, src):
+    up = S3Uploader("bkt", "us-east-1")
+    assert not up.file_exists("f.txt")  # loads and caches the listing
+    up.upload_file(src, "f.txt", False)
+    assert up.file_exists("f.txt")  # cache updated, no re-list
