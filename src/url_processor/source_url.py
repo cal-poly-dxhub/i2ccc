@@ -9,7 +9,7 @@ from urllib.parse import SplitResult, parse_qs, urlsplit
 
 _HOST = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*")
 
-# TODO: Look into deriving this automatically based on ingestion
+# Look into deriving this automatically based on ingestion
 VALID_PROCESSORS = frozenset({"process-pdf", "process-video", "process-audio", "process-text"})
 
 @dataclass(frozen=True)
