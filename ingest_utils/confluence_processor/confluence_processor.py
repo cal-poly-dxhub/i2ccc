@@ -4,9 +4,9 @@ import pandas as pd  # type: ignore
 import requests  # type: ignore
 from confluence_scraper import ConfluenceScraper
 from dotenv import load_dotenv
-from ingest.routing.processors import PROCESSORS
 from s3_uploader import S3Uploader
 from stack_config import load_config
+from url_processor.source_url import PROCESSORS
 
 DOWNLOAD_DIR = "confluence_downloads"
 ASSET_LINKS_CSV = "confluence_asset_links.csv"

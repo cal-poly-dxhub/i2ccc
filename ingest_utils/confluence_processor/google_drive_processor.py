@@ -11,8 +11,7 @@ from s3_uploader import S3Uploader
 from stack_config import load_config
 
 from google_drive.client import GoogleDriveClient
-from ingest.routing.processors import PROCESSORS
-from url_processor.source_url import match_source, sanitize_drive_url
+from url_processor.source_url import PROCESSORS, match_source, sanitize_drive_url
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)

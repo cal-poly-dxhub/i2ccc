@@ -116,8 +116,11 @@ def test_new_source_needs_only_rules(tmp_path, monkeypatch):
         {"url": "media.example.org/v1.0/{id}", "subtype": "recording"},
         {"url": "media.example.org/play?video={id}"},
     ]}
-    path.write_text(json.dumps({"providers": providers, "extensions": {}}))
-    rules, _ = source_url.load_rules(path)
+    extensions = {"text": {"notes": "process-text", "draft": None}}
+    path.write_text(json.dumps({"providers": providers, "extensions": extensions}))
+    rules, types, processors = source_url.load_rules(path)
+    assert types == {"notes": "text", "draft": "text"}
+    assert processors == {"notes": "process-text"}
     monkeypatch.setattr(source_url, "SOURCE_RULES", rules)
     match = match_source("https://media.example.org/v1.0/AbC/view")
     assert (match.kind, match.id, match.subtype) == ("talks", "AbC", "recording")
@@ -134,7 +137,10 @@ def test_invalid_template_identifies_rule(tmp_path, template):
         source_url.load_rules(path)
 
 
-@pytest.mark.parametrize("extensions", [{"a": ["abc"], "b": ["abc"]}, {"a": [".abc"]}, {"a": "abc"}])
+@pytest.mark.parametrize("extensions", [
+    {"a": {"abc": None}, "b": {"abc": None}}, {"a": {".abc": None}},
+    {"a": "abc"}, {"a": {"abc": "process-typo"}},
+])
 def test_invalid_extensions(tmp_path, extensions):
     path = tmp_path / "sources.json"
     path.write_text(json.dumps({"providers": {}, "extensions": extensions}))

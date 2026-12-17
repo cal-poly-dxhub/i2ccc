@@ -96,7 +96,7 @@ def _unique_fields(pairs):
     return result
 
 
-def load_rules(filename: Path) -> tuple[tuple[_Rule, ...], dict[str, str]]:
+def load_rules(filename: Path) -> tuple[tuple[_Rule, ...], dict[str, str], dict[str, str]]:
     config = json.loads(filename.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
     if not isinstance(config, dict) or config.keys() != {"providers", "extensions"} or not all(
         isinstance(section, dict) for section in config.values()
@@ -114,17 +114,23 @@ def load_rules(filename: Path) -> tuple[tuple[_Rule, ...], dict[str, str]]:
             except (KeyError, TypeError, ValueError, re.error) as exc:
                 raise ValueError(f"{filename}: {kind}[{index}]: {exc}") from exc
     types = {}
+    processors = {}
     for category, extensions in config["extensions"].items():
-        if not re.fullmatch("[a-z_]+", category) or not isinstance(extensions, list) or not extensions:
-            raise ValueError(f"{filename}: expected a nonempty list of extensions for {category!r}")
-        for ext in extensions:
-            if not isinstance(ext, str) or not re.fullmatch("[a-z0-9]+", ext) or ext in types:
+        if not re.fullmatch("[a-z_]+", category) or not isinstance(extensions, dict) or not extensions:
+            raise ValueError(f"{filename}: expected a nonempty extension map for {category!r}")
+        for ext, processor in extensions.items():
+            if not re.fullmatch("[a-z0-9]+", ext) or ext in types:
                 raise ValueError(f"{filename}: invalid or duplicate extension {ext!r}")
             types[ext] = category
-    return tuple(rules), types
+            if processor is None:
+                continue  # Recognized, but not directly ingestible.
+            if processor not in ("process-pdf", "process-video", "process-audio", "process-text"):
+                raise ValueError(f"{filename}: invalid processor for extension {ext!r}: {processor!r}")
+            processors[ext] = processor
+    return tuple(rules), types, processors
 
 
-SOURCE_RULES, FILE_TYPES = load_rules(Path(__file__).resolve().parents[2] / "sources.json")
+SOURCE_RULES, FILE_TYPES, PROCESSORS = load_rules(Path(__file__).resolve().parents[2] / "sources.json")
 
 
 def file_extension(url: str | SplitResult) -> str:

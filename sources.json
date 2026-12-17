@@ -30,11 +30,11 @@
     ]
   },
   "extensions": {
-    "document": ["pdf", "doc", "docx", "rtf", "odt"],
-    "presentation": ["ppt", "pptx", "pps", "ppsx", "odp"],
-    "spreadsheet": ["xls", "xlsx", "ods"],
-    "video": ["mp4", "m4v", "mov", "webm"],
-    "audio": ["mp3", "m4a", "wav", "flac"],
-    "text": ["txt", "vtt"]
+    "document": { "pdf": "process-pdf", "doc": null, "docx": null, "rtf": null, "odt": null },
+    "presentation": { "ppt": null, "pptx": null, "pps": null, "ppsx": null, "odp": null },
+    "spreadsheet": { "xls": null, "xlsx": null, "ods": null },
+    "video": { "mp4": "process-video", "webm": "process-video", "m4v": null, "mov": null },
+    "audio": { "mp3": "process-audio", "m4a": "process-audio", "wav": "process-audio", "flac": "process-audio" },
+    "text": { "txt": "process-text", "vtt": "process-text" }
   }
 }

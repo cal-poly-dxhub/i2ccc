@@ -1,13 +1,17 @@
+import json
 import os
 import time
 
 import boto3
 from botocore.exceptions import ClientError
 
-if __package__:
-    from .processors import PROCESSORS
-else:  # Lambda packages the routing directory at the root.
-    from processors import PROCESSORS
+# CDK passes the routes to the standalone Lambda. Local callers load the shared rules.
+if "PROCESSORS" in os.environ:
+    PROCESSORS = json.loads(os.environ["PROCESSORS"])
+elif __package__ == "src.ingest.routing":
+    from src.url_processor.source_url import PROCESSORS
+else:
+    from url_processor.source_url import PROCESSORS
 
 # Get DynamoDB table name from environment variable
 PROCESSED_FILES_TABLE = os.getenv("PROCESSED_FILES_TABLE")

@@ -43,6 +43,15 @@ def template():
         os.chdir(old)
 
 
+def test_routing_lambda_receives_collector_routes(template):
+    from url_processor.source_url import PROCESSORS
+
+    template.has_resource_properties("AWS::Lambda::Function", {
+        "Handler": "routing_lambda.lambda_handler",
+        "Environment": {"Variables": {"PROCESSORS": json.dumps(PROCESSORS)}},
+    })
+
+
 def test_rule_uses_real_eventbridge_detail_type(template):
     template.has_resource_properties(
         "AWS::Events::Rule",
