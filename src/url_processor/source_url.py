@@ -9,6 +9,8 @@ from urllib.parse import SplitResult, parse_qs, urlsplit
 
 _HOST = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*")
 
+# TODO: Look into deriving this automatically based on ingestion
+VALID_PROCESSORS = frozenset({"process-pdf", "process-video", "process-audio", "process-text"})
 
 @dataclass(frozen=True)
 class SourceMatch:
@@ -124,7 +126,7 @@ def load_rules(filename: Path) -> tuple[tuple[_Rule, ...], dict[str, str], dict[
             types[ext] = category
             if processor is None:
                 continue  # Recognized, but not directly ingestible.
-            if processor not in ("process-pdf", "process-video", "process-audio", "process-text"):
+            if processor not in VALID_PROCESSORS:
                 raise ValueError(f"{filename}: invalid processor for extension {ext!r}: {processor!r}")
             processors[ext] = processor
     return tuple(rules), types, processors
