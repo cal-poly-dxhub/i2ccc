@@ -45,6 +45,8 @@ from aws_cdk import aws_events as events
 from aws_cdk import aws_events_targets as targets
 from constructs import Construct
 
+from src.url_processor.source_url import PROCESSORS
+
 from .paths import PROJECT_ROOT
 
 LOCK_KEY = "ingest-lock"
@@ -366,6 +368,7 @@ class RagIngest(Construct):
             timeout=Duration.minutes(1),
             memory_size=1024,
             environment={
+                "PROCESSORS": json.dumps(PROCESSORS),
                 "DEFAULT_BUCKET": input_assets_bucket.bucket_name,
                 "PROCESSED_FILES_TABLE": processed_files_table.table_name,
             },

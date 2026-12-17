@@ -243,10 +243,10 @@
       "confluence_assets": {
         "counts": {
           "already_in_s3": 1,
-          "drive_folders_deferred": 2,
+          "drive_folders_deferred": 3,
           "failed": 1,
           "total_assets": 13,
-          "unsupported_skipped": 7,
+          "unsupported_skipped": 6,
           "uploaded": 2,
           "uploaded_files": [
             "audio-only.m4a",

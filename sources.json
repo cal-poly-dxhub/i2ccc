@@ -1,0 +1,40 @@
+{
+  "providers": {
+    "google_drive": [
+      { "url": "drive.google.com/file/d/{id}", "subtype": "file" },
+      { "url": "drive.google.com/uc?id={id}", "subtype": "file" },
+      { "url": "drive.google.com/open?id={id}", "subtype": "unknown" },
+      { "url": "drive.google.com/open/?id={id}", "subtype": "unknown" },
+      { "url": "drive.google.com/drive/u/{number}/open?id={id}", "subtype": "unknown" },
+
+      { "url": "drive.google.com/drive/folders/{id}", "subtype": "folder" },
+      { "url": "drive.google.com/drive/u/{number}/folders/{id}", "subtype": "folder" },
+      { "url": "drive.google.com/drive/mobile/folders/{id}", "subtype": "folder" },
+      { "url": "drive.google.com/a/{domain}/drive/folders/{id}", "subtype": "folder" },
+      { "url": "drive.google.com/folderview?id={id}", "subtype": "folder" },
+      { "url": "drive.google.com/embeddedfolderview?id={id}", "subtype": "folder" },
+
+      {
+        "url": "docs.google.com/{subtype}/d/{id}",
+        "subtypes": ["document", "presentation", "spreadsheets", "file"]
+      }
+    ],
+    "panopto": [
+      {
+        "hosts": ["*.panopto.com", "*.panopto.eu"],
+        "pathRegex": "/Pages/(Viewer|Embed)[.]aspx$",
+        "idQuery": "id",
+        "ignoreCase": true,
+        "lowercaseId": true
+      }
+    ]
+  },
+  "extensions": {
+    "document": { "pdf": "process-pdf", "doc": null, "docx": null, "rtf": null, "odt": null },
+    "presentation": { "ppt": null, "pptx": null, "pps": null, "ppsx": null, "odp": null },
+    "spreadsheet": { "xls": null, "xlsx": null, "ods": null },
+    "video": { "mp4": "process-video", "webm": "process-video", "m4v": null, "mov": null },
+    "audio": { "mp3": "process-audio", "m4a": "process-audio", "wav": "process-audio", "flac": "process-audio" },
+    "text": { "txt": "process-text", "vtt": "process-text" }
+  }
+}

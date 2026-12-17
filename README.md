@@ -142,6 +142,7 @@ Use this when source material lives in a Confluence space with linked Google Dri
    Add the Confluence URLs to `confluence_urls:` in `config.yaml`.
 5. **Run**:
    ```bash
+   export PYTHONPATH="$PWD/../../src${PYTHONPATH:+:$PYTHONPATH}"
    python confluence_processor.py                       # scrape asset links → CSV
    python google_drive_processor.py                     # pull files from Drive → S3
    python confluence_event_descriptions_to_s3.py        # pull page descriptions → S3

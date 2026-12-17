@@ -1,5 +1,4 @@
 import os
-import re
 
 import pandas as pd  # type: ignore
 import requests  # type: ignore
@@ -7,61 +6,10 @@ from confluence_scraper import ConfluenceScraper
 from dotenv import load_dotenv
 from s3_uploader import S3Uploader
 from stack_config import load_config
+from url_processor.source_url import PROCESSORS
 
 DOWNLOAD_DIR = "confluence_downloads"
 ASSET_LINKS_CSV = "confluence_asset_links.csv"
-
-# Must match the lambda_mappings keys in src/ingest/routing/routing_lambda.py -
-# anything else lands in S3 but is skipped by the ingest pipeline
-PIPELINE_SUPPORTED_EXTENSIONS = {
-    "mp4",
-    "webm",
-    "pdf",
-    "mp3",
-    "wav",
-    "flac",
-    "m4a",
-    "txt",
-    "vtt",
-}
-
-
-def _sanitize_drive_file_url(url):
-    if not url:
-        return url
-    match = re.match(r"(https://drive\.google\.com/file/d/[^/]+)", url)
-    if match:
-        return match.group(1)
-    match = re.match(
-        r"(https://docs\.google\.com/(?:document|spreadsheets|presentation)/d/[^/]+)",
-        url,
-    )
-    if match:
-        return match.group(1)
-    match = re.match(r"(https://drive\.google\.com/drive/folders/[^/?]+)", url)
-    if match:
-        return match.group(1)
-    return url
-
-
-def _derive_file_name(url: str, file_type: str) -> str:
-    """
-    Derives a unique local/S3 file name from an asset URL. URLs without a clear
-    filename (e.g. drive.google.com/open?id=...) fall back to an identifier
-    extracted from the URL so distinct assets never collapse to the same name.
-    """
-    file_name = url.split("/")[-1].split("?")[0]  # Get filename and remove params
-    if file_name and "." in file_name:
-        return file_name
-
-    # No usable filename in the URL - build one from the Drive file ID or the URL itself
-    match = re.search(r"[?&]id=([\w-]+)", url) or re.search(r"/d/([\w-]+)", url)
-    if match:
-        base = match.group(1)
-    else:
-        base = re.sub(r"\W+", "_", url.split("//")[-1]).strip("_")[:80]
-    ext = f".{file_type}" if file_type else ""
-    return f"{base}{ext}"
 
 
 def download_file(url: str, output_path: str) -> str | None:
@@ -160,49 +108,30 @@ def main() -> dict:
         print("\nNo assets found from any Confluence URL. Exiting.")
         return summary
 
-    # Sanitize all Google Drive links before saving to CSV
-    for asset in all_assets:
-        if "url" in asset:
-            asset["url"] = _sanitize_drive_file_url(asset["url"])
-
     # Save all extracted links to a CSV file
     print(f"\nSaving extracted asset links to {ASSET_LINKS_CSV}")
-    df_links = pd.DataFrame(all_assets)
+    df_links = pd.DataFrame(all_assets, columns=["url", "file_type", "is_subscriber_content"])
     df_links.to_csv(ASSET_LINKS_CSV, index=False)
     print(f"Total assets found from all Confluence URLs: {len(all_assets)}")
     summary["total_assets"] = len(all_assets)
 
-    # Process and upload files based on rules
     for asset in all_assets:
         url = asset["url"]
-        file_type = asset["file_type"]
-        is_subscriber_content = asset["is_subscriber_content"]
+        source = asset["source"]
 
-        # Google Drive folders are handled by google_drive_processor.py via the
-        # Drive API; downloading the folder URL here only yields an HTML page
-        if "drive.google.com/drive/folders/" in url:
-            print(f"Skipping (handled by google_drive_processor): {url}")
+        if source and source.is_drive_folder_candidate:
             summary["drive_folders_deferred"] += 1
             continue
 
-        file_name = _derive_file_name(url, file_type)
-
-        # Only download files the ingest pipeline can actually process
-        extension = os.path.splitext(file_name)[1].lstrip(".").lower()
-        if extension not in PIPELINE_SUPPORTED_EXTENSIONS:
-            print(
-                f"Skipping (unsupported by ingest pipeline, ext='{extension}'): {url}"
-            )
+        if not source or source.kind != "file" or asset["file_type"] not in PROCESSORS:
+            print(f"Skipping unsupported link: {url}")
             summary["unsupported_skipped"] += 1
             continue
 
+        # shortcut: Identical filenames share a key until scraper-engine manages storage.
+        file_name = asset["filename"]
         output_path = os.path.join(DOWNLOAD_DIR, file_name)
-
-        # Prepend the s3_subfolder to the S3 object key if provided
-        if s3_subfolder:
-            s3_object_key = f"{s3_subfolder.rstrip('/')}/{file_name}"
-        else:
-            s3_object_key = file_name
+        s3_object_key = f"{s3_subfolder.rstrip('/')}/{file_name}" if s3_subfolder else file_name
 
         print(f"Processing asset: {url}")
 
@@ -218,7 +147,7 @@ def main() -> dict:
             upload_success = uploader.upload_file(
                 downloaded_file_path,
                 s3_object_key,
-                is_subscriber_content,
+                asset["is_subscriber_content"],
                 skip_if_exists=skip_existing,
             )
             summary["uploaded" if upload_success else "failed"] += 1

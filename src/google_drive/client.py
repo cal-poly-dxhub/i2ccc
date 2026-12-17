@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
@@ -17,8 +16,6 @@ FILE_FIELDS = (
 )
 PAGE_SIZE = 100
 NUM_RETRIES = 3
-
-_FOLDER_ID_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)

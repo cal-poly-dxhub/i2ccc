@@ -11,6 +11,7 @@ from s3_uploader import S3Uploader
 from stack_config import load_config
 
 from google_drive.client import GoogleDriveClient
+from url_processor.source_url import PROCESSORS, match_source, sanitize_drive_url
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -65,18 +66,6 @@ blob_types = {
     "audio/mp4",
 }
 
-PIPELINE_SUPPORTED_EXTENSIONS = {
-    "mp4",
-    "webm",
-    "pdf",
-    "mp3",
-    "wav",
-    "flac",
-    "m4a",
-    "txt",
-    "vtt",
-}
-
 
 def read_confluence_links(confluence_csv_path):
     try:
@@ -97,50 +86,18 @@ def read_confluence_links(confluence_csv_path):
         )
 
 
-def _get_folder_id(url: str) -> str:
-    """Extract folder ID from Google Drive URL"""
-    try:
-        # Handle various Google Drive URL formats
-        if "/folders/" in url:
-            return url.split("/folders/")[1].split("?")[0]
-        elif (
-            "id=" in url
-        ):  # For direct file links that might be used for folders implicitly
-            return url.split("id=")[1].split("&")[0]
-        else:
-            raise ValueError(f"Could not extract folder ID from URL: {url}")
-    except IndexError:
-        raise ValueError(f"Could not extract folder ID from URL: {url}")
-
-
 def create_processing_list(assets_df):
-    # Process only Google Drive folder URLs from the CSV
-    google_drive_urls_to_process = []
-    for index, row in assets_df.iterrows():
-        url = str(row["url"]).strip()
-        is_subscriber = str(row["is_subscriber_content"]).strip().lower() == "true"
-
-        # Non-Drive URLs (e.g. Panopto viewer links) also contain "id=" and
-        # would otherwise be mistaken for Drive folders
-        if "drive.google.com" not in url:
-            logger.warning(f"Skipping non-Google Drive URL from CSV: {url}")
-            continue
-
-        # Attempt to get folder ID to confirm it's a Google Drive folder URL
-        try:
-            folder_id = _get_folder_id(url)
-            google_drive_urls_to_process.append(
-                {"url": url, "is_subscriber": is_subscriber, "folder_id": folder_id}
-            )
-        except ValueError:
-            logger.warning(f"Skipping non-Google Drive URL from CSV: {url}")
-            continue
-
-    logger.info(
-        f"Found {len(google_drive_urls_to_process)} Google Drive folders to process."
-    )
-
-    return google_drive_urls_to_process
+    folders = []
+    for row in assets_df.itertuples(index=False):
+        url = str(row.url).strip()
+        source = match_source(url)
+        if source and source.is_drive_folder_candidate:
+            folders.append({
+                "url": url,
+                "folder_id": source.id,
+                "is_subscriber": str(row.is_subscriber_content).strip().lower() == "true",
+            })
+    return folders
 
 
 def _get_normalized_file_name(file_name: str) -> str:
@@ -167,31 +124,6 @@ def _get_normalized_file_name(file_name: str) -> str:
     )
 
     return name_without_ext.strip().lower()
-
-
-def _sanitize_drive_file_url(url: str | None) -> str | None:
-    """
-    Removes query parameters and /view, /edit, etc. from Google Drive/Docs/Sheets/Slides URLs,
-    returning a clean link with just the file/folder/document ID.
-    """
-    if not url:
-        return url
-    # Google Drive file
-    match = re.match(r"(https://drive\.google\.com/file/d/[^/]+)", url)
-    if match:
-        return match.group(1)
-    # Google Docs/Sheets/Slides
-    match = re.match(
-        r"(https://docs\.google\.com/(?:document|spreadsheets|presentation)/d/[^/]+)",
-        url,
-    )
-    if match:
-        return match.group(1)
-    # Google Drive folder
-    match = re.match(r"(https://drive\.google\.com/drive/folders/[^/?]+)", url)
-    if match:
-        return match.group(1)
-    return url
 
 
 def get_folder_name(client: GoogleDriveClient, folder_id: str) -> str:
@@ -525,14 +457,11 @@ def process_video_file(
         if not should_split_video(duration_seconds, file_size_bytes):
             logger.info(f"Video {file_path} does not need splitting")
             # Upload as single file with global timestamp
-            sanitized_source_url = (
-                _sanitize_drive_file_url(source_url) if source_url else None
-            )
             success = s3_uploader.upload_file(
                 file_path,
                 s3_key,
                 is_subscriber_content,
-                source_url=sanitized_source_url,
+                source_url=source_url,
                 parent_folder_name=parent_folder_name,
                 parent_folder_url=parent_folder_url,
                 relative_start_time=0,  # Always include, even if zero
@@ -565,14 +494,11 @@ def process_video_file(
                 base_name = os.path.splitext(s3_key)[0]
                 chunk_s3_key = f"{base_name}_chunk_{chunk['chunk_num']:03d}.mp4"
 
-                sanitized_source_url = (
-                    _sanitize_drive_file_url(source_url) if source_url else None
-                )
                 chunk_success = s3_uploader.upload_file(
                     chunk_file_path,
                     chunk_s3_key,
                     is_subscriber_content,
-                    source_url=sanitized_source_url,
+                    source_url=source_url,
                     parent_folder_name=parent_folder_name,
                     parent_folder_url=parent_folder_url,
                     relative_start_time=int(chunk["relative_time"]),
@@ -663,7 +589,7 @@ def _download_and_upload_file(
     # Skip files the ingest pipeline can't process (routing lambda would
     # ignore them anyway), so we never download them
     final_ext = os.path.splitext(predicted_keys[0])[1].lstrip(".").lower()
-    if final_ext not in PIPELINE_SUPPORTED_EXTENSIONS:
+    if final_ext not in PROCESSORS:
         logger.info(
             f"Skipping {name} - final type '{final_ext or mime_type}' is unsupported by the ingest pipeline"
         )
@@ -741,6 +667,8 @@ def _download_and_upload_file(
             f.write(response)
         logger.info(f"Downloaded from Drive: {name} -> {output_path}")
 
+        source_url = sanitize_drive_url(source_url)
+
         #  Check if file is public and adjust is_subscriber_content
         is_public = is_file_public(client.service, file_id)
         if is_public:
@@ -757,14 +685,11 @@ def _download_and_upload_file(
                 logger.info(f"Converted {output_path} to PDF: {pdf_path}")
                 # Upload the PDF instead
                 s3_object_name = os.path.basename(pdf_path)
-                sanitized_source_url = (
-                    _sanitize_drive_file_url(source_url) if source_url else None
-                )
                 upload_success = s3_uploader.upload_file(
                     pdf_path,
                     s3_object_name,
                     is_subscriber_content,
-                    source_url=sanitized_source_url,
+                    source_url=source_url,
                     parent_folder_name=parent_folder_name,
                     parent_folder_url=parent_folder_url,
                     skip_if_exists=skip_existing,
@@ -795,15 +720,12 @@ def _download_and_upload_file(
         if file_ext in [".mp4", ".avi", ".mov", ".mkv", ".wmv", ".flv", ".webm"]:
             # Process video file with splitting if needed
             logger.info(f"Video file detected, checking for processing: {name}")
-            sanitized_source_url = (
-                _sanitize_drive_file_url(source_url) if source_url else None
-            )
             chunked = process_video_file(
                 s3_uploader,
                 output_path,
                 s3_object_name,
                 is_subscriber_content,
-                source_url=sanitized_source_url,
+                source_url=source_url,
                 parent_folder_name=parent_folder_name,
                 parent_folder_url=parent_folder_url,
                 skip_existing=skip_existing,
@@ -816,14 +738,11 @@ def _download_and_upload_file(
                 os.remove(output_path)  # Clean up local file after chunking
                 return output_path
 
-        sanitized_source_url = (
-            _sanitize_drive_file_url(source_url) if source_url else None
-        )
         upload_success = s3_uploader.upload_file(
             output_path,
             s3_object_name,
             is_subscriber_content,
-            source_url=sanitized_source_url,
+            source_url=source_url,
             parent_folder_name=parent_folder_name,
             parent_folder_url=parent_folder_url,
             skip_if_exists=skip_existing,
