@@ -27,8 +27,8 @@ def http_error(status: int, message: str) -> HttpError:
     return HttpError(httplib2.Response({"status": status}), content)
 
 
-def load_drive_tree() -> dict:
-    return json.loads((FIXTURES / "drive_tree.json").read_text())
+def load_drive_tree(name: str = "drive_tree.json") -> dict:
+    return json.loads((FIXTURES / name).read_text())
 
 
 class _Request:

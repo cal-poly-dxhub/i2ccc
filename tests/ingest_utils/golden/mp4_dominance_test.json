@@ -1,0 +1,139 @@
+{
+  "asset_csv": [
+    "url,file_type,is_subscriber_content",
+    "https://drive.google.com/drive/folders/FOLDER_MP4DOM,,True"
+  ],
+  "drive_downloads": [
+    "m-audio",
+    "m-chat",
+    "m-recording",
+    "m-slides"
+  ],
+  "exit_code": 0,
+  "http_requests": [
+    [
+      "https://wiki.example.edu/display/EX/Example+Program+Calendar",
+      null
+    ],
+    [
+      "https://wiki.example.edu/display/EX/Example+Program+Calendar",
+      null
+    ]
+  ],
+  "objects": [
+    {
+      "key": "Apr 08 2026 - Example Topic Audio.m4a",
+      "metadata": {
+        "member-content": "true",
+        "parent-folder-name": "2026-04-08 Example Town Hall: Topic",
+        "parent-folder-url": "https://drive.google.com/drive/folders/FOLDER_MP4DOM",
+        "source-url": "https://drive.google.com/file/d/m-audio"
+      },
+      "preexisting": false,
+      "sha256": "23135964c258ca26"
+    },
+    {
+      "key": "Apr 08 2026 - Example Topic Chat.txt",
+      "metadata": {
+        "member-content": "true",
+        "parent-folder-name": "2026-04-08 Example Town Hall: Topic",
+        "parent-folder-url": "https://drive.google.com/drive/folders/FOLDER_MP4DOM",
+        "source-url": "https://drive.google.com/file/d/m-chat"
+      },
+      "preexisting": false,
+      "sha256": "01b4314b07b86682"
+    },
+    {
+      "key": "Apr 08 2026 - Example Topic Recording.mp4",
+      "metadata": {
+        "member-content": "false",
+        "parent-folder-name": "2026-04-08 Example Town Hall: Topic",
+        "parent-folder-url": "https://drive.google.com/drive/folders/FOLDER_MP4DOM",
+        "relative-start-time": "0",
+        "source-url": "https://drive.google.com/file/d/m-recording"
+      },
+      "preexisting": false,
+      "sha256": "fcd047afd8cd5d2a"
+    },
+    {
+      "key": "Apr 08 2026 Example Topic Slides.pdf",
+      "metadata": {
+        "member-content": "false",
+        "parent-folder-name": "2026-04-08 Example Town Hall: Topic",
+        "parent-folder-url": "https://drive.google.com/drive/folders/FOLDER_MP4DOM",
+        "source-url": "https://drive.google.com/file/d/m-slides"
+      },
+      "preexisting": false,
+      "sha256": "d3d8fad182b6ece1"
+    },
+    {
+      "key": "Example_Town_Hall__Topic.txt",
+      "metadata": {
+        "member-content": "False",
+        "parent-folder-name": "Example Town Hall: Topic",
+        "parent-folder-url": "https://drive.google.com/drive/folders/FOLDER_MP4DOM",
+        "source-url": "https://drive.google.com/drive/folders/FOLDER_MP4DOM"
+      },
+      "preexisting": false,
+      "sha256": "b482415a74e2a17d"
+    },
+    {
+      "key": "Title.txt",
+      "metadata": {
+        "member-content": "False",
+        "parent-folder-name": "Title"
+      },
+      "preexisting": false,
+      "sha256": "4117e98bf61909ee"
+    }
+  ],
+  "run_summary": {
+    "run_id": "test-run",
+    "stages": {
+      "confluence_assets": {
+        "counts": {
+          "already_in_s3": 0,
+          "drive_folders_deferred": 1,
+          "failed": 0,
+          "total_assets": 1,
+          "unsupported_skipped": 0,
+          "uploaded": 0,
+          "uploaded_files": []
+        },
+        "error": null,
+        "status": "succeeded"
+      },
+      "event_descriptions": {
+        "counts": {
+          "already_in_s3": 0,
+          "events_found": 2,
+          "uploaded": 2,
+          "uploaded_files": [
+            "Title.txt",
+            "Example_Town_Hall__Topic.txt"
+          ]
+        },
+        "error": null,
+        "status": "succeeded"
+      },
+      "google_drive": {
+        "counts": {
+          "already_in_s3": 0,
+          "failed": 0,
+          "mp4_dominance_skipped": 3,
+          "unsupported_skipped": 0,
+          "uploaded": 4,
+          "uploaded_files": [
+            "Apr 08 2026 - Example Topic Audio.m4a",
+            "Apr 08 2026 Example Topic Slides.pdf",
+            "Apr 08 2026 - Example Topic Recording.mp4",
+            "Apr 08 2026 - Example Topic Chat.txt"
+          ]
+        },
+        "error": null,
+        "status": "succeeded"
+      }
+    },
+    "status": "succeeded"
+  }
+}

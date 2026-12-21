@@ -87,8 +87,19 @@ def _config(skip_existing: bool) -> dict:
 
 
 @pytest.fixture
-def tree():
-    return fakes.load_drive_tree()
+def drive_tree_name():
+    # Scenarios override this with @pytest.mark.parametrize
+    return "drive_tree.json"
+
+
+@pytest.fixture
+def page_name():
+    return "confluence_page.html"
+
+
+@pytest.fixture
+def tree(drive_tree_name):
+    return fakes.load_drive_tree(drive_tree_name)
 
 
 @pytest.fixture
@@ -164,9 +175,9 @@ def s3(isolated_env):
 
 
 @pytest.fixture
-def http(s3):
+def http(s3, page_name):
     with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
-        rsps.get(PAGE_URL, body=(FIXTURES / "confluence_page.html").read_bytes(), content_type="text/html")
+        rsps.get(PAGE_URL, body=(FIXTURES / page_name).read_bytes(), content_type="text/html")
         rsps.get(EMPTY_PAGE_URL, body=EMPTY_PAGE, content_type="text/html")
         for url, body in DIRECT_FILES.items():
             rsps.get(url, body=body)
@@ -263,3 +274,15 @@ def test_collector_skip_existing(collector_dir, isolated_env, fake_drive, s3, ht
     isolated_env.setenv("CONFLUENCE_API", "test-confluence-token")
     result = _run(collector_dir, s3, fake_drive, http, _config(skip_existing=True), preseed=PRESEEDED_KEYS)
     _check_golden("collector_skip_existing", result)
+
+
+@pytest.mark.parametrize("drive_tree_name", ["mp4_dominance_test_drive_tree.json"])
+@pytest.mark.parametrize("page_name", ["mp4_dominance_test_page.html"])
+def test_mp4_dominance_test(collector_dir, isolated_env, fake_drive, s3, http):
+    # One Drive folder shaped like a production session folder (see
+    # fixtures/mp4_dominance_test_drive_tree.json), to pin which files the
+    # MP4 dominance rule skips and which it keeps.
+    isolated_env.setenv("GOOGLE_SERVICE_ACCOUNT_JSON", json.dumps({"type": "service_account"}))
+    config = {**_config(skip_existing=False), "confluence_urls": [PAGE_URL]}
+    result = _run(collector_dir, s3, fake_drive, http, config)
+    _check_golden("mp4_dominance_test", result)

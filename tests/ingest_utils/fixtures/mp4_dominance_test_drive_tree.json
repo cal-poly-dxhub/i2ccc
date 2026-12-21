@@ -1,0 +1,31 @@
+{
+  "_comment": "Anonymized copy of a real session folder used for the mp4_dominance_test scenario. File count and MIME types match the production folder (.m4a reported as video/mp4; .vtt files reported as application/octet-stream). Every file shares the base name 'Apr 08 2026 - Example Topic' followed by a space and Audio/Captions/Chat/Recording/Transcript/Slides, as in production (Slides omits the dash); names and ids are made up.",
+  "folders": {
+    "FOLDER_MP4DOM": {
+      "name": "2026-04-08 Example Town Hall: Topic",
+      "files": [
+        {"id": "m-audio", "name": "Apr 08 2026 - Example Topic Audio.m4a", "mimeType": "video/mp4", "webViewLink": "https://drive.google.com/file/d/m-audio/view?usp=drivesdk", "webContentLink": "https://drive.google.com/uc?id=m-audio&export=download"},
+        {"id": "m-slides", "name": "Apr 08 2026 Example Topic Slides.pdf", "mimeType": "application/pdf", "webViewLink": "https://drive.google.com/file/d/m-slides/view?usp=drivesdk", "webContentLink": "https://drive.google.com/uc?id=m-slides&export=download"},
+        {"id": "m-recording", "name": "Apr 08 2026 - Example Topic Recording.mp4", "mimeType": "video/mp4", "webViewLink": "https://drive.google.com/file/d/m-recording/view?usp=drivesdk", "webContentLink": "https://drive.google.com/uc?id=m-recording&export=download"},
+        {"id": "m-transcript", "name": "Apr 08 2026 - Example Topic Transcript.vtt", "mimeType": "application/octet-stream", "webViewLink": "https://drive.google.com/file/d/m-transcript/view?usp=drivesdk", "webContentLink": "https://drive.google.com/uc?id=m-transcript&export=download"},
+        {"id": "m-captions", "name": "Apr 08 2026 - Example Topic Captions.cc.vtt", "mimeType": "application/octet-stream", "webViewLink": "https://drive.google.com/file/d/m-captions/view?usp=drivesdk", "webContentLink": "https://drive.google.com/uc?id=m-captions&export=download"},
+        {"id": "m-chat", "name": "Apr 08 2026 - Example Topic Chat.txt", "mimeType": "text/plain", "webViewLink": "https://drive.google.com/file/d/m-chat/view?usp=drivesdk", "webContentLink": "https://drive.google.com/uc?id=m-chat&export=download"}
+      ]
+    }
+  },
+  "permissions": {
+    "m-recording": [{"type": "anyone", "role": "reader"}],
+    "m-audio": [{"type": "user", "role": "owner"}],
+    "m-slides": [{"type": "anyone", "role": "reader"}],
+    "m-transcript": [{"type": "user", "role": "owner"}],
+    "m-captions": [{"type": "user", "role": "owner"}],
+    "m-chat": [{"type": "user", "role": "owner"}]
+  },
+  "durations_ms": {
+    "m-recording": 3600000,
+    "m-audio": 3600000
+  },
+  "download_errors": {},
+  "convert_fails": [],
+  "export_too_large": []
+}
