@@ -11,7 +11,11 @@ from s3_uploader import S3Uploader
 from stack_config import load_config
 
 from google_drive.client import GoogleDriveClient
-from url_processor.source_url import GoogleDriveFolderURL, from_url
+from url_processor.source_url import GoogleDriveFileURL, GoogleDriveFolderURL, from_url
+
+# TODO
+# from google_drive.file import DriveFile
+# from google_drive.folder import DriveFolder
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -210,13 +214,47 @@ def get_folder_name(client: GoogleDriveClient, folder_id: str) -> str:
         return f"error_folder_name_{folder_id}"
 
 
-def split_files_and_folders(folder_items):
+def build_files_and_folders(folder_items, parent_folder_name, parent_folder_url):
+    """
+    Takes in a Google Drive list objects JSON.
+    Returns the files and folders as their appropriate objects.
+    """
+
+    @dataclass(frozen=True)
+    class DriveFolder:
+        name: str
+        mime_type: str
+        source_url: GoogleDriveFileURL | None
+        parent_folder_name: str
+        parent_folder_url: str
+
+    @dataclass(frozen=True)
+    class DriveFile(DriveFolder):
+        size: int
+
     files, folders = [], []
     for item in folder_items:
         if item["mimeType"] == "application/vnd.google-apps.folder":
-            folders.append(item)
+            folders.append(
+                DriveFolder(
+                    item["name"],
+                    item["mimeType"],
+                    from_url(item["webViewLink"]),
+                    parent_folder_name,
+                    parent_folder_url,
+                )
+            )
         else:
-            files.append(item)
+            files.append(
+                DriveFile(
+                    item["name"],
+                    item["mimeType"],
+                    from_url(item["webViewLink"]),
+                    parent_folder_name,
+                    parent_folder_url,
+                    item["size"],
+                )
+            )
 
     return files, folders
 
@@ -233,11 +271,11 @@ def group_files_by_normalized_name(files):
 
     # Group files by normalized name for MP4 dominance logic
     normalized_groups: dict[str, list[dict]] = {}
-    for file_item in files:
-        normalized_name = _get_normalized_file_name(file_item["name"])
+    for file in files:
+        normalized_name = _get_normalized_file_name(file.name)
         if normalized_name not in normalized_groups:
             normalized_groups[normalized_name] = []
-        normalized_groups[normalized_name].append(file_item)
+        normalized_groups[normalized_name].append(file)
 
     return normalized_groups
 
@@ -254,33 +292,44 @@ def filter_files_by_priority(normalized_groups):
     files = []
     # Process files within the current folder, applying MP4 dominance
     for name, group_files in normalized_groups.items():
-        has_mp4_in_group = any(f["mimeType"] == "video/mp4" for f in group_files)
+        has_mp4_in_group = any(file.mime_type == "video/mp4" for file in group_files)
 
-        for file_item in group_files:
-            file_mime_type = file_item["mimeType"]
-            file_name = file_item["name"]
-            # Get the source link for the individual file
-            file_source_url = file_item.get("webViewLink") or file_item.get(
-                "webContentLink"
-            )
-
-            if file_mime_type == "video/mp4":
-                files.append(file_item)
-            elif has_mp4_in_group and file_mime_type in [
+        for file in group_files:
+            if file.mime_type == "video/mp4":
+                files.append(file)
+            elif has_mp4_in_group and file.mime_type in [
                 "text/vtt",
                 "audio/mp4",
                 "audio/mpeg",
             ]:
                 # Skip VTT/M4A if an MP4 with the same normalized name is present in this group
                 logger.debug(
-                    f"Skipping {file_name} ({file_mime_type}) because an MP4 with a similar name ({name}) is present in the group."
+                    f"Skipping {file.name} ({file.mime_type}) because an MP4 with a similar name ({file.name}) is present in the group."
                 )
                 stats["mp4_dominance_skipped"] += 1
                 continue
             else:
                 # Download all other file types, and VTT/M4A if no MP4 in this group
-                files.append(file_item)
+                files.append(file)
     return files
+
+
+# TODO!
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class DriveFolder:
+    name: str
+    mime_type: str
+    source_url: GoogleDriveFileURL | None
+    parent_folder_name: str
+    parent_folder_url: str
+
+
+@dataclass(frozen=True)
+class DriveFile(DriveFolder):
+    size: int
 
 
 def walk_folders_recursively(
@@ -298,7 +347,9 @@ def walk_folders_recursively(
     current_folder_url = f"https://drive.google.com/drive/folders/{source_url.id}"
 
     items_in_folder = client.list_folder(source_url.id)
-    files, folders = split_files_and_folders(items_in_folder)
+    files, folders = build_files_and_folders(
+        items_in_folder, current_folder_name, current_folder_url
+    )
 
     # Base case, nothing left to process
     if not files and not folders:
@@ -311,7 +362,8 @@ def walk_folders_recursively(
     # Recursively process subfolders
     for subfolder_item in folders:
         subfolder_source = GoogleDriveFolderURL(
-            f"https://drive.google.com/drive/folders/{subfolder_item['id']}"
+            f"https://drive.google.com/drive/folders/{subfolder_item.source_url.id}",
+            source_url.is_subscriber_content,
         )
         subfiles = walk_folders_recursively(client, subfolder_source)
         files_to_process.extend(subfiles)
@@ -670,21 +722,22 @@ def main():
         )
 
         try:
-            print("SRC", source_url.url)
             # Initiate recursive processing for the top-level folder
             files_in_folder = walk_folders_recursively(
                 client,
                 source_url,
             )
             files_to_process.extend(files_in_folder)
-
         except Exception as e:
             logger.error(f"An unexpected error occurred for URL {source_url.url}: {e}")
             stats["failed"] += 1
+
+    for file in files_in_folder:
+        print(file.name)
 
     logger.info(f"\nGoogle Drive asset processing complete. Summary: {stats}")
 
     return stats
 
 
-main()
+# main()

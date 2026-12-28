@@ -12,9 +12,7 @@ from googleapiclient.discovery import build
 # TODO: Move into config?
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
 # SERVICE_ACCOUNT_FILE = os.get("GOOGLE_DRIVE_CREDENTIALS")
-FILE_FIELDS = (
-    "id,name,mimeType,size,shortcutDetails,exportLinks,modifiedTime,version,md5Checksum"
-)
+FILE_FIELDS = "id,name,mimeType,size,shortcutDetails,exportLinks,modifiedTime,md5Checksum,webViewLink"
 PAGE_SIZE = 100
 NUM_RETRIES = 3
 
