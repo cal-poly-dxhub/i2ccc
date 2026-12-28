@@ -147,3 +147,22 @@ def test_from_url_match_does_not_log_warning(caplog):
 )
 def test_normalize(url, expected):
     assert SourceURL.normalize(url) == expected
+
+
+@pytest.mark.parametrize(
+    "url, expected_id",
+    [
+        ("https://drive.google.com/file/d/1AbC_d-9/view?usp=sharing", "1AbC_d-9"),
+        ("https://docs.google.com/document/d/1DocId/edit", "1DocId"),
+        ("https://docs.google.com/spreadsheets/d/1SheetId/edit#gid=0", "1SheetId"),
+        ("https://docs.google.com/presentation/d/1SlideId/edit", "1SlideId"),
+    ],
+)
+def test_file_url_extracts_id(url, expected_id):
+    assert GoogleDriveFileURL(url).id == expected_id
+    assert from_url(url).id == expected_id
+
+
+def test_file_url_without_id_raises():
+    with pytest.raises(ValueError):
+        GoogleDriveFileURL("https://drive.google.com/file/")

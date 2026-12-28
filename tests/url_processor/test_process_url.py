@@ -11,13 +11,14 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+from url_processor.source_url import from_url
 
-from url_processor.source_url import GoogleDriveURL
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 
 def sanitize(url):
-    return GoogleDriveURL(url).sanitize(url)
+    source = from_url(url) if url else None
+    return source.sanitize() if source else url
 
 
 @pytest.mark.parametrize(
